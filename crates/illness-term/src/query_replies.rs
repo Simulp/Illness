@@ -34,9 +34,9 @@ const SUB: u8 = 0x1a;
 const PASTE_BYTE_BUDGET: usize = 1024 * 1024;
 /// Parameter bytes kept for one CSI sequence.
 const CSI_PARAMS_CAPACITY: usize = 32;
-/// Bytes buffered for a possible `ESC [` sequence inside paste content. Only
-/// mode changes and the paste end marker are recognised there; everything else
-/// stays paste and produces no reply.
+/// Bytes buffered for a possible `ESC [` sequence inside paste content. Only the
+/// paste end marker is recognised there; every other byte stays inert paste and
+/// produces neither a reply nor a state change.
 const PASTE_SEQ_CAPACITY: usize = CSI_PARAMS_CAPACITY + 4;
 /// Upper bound on replies retained for a child that is not draining stdin.
 const PENDING_REPLY_CAPACITY: usize = 64 * 1024;
@@ -307,10 +307,10 @@ impl QueryScanner {
         State::Ground
     }
 
-    /// Every byte is paste content, so nothing is answered here. The end marker and
-    /// DEC mode 2031 transitions are still recognised: mode changes carry no reply
-    /// hazard, so a TUI that reports its colour scheme from inside a paste run keeps
-    /// working, while `CSI 16 t` and XTVERSION stay suppressed.
+    /// Every byte is paste content, so nothing is answered and no state changes here:
+    /// the whole point of the paste run is that its payload is inert. Only the end
+    /// marker is recognised. `CSI 16 t`, XTVERSION, and DEC mode 2031 all stay
+    /// suppressed until ground state is reached again.
     fn paste_byte(&mut self, byte: u8) -> State {
         self.paste_len = self.paste_len.saturating_add(1);
         if self.paste_len > PASTE_BYTE_BUDGET {
@@ -356,7 +356,6 @@ impl QueryScanner {
             return State::Ground;
         }
         if (0x40..=0x7e).contains(&byte) {
-            self.record_paste_mode_change();
             self.paste_seq_len = 0;
         } else if !(0x20..=0x3f).contains(&byte) {
             // Not a CSI at all; no later byte can complete either marker.
@@ -370,31 +369,6 @@ impl QueryScanner {
         self.paste_seq_len = usize::from(byte == ESC);
         if self.paste_seq_len == 1 {
             self.paste_seq[0] = ESC;
-        }
-    }
-
-    /// Apply a complete `ESC [ ? … h|l` seen inside paste content. Queries are not
-    /// answered there, but DEC mode 2031 only changes state, so it is still recorded.
-    fn record_paste_mode_change(&mut self) {
-        let enabled = {
-            let candidate = &self.paste_seq[..self.paste_seq_len];
-            let Some((&final_byte, params)) = candidate.split_last() else {
-                return;
-            };
-            if !matches!(final_byte, b'h' | b'l') {
-                return;
-            }
-            let Some(params) = params.strip_prefix(b"\x1b[?") else {
-                return;
-            };
-            if !params_contain(params, 2031) {
-                return;
-            }
-            final_byte == b'h'
-        };
-        let was_enabled = self.color_scheme_reporting.swap(enabled, Ordering::AcqRel);
-        if enabled && !was_enabled {
-            self.color_scheme_generation.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -437,9 +411,12 @@ impl QueryShared {
     }
 
     /// Drop partial scanner state, unanswered replies, and DEC mode 2031.
+    ///
+    /// A reply that was only partly written is abandoned mid-sequence, so its
+    /// remainder is replaced by the string terminator instead of being truncated.
     pub(crate) fn reset(&mut self) {
         self.scanner.reset();
-        self.pending.clear();
+        abort_pending(&mut self.pending);
     }
 
     /// Test hook: feed the scanner without a PTY.
@@ -484,6 +461,21 @@ fn queue_replies(writer: &mut impl Write, pending: &mut Vec<u8>, replies: &[u8])
     flush_replies(writer, pending);
 }
 
+/// Closes a reply that was abandoned after a partial write, so the child's parser
+/// is not left waiting inside an unterminated DCS, APC, or CSI.
+const STRING_TERMINATOR: &[u8] = b"\x1b\\";
+
+/// Replace an abandoned reply tail with the string terminator.
+///
+/// An empty buffer stays empty: nothing was mid-sequence, so there is nothing to close.
+fn abort_pending(pending: &mut Vec<u8>) {
+    if pending.is_empty() {
+        return;
+    }
+    pending.clear();
+    pending.extend_from_slice(STRING_TERMINATOR);
+}
+
 /// Write as much of `pending` as the child accepts, retaining the remainder.
 fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>) {
     let mut retried = false;
@@ -499,8 +491,8 @@ fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>) {
             Ok(written) => {
                 pending.drain(..written.min(pending.len()));
                 if !pending.is_empty() {
-                    // Short write: keep the rest for the next read instead of
-                    // blocking here or truncating the tail of a reply.
+                    // Short write: keep the rest for the next read or write instead
+                    // of blocking here or truncating the tail of a reply.
                     log::debug!(
                         "short terminal query reply write; keeping {} bytes",
                         pending.len()
@@ -521,7 +513,7 @@ fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>) {
             }
             Err(error) => {
                 log::debug!("failed to answer terminal query: {error}");
-                pending.clear();
+                abort_pending(pending);
                 return;
             }
         }
@@ -559,18 +551,32 @@ impl<P: EventedPty> Read for QueryReader<P> {
     }
 }
 
-/// Writer half: forwards to the same PTY behind its mutex.
+/// Writer half: flushes pending replies, then forwards to the same PTY behind its mutex.
 pub(crate) struct QueryWriter<P: EventedPty> {
     pty: Arc<Mutex<P>>,
+    state: Arc<Mutex<QueryShared>>,
 }
 
 impl<P: EventedPty> Write for QueryWriter<P> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        lock(&self.pty).writer().write(buf)
+        let mut pty = lock(&self.pty);
+        // A child that waits for the rest of a reply without writing again would
+        // otherwise never get it, and a keystroke would jump ahead of the tail.
+        // Replies always precede input.
+        {
+            let mut state = lock(&self.state);
+            flush_replies(pty.writer(), &mut state.pending);
+        }
+        pty.writer().write(buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        lock(&self.pty).writer().flush()
+        let mut pty = lock(&self.pty);
+        {
+            let mut state = lock(&self.state);
+            flush_replies(pty.writer(), &mut state.pending);
+        }
+        pty.writer().flush()
     }
 }
 
@@ -602,7 +608,10 @@ impl<P: EventedPty> QueryAnsweringPty<P> {
                 cell_px: cell_px.clone(),
                 state: state.clone(),
             },
-            writer: QueryWriter { pty: inner.clone() },
+            writer: QueryWriter {
+                pty: inner.clone(),
+                state: state.clone(),
+            },
             inner,
             cell_px,
             color_scheme_reporting,
@@ -1016,19 +1025,19 @@ mod tests {
     }
 
     #[test]
-    fn paste_content_records_mode_changes_without_answering_queries() {
+    fn paste_content_changes_no_state_and_answers_nothing() {
         let (mut scanner, reporting, generation) = new_scanner_with_generation();
         assert!(feed(&mut scanner, b"\x1b[200~text", (8, 16)).is_empty());
 
         // Queries stay suppressed inside the paste run.
         assert!(feed(&mut scanner, b"\x1b[16t\x1b[>0q", (8, 16)).is_empty());
 
-        // A mode change carries no reply hazard, so it is still recorded, even
-        // when the sequence is split across reads.
+        // Paste content must produce no state change, even for a mode sequence that
+        // would be honoured in ground state. Nothing about the payload is trusted.
         assert!(feed(&mut scanner, b"\x1b[?2", (8, 16)).is_empty());
         assert!(feed(&mut scanner, b"031h", (8, 16)).is_empty());
-        assert!(reporting.load(Ordering::Acquire));
-        assert_eq!(generation.load(Ordering::Acquire), 1);
+        assert!(!reporting.load(Ordering::Acquire));
+        assert_eq!(generation.load(Ordering::Acquire), 0);
 
         // The run still ends at the real end marker and ground matching resumes.
         assert!(feed(&mut scanner, b"\x1b[201~", (8, 16)).is_empty());
@@ -1037,10 +1046,12 @@ mod tests {
             b"\x1b[6;16;8t"
         );
 
-        // Disabling inside a paste run is recorded too.
+        // Disabling inside a paste run is ignored too.
+        assert!(feed(&mut scanner, b"\x1b[?2031h", (8, 16)).is_empty());
+        assert!(reporting.load(Ordering::Acquire));
         assert!(feed(&mut scanner, b"\x1b[200~", (8, 16)).is_empty());
         assert!(feed(&mut scanner, b"\x1b[?2031l", (8, 16)).is_empty());
-        assert!(!reporting.load(Ordering::Acquire));
+        assert!(reporting.load(Ordering::Acquire), "paste turned 2031 off");
     }
 
     #[derive(Default)]
@@ -1063,6 +1074,19 @@ mod tests {
             let accepted = self.accept.unwrap_or(buf.len()).min(buf.len());
             self.written.extend_from_slice(&buf[..accepted]);
             Ok(accepted)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Writer that always reports a broken pipe.
+    struct FailingWriter;
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::BrokenPipe))
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -1149,20 +1173,36 @@ mod tests {
     }
 
     #[test]
-    fn reset_clears_the_scanner_and_pending_replies() {
+    fn reset_clears_the_scanner_and_aborts_a_partial_reply() {
         let (mut state, reporting, _generation) = new_shared();
         state.scan_for_test(b"\x1b[?2031h\x1b[200~");
         assert!(reporting.load(Ordering::Acquire));
         assert!(!state.scanner_in_ground(), "scanner is inside a paste run");
 
-        state.pending.extend_from_slice(b"\x1bP>|Illness\x1b\\");
+        state.pending.extend_from_slice(b"\x1bP>|Illness");
         assert!(!state.pending_for_test().is_empty());
 
         state.reset();
 
         assert!(state.scanner_in_ground());
         assert!(!reporting.load(Ordering::Acquire));
+        // The truncated DCS is closed rather than left unterminated in the child.
+        assert_eq!(state.pending_for_test(), STRING_TERMINATOR);
+    }
+
+    #[test]
+    fn reset_leaves_nothing_pending_when_no_reply_was_queued() {
+        let (mut state, _reporting, _generation) = new_shared();
+        state.reset();
         assert!(state.pending_for_test().is_empty());
+    }
+
+    #[test]
+    fn io_error_aborts_a_partial_reply_instead_of_truncating_it() {
+        let mut writer = FailingWriter;
+        let mut pending = b"\x1bP>|Illness".to_vec();
+        flush_replies(&mut writer, &mut pending);
+        assert_eq!(pending, STRING_TERMINATOR);
     }
 
     #[test]

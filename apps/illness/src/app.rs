@@ -2863,12 +2863,15 @@ impl IllnessApp {
             // Clearing modes goes through the session so the shell stops
             // receiving CSI-u reports for Ctrl+C after a TUI dies.
             Action::ResetTerminal => {
-                let reset = self.active_terminal().and_then(|tab| tab.session.as_ref());
-                if let Some(session) = reset {
-                    session.reset_terminal();
+                // A live full-screen app owns the modes it set and never re-sends
+                // them, so the session refuses rather than desynchronising them.
+                let reset = self
+                    .active_terminal()
+                    .and_then(|tab| tab.session.as_ref())
+                    .map(|session| session.reset_terminal());
+                if reset == Some(true) {
                     self.ctx.request_repaint();
                 }
-                let reset = reset.is_some();
                 self.overlays
                     .set_toast(reset_terminal_toast(reset).to_owned());
             }
@@ -5361,13 +5364,13 @@ fn paste_gate(overlay_open: bool, text_edit_focused: bool, live_session: bool) -
     }
 }
 
-/// Toast copy after a Reset Terminal request. The no-session case cannot
-/// return without one, so it reports instead of panicking.
-fn reset_terminal_toast(reset: bool) -> &'static str {
-    if reset {
-        "Terminal reset"
-    } else {
-        "No running terminal to reset"
+/// Toast copy after a Reset Terminal request. `None` is the no-session case,
+/// which cannot return without one, so it reports instead of panicking.
+fn reset_terminal_toast(reset: Option<bool>) -> &'static str {
+    match reset {
+        Some(true) => "Terminal reset",
+        Some(false) => "Exit the full-screen app first, then reset",
+        None => "No running terminal to reset",
     }
 }
 
@@ -6768,9 +6771,13 @@ mod tests {
     }
 
     #[test]
-    fn reset_terminal_reports_a_missing_session_instead_of_panicking() {
-        assert_eq!(reset_terminal_toast(true), "Terminal reset");
-        assert_eq!(reset_terminal_toast(false), "No running terminal to reset");
+    fn reset_terminal_toast_distinguishes_no_session_from_a_refused_reset() {
+        assert_eq!(reset_terminal_toast(Some(true)), "Terminal reset");
+        assert_eq!(
+            reset_terminal_toast(Some(false)),
+            "Exit the full-screen app first, then reset"
+        );
+        assert_eq!(reset_terminal_toast(None), "No running terminal to reset");
     }
 
     #[test]

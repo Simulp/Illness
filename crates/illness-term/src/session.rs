@@ -35,7 +35,11 @@ use crate::snapshot::{
 /// Default scrollback used by [`SpawnSpec`].
 const SCROLLBACK_LINES: usize = 10_000;
 
-/// Full terminal reset. Sent to the child verbatim by [`Session::reset_terminal`].
+/// Full terminal reset, fed into our own `Term` by [`Session::reset_terminal`].
+///
+/// It is never written to the child: nothing on a shell's stdin consumes RIS, and
+/// readline reads `ESC c` as Alt+C while vim reads it as ESC followed by the `c`
+/// change operator.
 const RIS: &[u8] = b"\x1bc";
 
 /// Bit offset of the kitty keyboard flags inside `TermMode::KITTY_KEYBOARD_PROTOCOL`.
@@ -454,11 +458,20 @@ impl Session {
 
     /// Hard-reset a wedged terminal in one step.
     ///
-    /// Writes RIS (`\x1bc`) to the child, feeds the same RIS into our `Term` so
-    /// alacritty clears its kitty stack, modes, and screen, and resets the PTY query
-    /// wrapper: scanner back to ground, pending replies dropped, DEC 2031 off. The
-    /// report generation is bumped so the UI cannot reuse a stale scheme cache.
-    pub fn reset_terminal(&self) {
+    /// Feeds RIS (`\x1bc`) into our `Term` so alacritty clears its kitty stack, modes,
+    /// and screen, and resets the PTY query wrapper: scanner back to ground, pending
+    /// replies dropped, DEC 2031 off. The report generation is bumped so the UI cannot
+    /// reuse a stale scheme cache.
+    ///
+    /// Nothing is written to the child: RIS on stdin is ALT+C to readline and an ESC
+    /// prefix to vim, never a reset.
+    ///
+    /// Returns `false` and does nothing while a live full-screen app owns the
+    /// alternate screen; see [`Session::reset_allowed`].
+    pub fn reset_terminal(&self) -> bool {
+        if !self.can_reset_terminal() {
+            return false;
+        }
         {
             let mut term = self.term.lock();
             let mut processor = alacritty_terminal::vte::ansi::Processor::<
@@ -473,7 +486,25 @@ impl Session {
             state.reset();
         }
         self.color_scheme_generation.fetch_add(1, Ordering::AcqRel);
-        self.write(RIS);
+        true
+    }
+
+    /// Whether a reset may run, given the screen mode and whether the child is gone.
+    ///
+    /// A live full-screen app owns the modes it set on the alternate screen
+    /// (bracketed paste, mouse, and cursor keys) and never re-sends them, so a reset
+    /// under it would desynchronise our state from the app's until it exits: the next
+    /// paste would submit on newlines and the wheel would scroll scrollback.
+    ///
+    /// A TUI killed without leaving the alternate screen is exactly the case reset
+    /// exists for: the child is gone, so nothing owns those modes any more.
+    pub fn reset_allowed(alternate_screen: bool, exited: bool) -> bool {
+        !alternate_screen || exited
+    }
+
+    /// Whether [`Session::reset_terminal`] may run right now.
+    pub fn can_reset_terminal(&self) -> bool {
+        Self::reset_allowed(self.term_modes().alternate_screen, self.is_exited())
     }
 
     /// Start a selection at a viewport position.
@@ -1316,7 +1347,8 @@ mod tests {
         // Killed without `?1049l`: the shell survives and the flags stay latched,
         // exactly like kitty and alacritty. `reset_terminal` is the recovery.
         assert_eq!(session.term_modes().kitty_keyboard, 5);
-        session.reset_terminal();
+        session.exited.store(true, Ordering::Release);
+        assert!(session.reset_terminal());
         assert_eq!(session.term_modes().kitty_keyboard, 0);
     }
 
@@ -1359,7 +1391,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_terminal_writes_ris_and_clears_wrapper_state() {
+    fn reset_terminal_feeds_ris_without_writing_to_the_child() {
         let session = session(20, 5);
         session.feed_for_test(b"\x1b[>5u");
         assert_eq!(session.term_modes().kitty_keyboard, 5);
@@ -1376,9 +1408,10 @@ mod tests {
         assert!(session.color_scheme_reporting());
         let generation = session.color_scheme_generation();
 
-        session.reset_terminal();
+        assert!(session.reset_terminal());
 
-        assert_eq!(session.captured_writes_for_test(), b"\x1bc");
+        // RIS on stdin is ALT+C to readline and an ESC prefix to vim, never a reset.
+        assert!(session.captured_writes_for_test().is_empty());
         {
             let state = session.query_state_for_test();
             let state = state
@@ -1391,6 +1424,38 @@ mod tests {
         // RIS also clears alacritty's kitty stack and modes.
         assert_eq!(session.term_modes().kitty_keyboard, 0);
         assert!(!session.term_modes().alternate_screen);
+    }
+
+    #[test]
+    fn reset_allowed_only_refuses_a_live_full_screen_app() {
+        // Normal shell: reset is always fine.
+        assert!(Session::reset_allowed(false, false));
+        assert!(Session::reset_allowed(false, true));
+        // A live TUI owns its modes and never re-sends them.
+        assert!(!Session::reset_allowed(true, false));
+        // A TUI that died on the alternate screen is the wedged case reset exists for.
+        assert!(Session::reset_allowed(true, true));
+    }
+
+    #[test]
+    fn reset_is_refused_while_a_live_tui_owns_the_alternate_screen() {
+        let session = session(20, 5);
+        session.feed_for_test(b"\x1b[?1049h\x1b[?2004h\x1b[>5u");
+        assert!(session.term_modes().alternate_screen);
+        assert!(!session.can_reset_terminal());
+
+        // Nothing changed: a refused reset leaves the modes the TUI still expects.
+        assert!(!session.reset_terminal());
+        assert!(session.term_modes().alternate_screen);
+        assert!(session.term_modes().bracketed_paste);
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+
+        // Once the child exits, the same session resets.
+        session.exited.store(true, Ordering::Release);
+        assert!(session.can_reset_terminal());
+        assert!(session.reset_terminal());
+        assert!(!session.term_modes().alternate_screen);
+        assert!(!session.term_modes().bracketed_paste);
     }
 
     #[test]
