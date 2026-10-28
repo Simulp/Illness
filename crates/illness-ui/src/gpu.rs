@@ -416,8 +416,9 @@ impl VertexBuilder {
     }
 
     /// Emits an axis-aligned solid rectangle in physical pixels. `opaque`
-    /// quads (text cursor) keep full RGB and alpha; fills are premultiplied by
-    /// the material and fill alpha so Mica/Acrylic stays translucent.
+    /// quads (text cursor) keep their RGB and fill alpha but ignore the
+    /// material; other fills are premultiplied by the material and fill alpha
+    /// so Mica/Acrylic stays translucent.
     #[allow(clippy::too_many_arguments)]
     fn push_rect(
         &mut self,
@@ -454,7 +455,7 @@ impl VertexBuilder {
                 f32::from(red) / 255.0,
                 f32::from(green) / 255.0,
                 f32::from(blue) / 255.0,
-                1.0,
+                fill_alpha,
             ]
         } else {
             let alpha = fill_alpha * self.alpha;
@@ -476,6 +477,32 @@ impl VertexBuilder {
         ];
         for (position, uv) in corners {
             push_vertex(target, position, uv, color);
+        }
+    }
+
+    /// Emits a caret rectangle whose corners are rounded by `radius` physical
+    /// pixels. Three quads approximate the rounded shape: the middle band
+    /// spans the full width, and the top/bottom bands are inset on both sides.
+    #[allow(clippy::too_many_arguments)]
+    fn push_rounded_rect(
+        &mut self,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        radius: i32,
+        color: Color32,
+        layer: usize,
+        opaque: bool,
+    ) {
+        let radius = radius.min((x1 - x0) / 2).min((y1 - y0) / 2).max(0);
+        let bands = [
+            (x0 + radius, y0, x1 - radius, y0 + radius),
+            (x0, y0 + radius, x1, y1 - radius),
+            (x0 + radius, y1 - radius, x1 - radius, y1),
+        ];
+        for (bx0, by0, bx1, by1) in bands {
+            self.push_rect(bx0, by0, bx1, by1, color, layer, opaque);
         }
     }
 
@@ -585,16 +612,25 @@ fn build_fills(
     let y0 = origin + row as i32 * cell_height;
     let x1 = x0 + if wide { cell_width * 2 } else { cell_width };
     let y1 = y0 + cell_height;
+    let (cx0, cy0, cx1, cy1) = soft::cursor_bounds(x0, y0, x1, y1);
     let color = design::color(spec.theme.cursor);
+    let [red, green, blue, _] = color.to_srgba_unmultiplied();
+    let caret = Color32::from_rgba_unmultiplied(red, green, blue, soft::CURSOR_COVERAGE);
     match snapshot.cursor.kind {
         CursorKind::Block => {
-            builder.push_rect(x0, y0, x1, y1, color, LAYER_FILLS, true);
+            let radius = soft::CURSOR_RADIUS_PX
+                .min((cx1 - cx0) / 2)
+                .min((cy1 - cy0) / 2)
+                .max(0);
+            builder.push_rounded_rect(cx0, cy0, cx1, cy1, radius, caret, LAYER_FILLS, true);
         }
         CursorKind::Beam => {
-            builder.push_rect(x0, y0, x0 + 2, y1, color, LAYER_CURSOR, true);
+            let width = 2.min(cx1 - cx0).max(1);
+            builder.push_rect(cx0, cy0, cx0 + width, cy1, color, LAYER_CURSOR, true);
         }
         CursorKind::Underline => {
-            builder.push_rect(x0, y1 - 2, x1, y1, color, LAYER_CURSOR, true);
+            let thickness = 2.min(cy1 - cy0).max(1);
+            builder.push_rect(cx0, cy1 - thickness, cx1, cy1, color, LAYER_CURSOR, true);
         }
     }
 }
@@ -1365,7 +1401,7 @@ mod tests {
     fn fills_fade_with_material_but_cursor_fills_stay_opaque() {
         let mut builder = VertexBuilder::new([32, 32], 185, std::array::from_fn(|_| Vec::new()));
         let selection = Color32::from_rgb(0x88, 0xc0, 0xd0);
-        let cursor = Color32::from_rgb(0xe5, 0x53, 0x4b);
+        let cursor = Color32::from_rgba_unmultiplied(0xe5, 0x53, 0x4b, soft::CURSOR_COVERAGE);
         builder.push_rect(0, 0, 8, 8, selection, LAYER_FILLS, false);
         builder.push_rect(8, 0, 16, 8, cursor, LAYER_FILLS, true);
         let (counts, layers) = builder.finish();
@@ -1386,10 +1422,10 @@ mod tests {
             "selection fill RGB must be premultiplied by the material alpha"
         );
 
-        assert_eq!(
-            read(&layers[LAYER_FILLS], 6, 28),
-            1.0,
-            "cursor fill alpha must stay opaque"
+        assert!(
+            (read(&layers[LAYER_FILLS], 6, 28) - f32::from(soft::CURSOR_COVERAGE) / 255.0).abs()
+                < 1e-6,
+            "cursor fill alpha must keep caret coverage"
         );
         assert!(
             (read(&layers[LAYER_FILLS], 6, 16) - 0xe5 as f32 / 255.0).abs() < 1e-6,
@@ -1705,8 +1741,8 @@ mod tests {
 
         let (vertices, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
         assert_eq!(
-            counts[LAYER_FILLS], 18,
-            "selection, search, and block cursor fills should be solid quads"
+            counts[LAYER_FILLS], 30,
+            "selection, search, and rounded block cursor fills should be solid quads"
         );
         assert_eq!(counts[LAYER_MASK], 18);
         assert_eq!(counts[LAYER_CURSOR], 0);

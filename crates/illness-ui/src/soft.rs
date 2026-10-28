@@ -614,12 +614,12 @@ fn paint_cursor(
         x0 + cell_width
     };
     let y1 = y0 + cell_height;
+    let (cx0, cy0, cx1, cy1) = cursor_bounds(x0, y0, x1, y1);
     let color = rgb(design::color(spec.theme.cursor));
 
     match snapshot.cursor.kind {
         CursorKind::Block => {
-            surface.fill_rect(x0, y0, x1, y1, color);
-            surface.mark_ink(x0, y0, x1, y1);
+            surface.fill_caret(cx0, cy0, cx1, cy1, color, CURSOR_COVERAGE);
             if let Some(cell) = snapshot.cell(col, row) {
                 let flags = cell.flags;
                 if !flags.intersects(
@@ -632,8 +632,8 @@ fn paint_cursor(
                     && glyph.width > 0
                     && glyph.height > 0
                 {
-                    let x = x0 + glyph.left;
-                    let y = y0 + baseline - glyph.top;
+                    let x = cx0 + glyph.left;
+                    let y = cy0 + baseline - glyph.top;
                     if glyph.color {
                         surface.blend_rgba(x, y, &glyph);
                     } else {
@@ -646,8 +646,8 @@ fn paint_cursor(
                         && glyph.width > 0
                         && glyph.height > 0
                     {
-                        let x = x0 + glyph.left;
-                        let y = y0 + baseline - glyph.top;
+                        let x = cx0 + glyph.left;
+                        let y = cy0 + baseline - glyph.top;
                         if glyph.color {
                             surface.blend_rgba(x, y, &glyph);
                         } else {
@@ -658,16 +658,41 @@ fn paint_cursor(
             }
         }
         CursorKind::Beam => {
-            let width = 2.min(cell_width).max(1);
-            surface.fill_rect(x0, y0, x0 + width, y1, color);
-            surface.mark_ink(x0, y0, x0 + width, y1);
+            let width = 2.min(cx1 - cx0).max(1);
+            surface.fill_rect(cx0, cy0, cx0 + width, cy1, color);
+            surface.mark_ink(cx0, cy0, cx0 + width, cy1);
         }
         CursorKind::Underline => {
-            let thickness = 2.min(cell_height).max(1);
-            surface.fill_rect(x0, y1 - thickness, x1, y1, color);
-            surface.mark_ink(x0, y1 - thickness, x1, y1);
+            let thickness = 2.min(cy1 - cy0).max(1);
+            surface.fill_rect(cx0, cy1 - thickness, cx1, cy1, color);
+            surface.mark_ink(cx0, cy1 - thickness, cx1, cy1);
         }
     }
+}
+
+/// Physical-pixel inset from the cell edge for every caret shape.
+pub(crate) const CURSOR_INSET_PX: i32 = 1;
+/// Physical-pixel corner rounding for the block caret.
+pub(crate) const CURSOR_RADIUS_PX: i32 = 2;
+/// Coverage of the block caret fill, so the window tint shows through.
+pub(crate) const CURSOR_COVERAGE: u8 = 235;
+
+/// Inset a caret rectangle by one physical pixel on every side.
+///
+/// Degenerate cells keep their full extent rather than collapsing, so the
+/// caret always covers at least one pixel and never leaves the cell.
+pub(crate) fn cursor_bounds(x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32, i32, i32) {
+    let inset_x = if x1 - x0 > 2 * CURSOR_INSET_PX {
+        CURSOR_INSET_PX
+    } else {
+        0
+    };
+    let inset_y = if y1 - y0 > 2 * CURSOR_INSET_PX {
+        CURSOR_INSET_PX
+    } else {
+        0
+    };
+    (x0 + inset_x, y0 + inset_y, x1 - inset_x, y1 - inset_y)
 }
 
 /// Intermediate surface: straight sRGB plus an ink coverage byte in the alpha
@@ -716,6 +741,38 @@ impl Surface {
                 row[index] = color[0];
                 row[index + 1] = color[1];
                 row[index + 2] = color[2];
+            }
+        }
+    }
+
+    /// Fills an inset caret rectangle with rounded corners, blending `color`
+    /// at `coverage` over the cell beneath and marking the result as ink.
+    fn fill_caret(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], coverage: u8) {
+        let radius = CURSOR_RADIUS_PX
+            .min((x1 - x0) / 2)
+            .min((y1 - y0) / 2)
+            .max(0);
+        let bands = [
+            (x0 + radius, y0, x1 - radius, y0 + radius),
+            (x0, y0 + radius, x1, y1 - radius),
+            (x0 + radius, y1 - radius, x1 - radius, y1),
+        ];
+        for (bx0, by0, bx1, by1) in bands {
+            let Some((bx0, by0, bx1, by1)) = self.bounds(bx0, by0, bx1, by1) else {
+                continue;
+            };
+            for y in by0..by1 {
+                let row = &mut self.rgba[y * self.width * 4..];
+                for x in bx0..bx1 {
+                    let index = x * 4;
+                    let inverse = 255 - u32::from(coverage);
+                    for channel in 0..3 {
+                        let source = u32::from(color[channel]) * u32::from(coverage);
+                        let destination = u32::from(row[index + channel]) * inverse;
+                        row[index + channel] = ((source + destination + 127) / 255).min(255) as u8;
+                    }
+                    row[index + 3] = 255;
+                }
             }
         }
     }
@@ -1167,6 +1224,8 @@ mod tests {
         let mut snapshot = Snapshot::empty(4, 2);
         snapshot.cursor.visible = true;
         snapshot.cursor.kind = CursorKind::Block;
+        snapshot.cursor.col = 2;
+        snapshot.cursor.row = 1;
         snapshot.selection = vec![illness_term::SelectionSpan {
             start: (0, 0),
             end: (0, 3),
@@ -1174,9 +1233,27 @@ mod tests {
 
         let image = render_surface(&mut atlas, &snapshot, &spec).expect("software surface");
         assert!(image.pixels.iter().all(|pixel| pixel.a() == 255));
+        // The caret blends the cursor colour at reduced coverage over the cell,
+        // inset and rounded, so its centre is a mix rather than a solid glyph.
+        let cell_width = metrics.width_px as usize;
+        let cell_height = metrics.height_px as usize;
+        let x = 2 * cell_width + cell_width / 2;
+        let y = cell_height + cell_height / 2;
+        let pixel = image.pixels[y * image.size[0] + x];
         let cursor = design::color(theme.cursor);
-        assert!(image.pixels.iter().any(|pixel| {
-            pixel.r() == cursor.r() && pixel.g() == cursor.g() && pixel.b() == cursor.b()
-        }));
+        let bg = design::color(theme.bg);
+        let mix = |src: u8, dst: u8| {
+            (u32::from(src) * u32::from(CURSOR_COVERAGE)
+                + u32::from(dst) * (255 - u32::from(CURSOR_COVERAGE))
+                + 127)
+                / 255
+        };
+        assert_eq!(pixel.r() as u32, mix(cursor.r(), bg.r()));
+        assert_eq!(pixel.g() as u32, mix(cursor.g(), bg.g()));
+        assert_eq!(pixel.b() as u32, mix(cursor.b(), bg.b()));
+        // The cell origin stays clear, so the caret no longer bleeds into the
+        // neighbouring cell.
+        let corner = image.pixels[cell_height * image.size[0] + 2 * cell_width];
+        assert_ne!(corner.r() as u32, mix(cursor.r(), bg.r()));
     }
 }

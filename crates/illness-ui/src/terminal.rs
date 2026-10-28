@@ -2650,10 +2650,17 @@ fn paint_cursor(
         rect.set_width(metrics.width * 2.0);
     }
     rect = snap_rect(rect, ppp);
+    let fill = cursor_fill_rect(rect, ppp);
     let color = design::color(theme.cursor);
+    let caret = Color32::from_rgba_unmultiplied(
+        color.r(),
+        color.g(),
+        color.b(),
+        (CURSOR_FILL_ALPHA * 255.0).round() as u8,
+    );
     match snapshot.cursor.kind {
         CursorKind::Block => {
-            painter.rect_filled(rect, 0.0, color);
+            painter.rect_filled(fill, cursor_corner_radius(ppp), caret);
             if let Some(cell) = snapshot.cell(col, row) {
                 let flags = cell.flags;
                 if !flags.intersects(
@@ -2663,10 +2670,10 @@ fn paint_cursor(
                 ) && cell.ch != ' '
                     && let Some(glyph) = atlas.glyph(cell.ch, glyph_style(flags))
                 {
-                    atlas.paint_glyph(painter, rect.min, &glyph, design::color(theme.bg));
+                    atlas.paint_glyph(painter, fill.min, &glyph, design::color(theme.bg));
                     for &mark in snapshot.zero_width(cell) {
                         if let Some(glyph) = atlas.glyph(mark, glyph_style(flags)) {
-                            atlas.paint_glyph(painter, rect.min, &glyph, design::color(theme.bg));
+                            atlas.paint_glyph(painter, fill.min, &glyph, design::color(theme.bg));
                         }
                     }
                 }
@@ -2675,7 +2682,7 @@ fn paint_cursor(
         CursorKind::Beam => {
             let width = (2.0 / ppp).max(1.0 / ppp);
             painter.rect_filled(
-                Rect::from_min_size(rect.min, vec2(width, rect.height())),
+                Rect::from_min_size(fill.min, vec2(width, fill.height())),
                 0.0,
                 color,
             );
@@ -2684,14 +2691,45 @@ fn paint_cursor(
             let height = (2.0 / ppp).max(1.0 / ppp);
             painter.rect_filled(
                 Rect::from_min_size(
-                    pos2(rect.left(), rect.bottom() - height),
-                    vec2(rect.width(), height),
+                    pos2(fill.left(), fill.bottom() - height),
+                    vec2(fill.width(), height),
                 ),
                 0.0,
                 color,
             );
         }
     }
+}
+
+/// Coverage of the block caret fill, so the window tint shows through.
+const CURSOR_FILL_ALPHA: f32 = 0.92;
+/// Physical-pixel inset from the cell edge for every caret shape.
+const CURSOR_INSET_PX: f32 = 1.0;
+/// Physical-pixel corner rounding for the block caret.
+const CURSOR_RADIUS_PX: f32 = 2.0;
+
+/// Cell rectangle shrunk by one physical pixel on every side.
+///
+/// The block caret must read as a caret, not a cell-sized glyph: the inset
+/// keeps it clear of the neighbouring cells. The result never collapses below
+/// one physical pixel and never leaves the cell, even for degenerate cells.
+fn cursor_fill_rect(cell: Rect, ppp: f32) -> Rect {
+    let ppp = if ppp > 0.0 { ppp } else { 1.0 };
+    let inset = CURSOR_INSET_PX / ppp;
+    let minimum = 1.0 / ppp;
+    let fit = |start: f32, span: f32| {
+        let span = span.max(0.0);
+        let size = (span - 2.0 * inset).max(minimum.min(span));
+        (start + (span - size) * 0.5, size)
+    };
+    let (x, width) = fit(cell.left(), cell.width());
+    let (y, height) = fit(cell.top(), cell.height());
+    Rect::from_min_size(pos2(x, y), vec2(width, height))
+}
+
+/// Corner radius for the block caret, in logical points.
+fn cursor_corner_radius(ppp: f32) -> f32 {
+    CURSOR_RADIUS_PX / if ppp > 0.0 { ppp } else { 1.0 }
 }
 
 pub(crate) fn cell_colors(cell: &SnapshotCell, theme: &Theme) -> (Color32, Color32) {
@@ -3213,6 +3251,60 @@ mod tests {
             TerminalView::cell_at(pos2(7.9, 16.0), rect, &metrics(), (10, 2)),
             None
         );
+    }
+
+    #[test]
+    fn cursor_fill_rect_insets_one_physical_pixel() {
+        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let cell = Rect::from_min_size(pos2(8.0, 16.0), vec2(9.0, 18.0));
+            let fill = cursor_fill_rect(cell, ppp);
+            let inset = 1.0 / ppp;
+            assert!(
+                ((fill.left() - cell.left()) * ppp - 1.0).abs() < 1e-4,
+                "ppp {ppp}: left inset is not one physical pixel"
+            );
+            assert!(
+                ((fill.top() - cell.top()) * ppp - 1.0).abs() < 1e-4,
+                "ppp {ppp}: top inset is not one physical pixel"
+            );
+            assert!(
+                ((cell.right() - fill.right()) * ppp - 1.0).abs() < 1e-4,
+                "ppp {ppp}: right inset is not one physical pixel"
+            );
+            assert!(
+                ((cell.bottom() - fill.bottom()) * ppp - 1.0).abs() < 1e-4,
+                "ppp {ppp}: bottom inset is not one physical pixel"
+            );
+            assert!((fill.width() - (9.0 - 2.0 * inset)).abs() < 1e-4);
+            assert!((fill.height() - (18.0 - 2.0 * inset)).abs() < 1e-4);
+            assert!(cell.contains_rect(fill), "ppp {ppp}: caret leaves the cell");
+        }
+    }
+
+    #[test]
+    fn cursor_fill_rect_keeps_one_pixel_and_stays_inside() {
+        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            for size in [1.0, 4.0, 9.0] {
+                let cell = Rect::from_min_size(Pos2::ZERO, vec2(size / ppp, 18.0));
+                let fill = cursor_fill_rect(cell, ppp);
+                assert!(
+                    fill.width() * ppp >= 1.0 - 1e-4,
+                    "ppp {ppp}, {size}px cell: caret collapsed below one pixel"
+                );
+                assert!(
+                    fill.height() * ppp >= 1.0 - 1e-4,
+                    "ppp {ppp}, {size}px cell: caret collapsed below one pixel"
+                );
+                assert!(cell.contains_rect(fill), "ppp {ppp}: caret leaves the cell");
+            }
+        }
+    }
+
+    #[test]
+    fn cursor_corner_radius_is_two_physical_pixels() {
+        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            assert!((cursor_corner_radius(ppp) * ppp - 2.0).abs() < 1e-4);
+        }
     }
 
     #[test]
