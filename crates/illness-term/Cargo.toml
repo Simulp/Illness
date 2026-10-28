@@ -12,6 +12,7 @@ thiserror.workspace = true
 crossbeam-channel.workspace = true
 log.workspace = true
 alacritty_terminal.workspace = true
+polling = "3.8"
 
 [lints]
 workspace = true

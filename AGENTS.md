@@ -29,8 +29,10 @@ Illness is a Windows-first terminal emulator: Alacritty's VT core plus an egui s
   nearest sampling. UI text is a separate path: hinting on, subpixel binning off, and every
   UI font size snapped with `design::snap_ui_size(size, ppp)`.
 - Colors come from `Theme`/`Tokens`; do not hard-code UI hex values in widgets.
-- No `unsafe` outside `apps/illness/src/platform.rs` and
-  `crates/illness_explorer_command_injector/src/` (Win32 COM interop).
+- No `unsafe` outside `apps/illness/src/platform.rs`,
+  `crates/illness_explorer_command_injector/src/` (Win32 COM interop) and
+  `crates/illness-term/src/query_replies.rs` (the upstream `EventedReadWrite::register` trait
+  method is `unsafe fn`, so the PTY wrapper must forward it).
 - Keep `clipboard_shortcuts: false`: the terminal owns Ctrl+C/V; the app handles
   Ctrl+Shift+C/V itself.
 - Scrollback and cursor settings are captured in `SpawnSpec`; they apply to new tabs.

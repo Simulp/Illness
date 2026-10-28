@@ -2,6 +2,9 @@
 
 const ESC: u8 = 0x1b;
 
+/// Kitty keyboard protocol flag 1: disambiguate escape codes.
+const KITTY_DISAMBIGUATE: u8 = 1;
+
 /// Modifier state for a key or mouse event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Mods {
@@ -86,6 +89,8 @@ pub struct KeyModes {
     pub bracketed_paste: bool,
     /// Send ESC + CR for Shift+Enter instead of a plain CR.
     pub shift_enter_newline: bool,
+    /// Raw kitty keyboard protocol flags advertised by the child.
+    pub kitty_keyboard: u8,
 }
 
 impl Default for KeyModes {
@@ -94,6 +99,7 @@ impl Default for KeyModes {
             app_cursor: false,
             bracketed_paste: false,
             shift_enter_newline: true,
+            kitty_keyboard: 0,
         }
     }
 }
@@ -117,6 +123,12 @@ pub enum MouseButton {
 }
 
 /// Encode a key press for the PTY.
+///
+/// With the kitty keyboard protocol's disambiguate flag set, keys that the
+/// legacy encoding cannot tell apart are sent as `CSI ... u` reports, the
+/// protocol's progress flag 1. Report-alternate-keys (2), report-event-types
+/// (4) and report-associated-text (16) are ignored: we only encode presses,
+/// and an omitted event-type suffix already means "press".
 pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
     let KeyInput {
         key,
@@ -124,17 +136,30 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
         mods,
         repeat: _,
     } = input;
+    let kitty = modes.kitty_keyboard & KITTY_DISAMBIGUATE != 0;
+    let modified = mods.shift || mods.ctrl || mods.alt;
 
     match key {
-        // Shift+Enter sends ESC + CR, the sequence terminal-setup helpers register for
-        // a newline in TUI clients. This is configurable because a plain shell prompt
-        // reads a leading ESC as RevertLine and clears the line. Ctrl+Shift+Enter
-        // always stays CR.
-        Key::Enter if mods.shift && !mods.ctrl && modes.shift_enter_newline => vec![ESC, 0x0d],
-        Key::Enter => single(0x0d, mods.alt),
+        Key::Enter => {
+            if kitty && modified {
+                // Shift+Enter is CSI 13;2u, Ctrl+Shift+Enter CSI 13;6u.
+                csi_u(13, mods)
+            } else if mods.shift && !mods.ctrl && modes.shift_enter_newline {
+                // Shift+Enter sends ESC + CR, the sequence terminal-setup helpers
+                // register for a newline in TUI clients. This is configurable
+                // because a plain shell prompt reads a leading ESC as RevertLine
+                // and clears the line. Ctrl+Shift+Enter always stays CR.
+                vec![ESC, 0x0d]
+            } else {
+                single(0x0d, mods.alt)
+            }
+        }
+        Key::Tab if kitty && modified => csi_u(9, mods),
         Key::Tab if mods.shift => vec![ESC, b'[', b'Z'],
         Key::Tab => single(0x09, mods.alt),
+        Key::Backspace if kitty && modified => csi_u(127, mods),
         Key::Backspace => single(0x7f, mods.alt),
+        Key::Escape if kitty && modified => csi_u(27, mods),
         Key::Escape => single(ESC, mods.alt),
         Key::Up => arrow(b'A', mods, modes.app_cursor),
         Key::Down => arrow(b'B', mods, modes.app_cursor),
@@ -158,8 +183,8 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
         Key::F10 => tilde(21, mods),
         Key::F11 => tilde(23, mods),
         Key::F12 => tilde(24, mods),
-        Key::Space => encode_char(' ', text.as_deref(), mods),
-        Key::Char(c) => encode_char(c, text.as_deref(), mods),
+        Key::Space => encode_char(' ', text.as_deref(), mods, kitty),
+        Key::Char(c) => encode_char(c, text.as_deref(), mods, kitty),
     }
 }
 
@@ -246,7 +271,11 @@ fn single(byte: u8, alt: bool) -> Vec<u8> {
     if alt { vec![ESC, byte] } else { vec![byte] }
 }
 
-fn encode_char(c: char, text: Option<&str>, mods: Mods) -> Vec<u8> {
+fn encode_char(c: char, text: Option<&str>, mods: Mods, kitty: bool) -> Vec<u8> {
+    if kitty && (mods.shift || mods.ctrl || mods.alt) {
+        return csi_u(c as u32, mods);
+    }
+
     if mods.ctrl
         && let Some(byte) = ctrl_byte(c)
     {
@@ -295,6 +324,13 @@ fn modifier_param(mods: Mods) -> Option<u8> {
 
 fn csi_modified(final_byte: u8, param: u8) -> Vec<u8> {
     format!("\x1b[1;{param}{}", char::from(final_byte)).into_bytes()
+}
+
+fn csi_u(codepoint: u32, mods: Mods) -> Vec<u8> {
+    match modifier_param(mods) {
+        Some(param) => format!("\x1b[{codepoint};{param}u").into_bytes(),
+        None => format!("\x1b[{codepoint}u").into_bytes(),
+    }
 }
 
 fn csi_simple(final_byte: u8, mods: Mods) -> Vec<u8> {
@@ -401,6 +437,102 @@ mod tests {
         KeyModes {
             app_cursor: true,
             ..KeyModes::default()
+        }
+    }
+
+    fn kitty() -> KeyModes {
+        KeyModes {
+            kitty_keyboard: 1,
+            ..KeyModes::default()
+        }
+    }
+
+    #[test]
+    fn disambiguate_off_keeps_every_existing_case_byte_identical() {
+        let cases: [(KeyInput, &[u8]); 9] = [
+            (key(Key::Char('a'), CTRL), b"\x01"),
+            (key(Key::Char('a'), CTRL_SHIFT), b"\x01"),
+            (key(Key::Enter, SHIFT), b"\x1b\r"),
+            (key(Key::Enter, CTRL_SHIFT), b"\r"),
+            (key(Key::Enter, ALT), b"\x1b\r"),
+            (key(Key::Tab, SHIFT), b"\x1b[Z"),
+            (key(Key::Char('1'), SHIFT_ALT), b"\x1b1"),
+            (key(Key::Up, CTRL), b"\x1b[1;5A"),
+            (key(Key::F5, SHIFT), b"\x1b[15;2~"),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(encode_key(input, plain()), expected);
+        }
+    }
+
+    #[test]
+    fn shift_enter_kitty_is_13_2_u() {
+        assert_eq!(encode_key(key(Key::Enter, SHIFT), kitty()), b"\x1b[13;2u");
+    }
+
+    #[test]
+    fn ctrl_shift_enter_kitty_is_13_6_u() {
+        assert_eq!(
+            encode_key(key(Key::Enter, CTRL_SHIFT), kitty()),
+            b"\x1b[13;6u"
+        );
+    }
+
+    #[test]
+    fn plain_enter_stays_cr_under_kitty() {
+        assert_eq!(encode_key(key(Key::Enter, NONE), kitty()), b"\r");
+    }
+
+    #[test]
+    fn ctrl_shift_a_kitty_is_97_6_u() {
+        assert_eq!(
+            encode_key(typed(Key::Char('a'), "a", CTRL_SHIFT), kitty()),
+            b"\x1b[97;6u"
+        );
+    }
+
+    #[test]
+    fn alt_shift_1_kitty_uses_the_codepoint() {
+        assert_eq!(
+            encode_key(key(Key::Char('1'), SHIFT_ALT), kitty()),
+            b"\x1b[49;4u"
+        );
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn arrow_with_ctrl_kitty_is_1_5_A() {
+        assert_eq!(encode_key(key(Key::Up, CTRL), kitty()), b"\x1b[1;5A");
+        assert_eq!(
+            encode_key(key(Key::Down, CTRL), app_cursor_kitty()),
+            b"\x1b[1;5B"
+        );
+    }
+
+    #[test]
+    fn f5_with_shift_kitty_is_15_2_tilde() {
+        assert_eq!(encode_key(key(Key::F5, SHIFT), kitty()), b"\x1b[15;2~");
+    }
+
+    #[test]
+    fn kitty_off_still_uses_legacy_bytes() {
+        assert_eq!(
+            encode_key(key(Key::Char('a'), CTRL_SHIFT), plain()),
+            b"\x01"
+        );
+        assert_eq!(encode_key(key(Key::Enter, SHIFT), plain()), b"\x1b\r");
+        assert_eq!(
+            encode_key(key(Key::Char('1'), SHIFT_ALT), plain()),
+            b"\x1b1"
+        );
+        assert_eq!(encode_key(key(Key::Tab, SHIFT), plain()), b"\x1b[Z");
+    }
+
+    fn app_cursor_kitty() -> KeyModes {
+        KeyModes {
+            app_cursor: true,
+            ..kitty()
         }
     }
 

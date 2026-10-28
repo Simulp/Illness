@@ -274,6 +274,9 @@ struct Tab {
     accent: Rgb,
     /// Whether the PTY currently believes this tab has focus (DECSET 1004).
     focus_reported: bool,
+    /// Last light/dark value written for DEC mode 2031, if the child asked for
+    /// reports. `None` means the child has not been told the current scheme.
+    reported_scheme: Option<bool>,
     /// Spawn time and whether the user has interacted with this tab. A shell
     /// that exits before use is a failed profile, not a normal exit.
     spawned_at: Instant,
@@ -306,6 +309,7 @@ impl Tab {
             cwd,
             accent: profile.accent,
             focus_reported: false,
+            reported_scheme: None,
             spawned_at: Instant::now(),
             user_acted: false,
             recovery: false,
@@ -2961,6 +2965,33 @@ impl IllnessApp {
         }
     }
 
+    /// Tell every live session the current light/dark mode when it changed.
+    ///
+    /// Runs once per frame: a session that attached this frame gets the scheme
+    /// once, a theme switch reaches every tab, and `reported_scheme` makes the
+    /// repeat a no-op. A tab whose child has not enabled DEC mode 2031 keeps
+    /// `reported_scheme` cleared, so enabling it later still gets a report.
+    fn sync_color_scheme(&mut self) {
+        let dark = scheme_is_dark(self.theme.bg);
+        for entry in &mut self.tabs {
+            let TabEntry::Terminal(tab) = entry else {
+                continue;
+            };
+            let Some(session) = tab.session.as_ref() else {
+                tab.reported_scheme = None;
+                continue;
+            };
+            if !session.color_scheme_reporting() {
+                tab.reported_scheme = None;
+                continue;
+            }
+            if tab.reported_scheme != Some(dark) {
+                session.set_color_scheme(dark);
+                tab.reported_scheme = Some(dark);
+            }
+        }
+    }
+
     fn clamp_active(&mut self) {
         if self.tabs.is_empty() {
             self.active = 0;
@@ -3581,6 +3612,7 @@ impl IllnessApp {
         self.clamp_active();
         self.update_window_title(&ctx);
         self.sync_focus();
+        self.sync_color_scheme();
     }
 
     pub fn clear_color(&self) -> [f32; 4] {
@@ -5024,6 +5056,15 @@ fn color_response(index: usize, theme: &Theme) -> String {
     let green = u16::from(color.g) * 257;
     let blue = u16::from(color.b) * 257;
     format!("\x1b]{prefix};rgb:{red:04x}/{green:04x}/{blue:04x}\x07")
+}
+
+/// Whether a theme background reads as dark.
+///
+/// Uses the classic 299/587/114 luminance weights. DEC mode 2031 only has two
+/// answers, so the threshold sits at 128 and mid grey counts as dark, matching
+/// what most TUIs assume.
+fn scheme_is_dark(rgb: Rgb) -> bool {
+    (u32::from(rgb.r) * 299 + u32::from(rgb.g) * 587 + u32::from(rgb.b) * 114) / 1000 <= 128
 }
 
 fn removal_closes_window(remaining: usize) -> bool {
@@ -8132,5 +8173,31 @@ mod tests {
             &[Event::Text("x".to_string())],
             true
         ));
+    }
+
+    #[test]
+    fn scheme_is_dark_classifies_black_white_and_grey() {
+        assert!(scheme_is_dark(Rgb::new(0, 0, 0)));
+        assert!(!scheme_is_dark(Rgb::new(255, 255, 255)));
+        // The threshold is inclusive: exactly 128 is still dark.
+        assert!(scheme_is_dark(Rgb::new(128, 128, 128)));
+        assert!(!scheme_is_dark(Rgb::new(129, 129, 129)));
+        // Weighting is green-dominant, so a saturated green reads as light even
+        // though two of its channels are zero.
+        assert!(!scheme_is_dark(Rgb::new(0, 255, 0)));
+        assert!(scheme_is_dark(Rgb::new(0, 0, 255)));
+    }
+
+    #[test]
+    fn every_builtin_theme_classifies_consistently_with_its_name() {
+        for theme in Theme::all() {
+            assert_eq!(
+                scheme_is_dark(theme.bg),
+                !theme.is_light(),
+                "{} background {} disagrees with `Theme::is_light`",
+                theme.name,
+                theme.bg.hex()
+            );
+        }
     }
 }

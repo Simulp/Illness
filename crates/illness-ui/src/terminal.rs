@@ -1325,6 +1325,7 @@ impl TerminalView {
                         app_cursor: self.modes.app_cursor,
                         bracketed_paste: self.modes.bracketed_paste,
                         shift_enter_newline: config.shift_enter_newline,
+                        kitty_keyboard: self.modes.kitty_keyboard,
                     },
                 );
                 for _ in 0..count {
@@ -2254,6 +2255,7 @@ impl TerminalView {
             app_cursor: modes.app_cursor,
             bracketed_paste: modes.bracketed_paste,
             shift_enter_newline,
+            kitty_keyboard: modes.kitty_keyboard,
         };
         let mut bytes = Vec::new();
 

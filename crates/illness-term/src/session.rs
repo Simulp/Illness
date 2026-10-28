@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -25,6 +25,9 @@ use anyhow::Context;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use illness_core::CursorKind;
 
+use crate::query_replies::{
+    QueryAnsweringPty, color_scheme_notification, pack_cell_px, unpack_cell_px,
+};
 use crate::snapshot::{
     Cursor, GridSize, SelectionSpan, SelectionType, Side, Snapshot, SnapshotCell,
 };
@@ -199,8 +202,12 @@ pub struct Session {
     title: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
     hyperlinks: Mutex<HashMap<u32, String>>,
-    /// Cell pixel size from the last spawn or resize, used to answer `CSI 14 t`.
-    cell_px: Mutex<(u16, u16)>,
+    /// Cell pixel size from the last spawn or resize, shared with the PTY query scanner so
+    /// `CSI 16 t` always reports the live value.
+    pty_cell_px: Arc<AtomicU32>,
+    /// DEC mode 2031, shared with the PTY query scanner. When set, the child wants
+    /// `CSI ? 997 n` reports after every light/dark change.
+    color_scheme_reporting: Arc<AtomicBool>,
     /// Native PID of the shell process attached to the PTY.
     child_pid: Option<u32>,
 }
@@ -248,6 +255,9 @@ impl Session {
         let child_pid = pty.child_watcher().pid().map(|pid| pid.get());
         #[cfg(not(target_os = "windows"))]
         let child_pid = None;
+        let pty = QueryAnsweringPty::new(pty, cell_px);
+        let pty_cell_px = pty.cell_px_handle();
+        let color_scheme_reporting = pty.color_scheme_reporting_handle();
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)
             .context("failed to start terminal event loop")?;
         let sender = event_loop.channel();
@@ -262,7 +272,8 @@ impl Session {
             title,
             exited,
             hyperlinks: Mutex::new(HashMap::new()),
-            cell_px: Mutex::new(cell_px),
+            pty_cell_px,
+            color_scheme_reporting,
             child_pid,
         })
     }
@@ -288,10 +299,8 @@ impl Session {
             let mut term = self.term.lock();
             term.resize(grid);
         }
-        *self
-            .cell_px
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cell_px;
+        self.pty_cell_px
+            .store(pack_cell_px(cell_px), Ordering::Relaxed);
         self.send(Msg::Resize(window_size(grid, cell_px)));
     }
 
@@ -304,10 +313,7 @@ impl Session {
             let term = self.term.lock();
             (term.columns(), term.screen_lines())
         };
-        let cell_px = *self
-            .cell_px
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cell_px = unpack_cell_px(self.pty_cell_px.load(Ordering::Relaxed));
         window_size(GridSize::new(cols, rows), cell_px)
     }
 
@@ -509,6 +515,22 @@ impl Session {
         self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT)
     }
 
+    /// Whether the child asked for light/dark reports (DECSET 2031).
+    pub fn color_scheme_reporting(&self) -> bool {
+        self.color_scheme_reporting.load(Ordering::Acquire)
+    }
+
+    /// Tell the child the current colour scheme: `CSI ? 997;1 n` for dark, `;2 n` for light.
+    ///
+    /// Writes through [`Session::write`], i.e. the event loop's `Msg::Input` path, so it shares
+    /// the ordering of all other input. Nothing is written unless the child enabled DEC mode
+    /// 2031 first.
+    pub fn set_color_scheme(&self, dark: bool) {
+        if let Some(bytes) = color_scheme_notification(self.color_scheme_reporting(), dark) {
+            self.write(bytes);
+        }
+    }
+
     /// Set the window title locally and notify the UI.
     pub fn write_title(&self, title: &str) {
         set_title(&self.title, Some(title.to_owned()));
@@ -567,7 +589,8 @@ impl Session {
             title,
             exited,
             hyperlinks: Mutex::new(HashMap::new()),
-            cell_px: Mutex::new((8, 16)),
+            pty_cell_px: Arc::new(AtomicU32::new(pack_cell_px((8, 16)))),
+            color_scheme_reporting: Arc::new(AtomicBool::new(false)),
             child_pid: None,
         }
     }
@@ -1184,7 +1207,9 @@ mod tests {
     }
 
     #[test]
-    fn csi_16t_stays_unanswered() {
+    fn alacritty_term_leaves_csi_16t_unanswered() {
+        // The PTY query wrapper answers this before it reaches `Term`; at the parser level it
+        // stays silent, which is why the wrapper exists.
         let (_term, listener) = fed_term(
             term_config(SCROLLBACK_LINES, CursorKind::Block),
             80,
@@ -1212,6 +1237,16 @@ mod tests {
         assert_eq!(after.num_cols, size.num_cols);
         assert_eq!(after.cell_width, size.cell_width);
         assert_eq!(after.cell_height, size.cell_height);
+    }
+
+    #[test]
+    fn color_scheme_reports_wait_for_child_opt_in() {
+        let session = session(20, 5);
+        assert!(!session.color_scheme_reporting());
+        // Without a reporter the call is a no-op: it must not panic or queue input.
+        session.set_color_scheme(true);
+        session.set_color_scheme(false);
+        assert!(!session.color_scheme_reporting());
     }
 
     #[test]

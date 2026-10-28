@@ -1282,6 +1282,7 @@ dependencies = [
  "crossbeam-channel",
  "illness-core",
  "log",
+ "polling",
  "thiserror 2.0.21",
 ]
 
