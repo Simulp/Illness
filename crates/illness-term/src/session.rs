@@ -35,14 +35,25 @@ use crate::snapshot::{
 /// Default scrollback used by [`SpawnSpec`].
 const SCROLLBACK_LINES: usize = 10_000;
 
-/// Pops the kitty keyboard mode stack, fed into our own `Term` by
-/// [`Session::reset_terminal`].
+/// Modes a killed TUI leaves latched that reset clears: mouse reporting in every
+/// encoding alacritty tracks, plus focus in/out reports. A dead `htop`/`less` can latch
+/// these without ever pushing a kitty mode, so the kitty pop alone is not enough.
+const RESET_POINTER_MODES: TermMode =
+    TermMode::from_bits_truncate(TermMode::MOUSE_MODE.bits() | TermMode::FOCUS_IN_OUT.bits());
+
+/// Feed parsed by our own `Term` in [`Session::reset_terminal`].
 ///
-/// Eight entries is the stack depth the kitty protocol requires every terminal to
-/// support, so one pop clears what a real TUI leaves behind. Nothing else changes:
-/// bracketed paste, the alternate screen, mouse modes, scrollback, and the child's
-/// own state all stay as the program left them.
-const KITTY_POP_ALL: &[u8] = b"\x1b[<8u";
+/// `CSI < 4096 u` pops more than the kitty protocol's 4096-entry stack limit, so every
+/// wedged push is gone; one 8-entry pop leaves the mode set after a handful of launches.
+/// The mouse and focus disables cover a killed app that never used kitty at all.
+/// `?1049l` (alternate screen), `?2004l` (bracketed paste), and DEC 2031 are absent on
+/// purpose: a live shell or TUI legitimately owns those, and clearing them would desync
+/// our copy from the child's.
+const RESET_MODES_FEED: &[u8] = concat!(
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l",
+    "\x1b[<4096u",
+)
+.as_bytes();
 
 /// Bit offset of the kitty keyboard flags inside `TermMode::KITTY_KEYBOARD_PROTOCOL`.
 const KITTY_KEYBOARD_PROTOCOL_SHIFT: u32 = TermMode::DISAMBIGUATE_ESC_CODES.bits().trailing_zeros();
@@ -460,27 +471,33 @@ impl Session {
 
     /// Reset the modes a killed TUI left latched, without touching anything else.
     ///
-    /// Feeds a kitty keyboard pop (`CSI < 8 u`) through the same parser path as output,
-    /// so alacritty clears its keyboard mode stack and nothing else: bracketed paste,
-    /// the alternate screen, mouse modes, scrollback, and the child's own state are
-    /// untouched. There is therefore no desync to guard against, and no refusal case.
+    /// Feeds the pointer-mode disables and a whole-stack kitty keyboard pop
+    /// ([`RESET_MODES_FEED`]) through the same parser path as output, so alacritty
+    /// clears its keyboard mode stack and the mouse/focus modes a dead app left
+    /// behind. Bracketed paste, the alternate screen, DEC 2031, scrollback, and the
+    /// child's own state are untouched: a live shell or TUI legitimately owns them,
+    /// so clearing them would desync the two parsers.
     ///
-    /// Also returns the PTY query scanner to ground, clears DEC mode 2031, drops pending
-    /// replies, bumps the colour-scheme generation, and asks the UI to repaint. Nothing
-    /// is written to the child.
+    /// Also returns the PTY query scanner to ground and drops pending replies. DEC
+    /// 2031 and its generation are app-owned and survive. Nothing is written to the
+    /// child.
     ///
-    /// Returns whether any kitty keyboard flags were actually popped.
+    /// Returns whether any of the cleared modes was actually set before the feed. The
+    /// keyboard half is taken from the state after the pop, so a stack that did not
+    /// fully clear can never report success while Ctrl+C still sends CSI-u.
     pub fn reset_terminal(&self) -> bool {
-        let popped = {
+        let cleared = {
             let mut term = self.term.lock();
-            let had_flags = term.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
-            if had_flags {
-                let mut processor = alacritty_terminal::vte::ansi::Processor::<
-                    alacritty_terminal::vte::ansi::StdSyncHandler,
-                >::new();
-                processor.advance(&mut *term, KITTY_POP_ALL);
-            }
-            had_flags
+            let before = *term.mode();
+            let keyboard_before = before.intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
+            let pointer_before = before.intersects(RESET_POINTER_MODES);
+            let mut processor = alacritty_terminal::vte::ansi::Processor::<
+                alacritty_terminal::vte::ansi::StdSyncHandler,
+            >::new();
+            processor.advance(&mut *term, RESET_MODES_FEED);
+            let keyboard_cleared =
+                keyboard_before && !term.mode().intersects(TermMode::KITTY_KEYBOARD_PROTOCOL);
+            keyboard_cleared || pointer_before
         };
         if let Some(state) = &self.query_state {
             let mut state = state
@@ -488,9 +505,8 @@ impl Session {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.reset();
         }
-        self.color_scheme_generation.fetch_add(1, Ordering::AcqRel);
         (self.waker)();
-        popped
+        cleared
     }
 
     /// Start a selection at a viewport position.
@@ -1377,7 +1393,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_terminal_pops_only_the_kitty_stack() {
+    fn reset_terminal_clears_keyboard_and_mouse_but_keeps_shell_owned_modes() {
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = calls.clone();
         let session = Session::from_term_for_test_with_waker(
@@ -1388,7 +1404,7 @@ mod tests {
             }),
         );
         session
-            .feed_for_test(b"\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h\x1b[>5u\x1b]0;title\x07");
+            .feed_for_test(b"\x1b[?1049h\x1b[?2004h\x1b[?1002h\x1b[?1006h\x1b[>5u\x1b]0;title\x07");
         assert_eq!(session.term_modes().kitty_keyboard, 5);
 
         // Put the scanner mid-paste with DEC 2031 on, then reset.
@@ -1404,9 +1420,12 @@ mod tests {
         let generation = session.color_scheme_generation();
         let before = calls.load(Ordering::Relaxed);
 
-        assert!(session.reset_terminal(), "kitty flags were latched");
+        assert!(
+            session.reset_terminal(),
+            "kitty and mouse modes were latched"
+        );
 
-        // Nothing reaches the child; the pop is fed to our own `Term` only.
+        // Nothing reaches the child; the feed goes to our own `Term` only.
         assert!(session.captured_writes_for_test().is_empty());
         {
             let state = session.query_state_for_test();
@@ -1415,26 +1434,83 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert!(state.scanner_in_ground());
         }
-        assert!(!session.color_scheme_reporting());
-        assert_eq!(session.color_scheme_generation(), generation + 1);
+        // DEC 2031 is app-owned: a live TUI keeps the flag and the generation.
+        assert!(session.color_scheme_reporting());
+        assert_eq!(session.color_scheme_generation(), generation);
         assert!(
             calls.load(Ordering::Relaxed) > before,
             "no repaint requested"
         );
 
-        // Only the keyboard flags change: a live TUI keeps its modes in our copy
-        // and in its own, so there is no desync.
+        // The keyboard and mouse flags clear; the alternate screen and bracketed
+        // paste belong to a live shell, so they survive.
         let modes = session.term_modes();
         assert_eq!(modes.kitty_keyboard, 0);
+        assert!(!modes.mouse_reporting);
+        assert!(!modes.sgr_mouse);
         assert!(modes.alternate_screen);
         assert!(modes.bracketed_paste);
-        assert!(modes.mouse_reporting);
-        assert!(modes.sgr_mouse);
         assert_eq!(session.title().as_deref(), Some("title"));
 
-        // A second reset has nothing to pop and says so.
+        // A second reset has nothing left to clear and says so.
         assert!(!session.reset_terminal());
         assert!(session.term_modes().alternate_screen);
+    }
+
+    #[test]
+    fn reset_terminal_clears_a_kitty_stack_deeper_than_eight() {
+        let session = session(20, 5);
+        // A few wedged launches push well past the eight-entry depth one pop covers.
+        for _ in 0..12 {
+            session.feed_for_test(b"\x1b[>5u");
+        }
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+
+        assert!(session.reset_terminal());
+        assert_eq!(
+            session.term_modes().kitty_keyboard,
+            0,
+            "a shallow pop left the keyboard mode set"
+        );
+    }
+
+    #[test]
+    fn reset_terminal_clears_a_mouse_only_wedge() {
+        let session = session(20, 5);
+        // htop-less case: no kitty push, only mouse and focus reporting latched.
+        session.feed_for_test(b"\x1b[?1000h\x1b[?1006h\x1b[?1004h");
+        assert!(session.term_modes().mouse_reporting);
+        assert!(session.focus_reporting());
+
+        assert!(
+            session.reset_terminal(),
+            "a mouse-only wedge must report a reset"
+        );
+        let modes = session.term_modes();
+        assert!(!modes.mouse_reporting);
+        assert!(!modes.sgr_mouse);
+        assert!(!modes.focus_reporting);
+    }
+
+    #[test]
+    fn reset_terminal_leaves_declaration_mode_2031_alone() {
+        let session = session(20, 5);
+        {
+            let state = session.query_state_for_test();
+            let mut state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.scan_for_test(b"\x1b[?2031h");
+        }
+        assert!(session.color_scheme_reporting());
+        let generation = session.color_scheme_generation();
+
+        session.reset_terminal();
+
+        // A live TUI keeps its theme sync after a reset.
+        assert!(session.color_scheme_reporting());
+        assert_eq!(session.color_scheme_generation(), generation);
+        assert_eq!(generation, 1);
     }
 
     #[test]

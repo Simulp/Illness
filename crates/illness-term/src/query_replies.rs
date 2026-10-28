@@ -29,9 +29,10 @@ const ESC: u8 = 0x1b;
 /// CAN and SUB abort any control string, exactly like the real parser.
 const CAN: u8 = 0x18;
 const SUB: u8 = 0x1a;
-/// Upper bound on bracketed-paste bytes the scanner keeps counting. Past it the run
-/// stays paste until the real end marker (or CAN/SUB), so an over-budget payload can
-/// never fall back to ground and re-enable query answering or DEC 2031 detection.
+/// Payload size the over-budget paste tests use. A paste run stays inert until the
+/// real end marker (or CAN/SUB), so its length never changes behaviour; only the
+/// bounded marker candidate is tracked.
+#[cfg(test)]
 const PASTE_BYTE_BUDGET: usize = 1024 * 1024;
 /// Parameter bytes kept for one CSI sequence.
 const CSI_PARAMS_CAPACITY: usize = 32;
@@ -137,7 +138,6 @@ pub(crate) struct QueryScanner {
     /// Bytes of a possible `ESC [` sequence seen inside paste content.
     paste_seq: [u8; PASTE_SEQ_CAPACITY],
     paste_seq_len: usize,
-    paste_len: usize,
     color_scheme_reporting: Arc<AtomicBool>,
     /// Bumped on every off→on transition of DEC mode 2031. A child can disable and
     /// re-enable reporting inside one chunk, so a light/dark cache alone would miss
@@ -162,22 +162,21 @@ impl QueryScanner {
             csi,
             paste_seq: [0; PASTE_SEQ_CAPACITY],
             paste_seq_len: 0,
-            paste_len: 0,
             color_scheme_reporting,
             color_scheme_generation,
         }
     }
 
-    /// Return to the ground state, dropping any partial sequence and DEC mode 2031.
+    /// Return to the ground state, dropping any partial sequence.
     ///
     /// [`crate::Session::reset_terminal`] calls this, so a scanner that was
-    /// mid-sequence or inside a pasted block starts over cleanly.
+    /// mid-sequence or inside a pasted block starts over cleanly. DEC mode 2031 is
+    /// app-owned state: clearing it here would stop theme sync for a live TUI, so the
+    /// flag and its generation survive.
     pub(crate) fn reset(&mut self) {
         self.state = State::Ground;
         self.csi.reset();
         self.paste_seq_len = 0;
-        self.paste_len = 0;
-        self.color_scheme_reporting.store(false, Ordering::Release);
     }
 
     /// Scan `data`, appending any reply bytes to `replies` and recording mode changes.
@@ -293,7 +292,6 @@ impl QueryScanner {
             (0, b't') if params == b"16" => push_cell_size_reply(replies, cell_px),
             (0, b'~') if params == b"200" => {
                 self.paste_seq_len = 0;
-                self.paste_len = 0;
                 return State::Paste;
             }
             (b'?', b'h' | b'l') if params_contain(params, 2031) => {
@@ -313,16 +311,10 @@ impl QueryScanner {
     /// marker is recognised. `CSI 16 t`, XTVERSION, and DEC mode 2031 all stay
     /// suppressed until ground state is reached again.
     fn paste_byte(&mut self, byte: u8) -> State {
-        // The budget bounds only the byte counter. Past it the run stays paste until
-        // the real end marker or CAN/SUB, so an over-budget payload can never fall
-        // back to ground and re-enable query answering or DEC 2031 detection.
-        self.paste_len = self.paste_len.saturating_add(1);
-        if self.paste_len == PASTE_BYTE_BUDGET.saturating_add(1) {
-            // Stop carrying a marker candidate across the boundary; the next ESC
-            // starts a fresh one, and the run is still paste.
-            self.paste_seq_len = 0;
-        }
-
+        // Nothing here records a reply or a mode change: the payload stays inert for
+        // any length. Only the bounded 40-byte marker candidate is tracked, and it is
+        // never dropped mid-sequence, so a split end marker is always recognised.
+        //
         // No candidate sequence in progress: only ESC can start one.
         if self.paste_seq_len == 0 {
             if byte == ESC {
@@ -419,13 +411,18 @@ impl QueryShared {
         }
     }
 
-    /// Drop partial scanner state, unanswered replies, and DEC mode 2031.
+    /// Drop partial scanner state and unanswered replies.
     ///
     /// A reply that was only partly written is abandoned mid-sequence, so its
     /// remainder is replaced by the string terminator instead of being truncated.
-    /// Bytes the child never accepted are cleared without a terminator.
+    /// Bytes the child never accepted are cleared without a terminator. An abort
+    /// terminator queued by an earlier reset is left in place so a second reset cannot
+    /// erase the escape that closes the child's abandoned DCS; the write path delivers it.
     pub(crate) fn reset(&mut self) {
         self.scanner.reset();
+        if self.pending.is_empty() || self.pending == STRING_TERMINATOR {
+            return;
+        }
         abort_pending(&mut self.pending, self.partial_written);
         self.partial_written = false;
     }
@@ -1269,6 +1266,47 @@ mod tests {
     }
 
     #[test]
+    fn over_budget_paste_end_marker_straddling_the_budget_returns_to_ground() {
+        let (mut scanner, _reporting) = new_scanner();
+        assert!(feed(&mut scanner, b"\x1b[200~", (8, 16)).is_empty());
+
+        // A 1.2 MiB payload whose `ESC [ 201 ~` starts two bytes before the byte
+        // budget and ends two bytes after it. The candidate counter is small and
+        // survives the boundary, so the marker is still recognised.
+        let mut run = vec![b'x'; PASTE_BYTE_BUDGET - 2];
+        run.extend_from_slice(b"\x1b[201~");
+        run.extend_from_slice(&vec![b'x'; 200 * 1024]);
+        assert!(feed(&mut scanner, &run, (8, 16)).is_empty());
+
+        assert!(
+            scanner.state == State::Ground,
+            "the straddling end marker was lost and the scanner is still paste"
+        );
+        assert_eq!(
+            feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)),
+            b"\x1b[6;16;8t"
+        );
+    }
+
+    #[test]
+    fn two_resets_leave_exactly_one_terminator_pending() {
+        let (mut state, _reporting, _generation) = new_shared();
+        state.pending.extend_from_slice(b"\x1bP>|Illness");
+        state.partial_written = true;
+
+        state.reset();
+        assert_eq!(state.pending_for_test(), STRING_TERMINATOR);
+
+        // A second reset must deliver the abort it already queued, not erase it.
+        state.reset();
+        assert_eq!(
+            state.pending_for_test(),
+            STRING_TERMINATOR,
+            "the abandoned DCS terminator was dropped"
+        );
+    }
+
+    #[test]
     fn reset_clears_the_scanner_and_aborts_a_partial_reply() {
         let (mut state, reporting, _generation) = new_shared();
         state.scan_for_test(b"\x1b[?2031h\x1b[200~");
@@ -1282,7 +1320,8 @@ mod tests {
         state.reset();
 
         assert!(state.scanner_in_ground());
-        assert!(!reporting.load(Ordering::Acquire));
+        // DEC 2031 is app-owned and survives a reset.
+        assert!(reporting.load(Ordering::Acquire));
         // The truncated DCS is closed rather than left unterminated in the child.
         assert_eq!(state.pending_for_test(), STRING_TERMINATOR);
         assert!(!state.partial_written);

@@ -2861,9 +2861,9 @@ impl IllnessApp {
                 self.persist();
             }
             // Clearing modes goes through the session so the shell stops
-            // receiving CSI-u reports for Ctrl+C after a TUI dies. Only the
-            // kitty stack is popped, so a live app's modes stay in sync and no
-            // refusal branch is needed.
+            // receiving CSI-u reports for Ctrl+C after a TUI dies. The feed pops
+            // the whole kitty stack and clears mouse/focus reporting, while
+            // shell-owned modes (alt screen, bracketed paste, DEC 2031) stay.
             Action::ResetTerminal => {
                 let reset = self
                     .active_terminal()
@@ -5366,7 +5366,7 @@ fn paste_gate(overlay_open: bool, text_edit_focused: bool, live_session: bool) -
 /// which cannot return without one, so it reports instead of panicking.
 fn reset_terminal_toast(reset: Option<bool>) -> &'static str {
     match reset {
-        Some(true) => "Terminal modes reset",
+        Some(true) => "Mouse and keyboard modes reset",
         Some(false) => "Nothing to reset",
         None => "No running terminal to reset",
     }
@@ -6770,9 +6770,18 @@ mod tests {
 
     #[test]
     fn reset_terminal_toast_distinguishes_no_session_from_nothing_to_reset() {
-        assert_eq!(reset_terminal_toast(Some(true)), "Terminal modes reset");
+        assert_eq!(
+            reset_terminal_toast(Some(true)),
+            "Mouse and keyboard modes reset"
+        );
         assert_eq!(reset_terminal_toast(Some(false)), "Nothing to reset");
         assert_eq!(reset_terminal_toast(None), "No running terminal to reset");
+        // The success copy names the modes; the no-op copy never claims a reset.
+        assert_ne!(
+            reset_terminal_toast(Some(true)),
+            reset_terminal_toast(Some(false))
+        );
+        assert!(reset_terminal_toast(Some(true)).contains("Mouse"));
     }
 
     #[test]
