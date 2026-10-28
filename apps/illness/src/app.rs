@@ -2902,9 +2902,10 @@ impl IllnessApp {
                     SessionEvent::ColorRequest(index) => {
                         session.write(color_response(index, theme).as_bytes());
                     }
-                    SessionEvent::TextAreaSizeRequest => {
-                        let snapshot = session.snapshot();
-                        let reply = format!("\x1b[8;{};{}t", snapshot.rows, snapshot.cols);
+                    SessionEvent::TextAreaSizeRequest(format) => {
+                        // Alacritty builds the reply; `CSI 14 t` must report pixels, and the
+                        // closure is the only place that knows the requested format.
+                        let reply = format(session.window_size());
                         session.write(reply.as_bytes());
                     }
                     // `is_exited` is set before the event is sent; the tab is

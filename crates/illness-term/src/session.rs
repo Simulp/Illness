@@ -32,6 +32,9 @@ use crate::snapshot::{
 /// Default scrollback used by [`SpawnSpec`].
 const SCROLLBACK_LINES: usize = 10_000;
 
+/// Bit offset of the kitty keyboard flags inside `TermMode::KITTY_KEYBOARD_PROTOCOL`.
+const KITTY_KEYBOARD_PROTOCOL_SHIFT: u32 = TermMode::DISAMBIGUATE_ESC_CODES.bits().trailing_zeros();
+
 /// Description of the child process to launch.
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
@@ -80,10 +83,12 @@ pub struct TermModes {
     pub mouse_motion: bool,
     pub alternate_screen: bool,
     pub focus_reporting: bool,
+    /// Active kitty keyboard protocol flags (the raw mode bits).
+    pub kitty_keyboard: u8,
 }
 
 /// Events emitted by the terminal and PTY event loop.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum SessionEvent {
     Title(String),
     ResetTitle,
@@ -92,13 +97,33 @@ pub enum SessionEvent {
     PtyWrite(Vec<u8>),
     /// Palette index to answer with the active theme color.
     ColorRequest(usize),
-    /// The child asked for the text area size.
-    TextAreaSizeRequest,
+    /// The child asked for the text area size. The closure is alacritty's own formatter, so the
+    /// UI only supplies the live [`WindowSize`] and writes back the returned reply.
+    TextAreaSizeRequest(Arc<dyn Fn(WindowSize) -> String + Sync + Send + 'static>),
     ChildExit(i32),
     CursorBlinkingChange,
     MouseCursorDirty,
     Exit,
     Wakeup,
+}
+
+impl std::fmt::Debug for SessionEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Title(title) => f.debug_tuple("Title").field(title).finish(),
+            Self::ResetTitle => f.write_str("ResetTitle"),
+            Self::Bell => f.write_str("Bell"),
+            Self::ClipboardStore(_) => f.write_str("ClipboardStore"),
+            Self::PtyWrite(_) => f.write_str("PtyWrite"),
+            Self::ColorRequest(index) => f.debug_tuple("ColorRequest").field(index).finish(),
+            Self::TextAreaSizeRequest(_) => f.write_str("TextAreaSizeRequest"),
+            Self::ChildExit(status) => f.debug_tuple("ChildExit").field(status).finish(),
+            Self::CursorBlinkingChange => f.write_str("CursorBlinkingChange"),
+            Self::MouseCursorDirty => f.write_str("MouseCursorDirty"),
+            Self::Exit => f.write_str("Exit"),
+            Self::Wakeup => f.write_str("Wakeup"),
+        }
+    }
 }
 
 /// Forwards alacritty events into the UI channel and wakes the UI thread.
@@ -129,7 +154,7 @@ impl EventListener for EventProxy {
             Event::ClipboardStore(_, text) => Some(SessionEvent::ClipboardStore(text)),
             Event::PtyWrite(text) => Some(SessionEvent::PtyWrite(text.into_bytes())),
             Event::ColorRequest(index, _) => Some(SessionEvent::ColorRequest(index)),
-            Event::TextAreaSizeRequest(_) => Some(SessionEvent::TextAreaSizeRequest),
+            Event::TextAreaSizeRequest(format) => Some(SessionEvent::TextAreaSizeRequest(format)),
             Event::ChildExit(status) => {
                 mark_exited = true;
                 Some(SessionEvent::ChildExit(status.code().unwrap_or(-1)))
@@ -174,6 +199,8 @@ pub struct Session {
     title: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
     hyperlinks: Mutex<HashMap<u32, String>>,
+    /// Cell pixel size from the last spawn or resize, used to answer `CSI 14 t`.
+    cell_px: Mutex<(u16, u16)>,
     /// Native PID of the shell process attached to the PTY.
     child_pid: Option<u32>,
 }
@@ -235,6 +262,7 @@ impl Session {
             title,
             exited,
             hyperlinks: Mutex::new(HashMap::new()),
+            cell_px: Mutex::new(cell_px),
             child_pid,
         })
     }
@@ -260,7 +288,27 @@ impl Session {
             let mut term = self.term.lock();
             term.resize(grid);
         }
+        *self
+            .cell_px
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = cell_px;
         self.send(Msg::Resize(window_size(grid, cell_px)));
+    }
+
+    /// Live window size: the terminal's current grid plus the last known cell pixel size.
+    ///
+    /// Answering `CSI 14 t` through alacritty's own formatter needs both halves, so this reads the
+    /// grid under the terminal lock rather than from the previous frame's snapshot.
+    pub fn window_size(&self) -> WindowSize {
+        let (cols, rows) = {
+            let term = self.term.lock();
+            (term.columns(), term.screen_lines())
+        };
+        let cell_px = *self
+            .cell_px
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        window_size(GridSize::new(cols, rows), cell_px)
     }
 
     /// Scroll the viewport by `delta` lines, positive toward the top.
@@ -519,6 +567,7 @@ impl Session {
             title,
             exited,
             hyperlinks: Mutex::new(HashMap::new()),
+            cell_px: Mutex::new((8, 16)),
             child_pid: None,
         }
     }
@@ -558,6 +607,8 @@ fn term_config(scrollback: usize, cursor: CursorKind) -> TermConfig {
             shape: cursor_shape(cursor),
             blinking: true,
         },
+        // The kitty keyboard protocol is implemented by alacritty but opt-in.
+        kitty_keyboard: true,
         ..TermConfig::default()
     }
 }
@@ -621,6 +672,10 @@ fn modes_from(mode: TermMode) -> TermModes {
         mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
         alternate_screen: mode.contains(TermMode::ALT_SCREEN),
         focus_reporting: mode.contains(TermMode::FOCUS_IN_OUT),
+        // alacritty stores the kitty flags high in `TermMode`; the protocol reports them as the
+        // low byte, so shift them back down to their wire value.
+        kitty_keyboard: ((mode & TermMode::KITTY_KEYBOARD_PROTOCOL).bits()
+            >> KITTY_KEYBOARD_PROTOCOL_SHIFT) as u8,
     }
 }
 
@@ -733,6 +788,48 @@ mod tests {
 
     fn session(cols: usize, rows: usize) -> Session {
         Session::from_term_for_test(cols, rows)
+    }
+
+    /// Captures every alacritty event so tests can inspect the replies a real `Term` emits.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<Event>>>);
+
+    impl Captured {
+        fn take(&self) -> Vec<Event> {
+            std::mem::take(&mut *self.0.lock().expect("captured events"))
+        }
+
+        fn pty_writes(&self) -> Vec<String> {
+            self.take()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::PtyWrite(text) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl EventListener for Captured {
+        fn send_event(&self, event: Event) {
+            self.0.lock().expect("captured events").push(event);
+        }
+    }
+
+    /// Build a term with its own listener and feed it VT bytes.
+    fn fed_term(
+        config: TermConfig,
+        cols: usize,
+        rows: usize,
+        bytes: &[u8],
+    ) -> (Term<Captured>, Captured) {
+        let listener = Captured::default();
+        let mut term = Term::new(config, &GridSize::new(cols, rows), listener.clone());
+        let mut processor = alacritty_terminal::vte::ansi::Processor::<
+            alacritty_terminal::vte::ansi::StdSyncHandler,
+        >::new();
+        processor.advance(&mut term, bytes);
+        (term, listener)
     }
 
     #[test]
@@ -986,6 +1083,135 @@ mod tests {
         assert!(modes.mouse_reporting);
         assert!(!modes.mouse_drag);
         assert!(!modes.mouse_motion);
+    }
+
+    #[test]
+    fn kitty_keyboard_queries_and_mode_stack_are_tracked() {
+        let session = session(20, 5);
+
+        // A bare query reports the empty mode stack.
+        session.feed_for_test(b"\x1b[?u");
+        let writes: Vec<Vec<u8>> = session
+            .events()
+            .try_iter()
+            .filter_map(|event| match event {
+                SessionEvent::PtyWrite(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec![b"\x1b[?0u".to_vec()]);
+        assert_eq!(session.term_modes().kitty_keyboard, 0);
+
+        // Pushing mode 5 must show up in both the reply and `TermModes`.
+        session.feed_for_test(b"\x1b[>5u");
+        session.feed_for_test(b"\x1b[?u");
+        let writes: Vec<Vec<u8>> = session
+            .events()
+            .try_iter()
+            .filter_map(|event| match event {
+                SessionEvent::PtyWrite(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec![b"\x1b[?5u".to_vec()]);
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+        assert_eq!(session.snapshot().modes.kitty_keyboard, 5);
+
+        // Popping restores the empty stack.
+        session.feed_for_test(b"\x1b[<u");
+        session.feed_for_test(b"\x1b[?u");
+        let writes: Vec<Vec<u8>> = session
+            .events()
+            .try_iter()
+            .filter_map(|event| match event {
+                SessionEvent::PtyWrite(bytes) => Some(bytes),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(writes, vec![b"\x1b[?0u".to_vec()]);
+        assert_eq!(session.term_modes().kitty_keyboard, 0);
+    }
+
+    #[test]
+    fn kitty_keyboard_is_silent_when_disabled() {
+        let mut config = term_config(SCROLLBACK_LINES, CursorKind::Block);
+        config.kitty_keyboard = false;
+        let (_term, listener) = fed_term(config, 20, 5, b"\x1b[?u\x1b[>5u\x1b[?u");
+        assert!(listener.take().is_empty());
+    }
+
+    #[test]
+    fn kitty_keyboard_is_enabled_for_new_terms() {
+        assert!(term_config(SCROLLBACK_LINES, CursorKind::Block).kitty_keyboard);
+    }
+
+    #[test]
+    fn csi_14t_reports_pixel_size_from_window_size() {
+        let (_term, listener) = fed_term(
+            term_config(SCROLLBACK_LINES, CursorKind::Block),
+            80,
+            24,
+            b"\x1b[14t",
+        );
+        let reply = listener
+            .take()
+            .into_iter()
+            .find_map(|event| match event {
+                Event::TextAreaSizeRequest(format) => Some(format),
+                _ => None,
+            })
+            .expect("pixel size request");
+        assert_eq!(
+            reply(WindowSize {
+                num_lines: 10,
+                num_cols: 40,
+                cell_width: 8,
+                cell_height: 16,
+            }),
+            "\x1b[4;160;320t"
+        );
+    }
+
+    #[test]
+    fn csi_18t_still_reports_character_size() {
+        let (_term, listener) = fed_term(
+            term_config(SCROLLBACK_LINES, CursorKind::Block),
+            80,
+            24,
+            b"\x1b[18t",
+        );
+        assert_eq!(listener.pty_writes(), vec!["\x1b[8;24;80t".to_owned()]);
+    }
+
+    #[test]
+    fn csi_16t_stays_unanswered() {
+        let (_term, listener) = fed_term(
+            term_config(SCROLLBACK_LINES, CursorKind::Block),
+            80,
+            24,
+            b"\x1b[16t",
+        );
+        assert!(listener.take().is_empty());
+    }
+
+    #[test]
+    fn window_size_tracks_live_grid_and_cell_pixels() {
+        let session = session(20, 5);
+        session.resize(GridSize::new(30, 7), (10, 20));
+        let size = session.window_size();
+        assert_eq!(size.num_lines, 7);
+        assert_eq!(size.num_cols, 30);
+        assert_eq!(size.cell_width, 10);
+        assert_eq!(size.cell_height, 20);
+
+        // Snapshots never change the window size on their own.
+        session.feed_for_test(b"hello");
+        let _ = session.snapshot();
+        let after = session.window_size();
+        assert_eq!(after.num_lines, size.num_lines);
+        assert_eq!(after.num_cols, size.num_cols);
+        assert_eq!(after.cell_width, size.cell_width);
+        assert_eq!(after.cell_height, size.cell_height);
     }
 
     #[test]
