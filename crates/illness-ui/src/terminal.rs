@@ -998,9 +998,11 @@ impl TerminalView {
         let gpu_frame = gpu_text
             .filter(|gpu| !gpu.failed())
             .and_then(|gpu| gpu.build_frame(atlas, &snapshot, &spec));
-        let gpu_fills = gpu_frame.as_ref().is_some_and(|frame| !frame.is_empty());
+        // Decide from the capability, not this frame's vertex count: a blank
+        // grid yields an empty GPU frame while the compositor still owns
+        // fills, and flipping ownership per blink would re-composite twice.
         spec.text = gpu_frame.is_none();
-        spec.fills = !gpu_fills;
+        spec.fills = gpu_frame.is_none();
         let soft_painted = self.paint_soft(ui, &painter, atlas, &snapshot, &spec);
         if !soft_painted {
             painter.rect_filled(rect, 0.0, design::color(theme.bg));
@@ -2720,7 +2722,8 @@ fn paint_cursor(
     }
 }
 
-/// Coverage of the block caret fill, so the window tint shows through.
+/// Mix weight of the block caret toward the cursor colour over the opaque
+/// cell background; the fill itself stays opaque.
 const CURSOR_FILL_ALPHA: f32 = 0.92;
 
 /// Cell rectangle shrunk by the same integer inset the soft/GPU paths use.

@@ -251,11 +251,13 @@ impl Hasher for FastHasher {
 ///
 /// When `fills` is `false`, selection/search/cursor pixels are drawn by the
 /// GPU quad pass and therefore excluded: the soft surface paints no caret, so
-/// its blink and position cannot change this layer. (The glyph skip in
-/// [`paint_text`] is likewise moot, since production disables `text` together
-/// with `fills`.) When `text` is also `false`, glyph characters cannot change
-/// this surface, so typing does not force a re-composite of the background
-/// layer.
+/// its blink and position cannot change this layer. Even when `fills` is
+/// `true`, the caret fields are hashed only while `show_cursor` is set, since
+/// a blink-off frame is pixel-identical to a cursor-less one. (The glyph skip
+/// in [`paint_text`] is likewise moot, since production disables `text`
+/// together with `fills`.) When `text` is also `false`, glyph characters
+/// cannot change this surface, so typing does not force a re-composite of the
+/// background layer.
 pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
     let mut hasher = FastHasher::new();
 
@@ -341,11 +343,16 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
             span.end.hash(&mut hasher);
         }
 
-        snapshot.cursor.col.hash(&mut hasher);
-        snapshot.cursor.row.hash(&mut hasher);
-        cursor_tag(snapshot.cursor.kind).hash(&mut hasher);
-        snapshot.cursor.blinking.hash(&mut hasher);
-        snapshot.cursor.visible.hash(&mut hasher);
+        // The caret is painted only when this surface owns fills and the
+        // caret is currently shown. A GPU-owned fill pass or a blink-off
+        // frame leaves the cached surface identical.
+        if spec.show_cursor {
+            snapshot.cursor.col.hash(&mut hasher);
+            snapshot.cursor.row.hash(&mut hasher);
+            cursor_tag(snapshot.cursor.kind).hash(&mut hasher);
+            snapshot.cursor.blinking.hash(&mut hasher);
+            snapshot.cursor.visible.hash(&mut hasher);
+        }
     }
 
     hasher.finish()
@@ -938,12 +945,11 @@ impl Surface {
             return ColorImage::from_rgba_premultiplied(size, &self.rgba);
         }
         for pixel in self.rgba.as_chunks_mut::<4>().0 {
-            // Ink is binary in practice: any nonzero coverage byte means opaque
-            // text, decoration, or cursor. Select the output alpha branchlessly
-            // so the whole pass stays vectorizable. Antialiased glyph edges
-            // therefore stay opaque too, and never leak the wallpaper.
-            let ink_mask = 0u8.wrapping_sub(u8::from(pixel[3] != 0));
-            let out_alpha = alpha | ((255 - alpha) & ink_mask);
+            // Keep per-pixel coverage: the material alpha is the floor, and
+            // antialiased glyph edges stay as translucent as their glyph
+            // coverage. Full ink (text cores, decorations, the caret fill)
+            // still wins, so the wallpaper never leaks through those pixels.
+            let out_alpha = alpha.max(pixel[3]);
             pixel[0] = premultiply(pixel[0], out_alpha);
             pixel[1] = premultiply(pixel[1], out_alpha);
             pixel[2] = premultiply(pixel[2], out_alpha);
@@ -1025,12 +1031,15 @@ mod tests {
             "glyph ink stays opaque so text does not dim"
         );
         assert!(
+            image.pixels.iter().all(|pixel| pixel.a() >= alpha),
+            "the material alpha is the floor for every pixel"
+        );
+        assert!(
             image
                 .pixels
                 .iter()
-                .all(|pixel| pixel.a() == alpha || pixel.a() == 255),
-            "only background and ink alpha values are allowed; even antialiased \
-             glyph edges stay binary so the wallpaper never leaks through"
+                .any(|pixel| pixel.a() > alpha && pixel.a() < 255),
+            "antialiased edges keep their coverage above the material alpha"
         );
 
         let colors: HashSet<(u8, u8, u8)> = image
@@ -1117,6 +1126,38 @@ mod tests {
         // A cell background edit still invalidates the surface.
         snapshot.cells[1].bg = illness_term::Color::Indexed(3);
         assert_ne!(before, fingerprint(&snapshot, &spec));
+    }
+
+    /// With the GPU compositor live, a blank grid produces no GPU fills either,
+    /// but the soft layer still must not own the caret: blinking over empty
+    /// cells is a pixel-identical picture, so it must not invalidate the cache.
+    #[test]
+    fn gpu_blank_grid_caret_does_not_invalidate_the_cached_surface() {
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(36.0, 36.0));
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.text = false;
+        spec.fills = false;
+        spec.show_cursor = false;
+
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cursor.visible = true;
+        snapshot.cursor.kind = CursorKind::Block;
+        snapshot.cursor.col = 1;
+        snapshot.cursor.row = 1;
+        let before = fingerprint(&snapshot, &spec);
+
+        // Blink on, then move the visible caret across the blank grid.
+        spec.show_cursor = true;
+        assert_eq!(
+            before,
+            fingerprint(&snapshot, &spec),
+            "a GPU-owned caret must not invalidate the background surface"
+        );
+        snapshot.cursor.col = 3;
+        snapshot.cursor.row = 0;
+        assert_eq!(before, fingerprint(&snapshot, &spec));
     }
 
     #[test]
@@ -1544,6 +1585,52 @@ mod tests {
             image.pixels[0].a(),
             alpha,
             "background keeps material alpha"
+        );
+    }
+
+    /// Antialiased glyph edges keep their own coverage over Mica instead of
+    /// being promoted to opaque; only full ink reaches 255.
+    #[test]
+    fn material_pass_keeps_antialiased_edge_coverage() {
+        let mut surface = Surface::new(2, 1, [0, 0, 0], false);
+        let glyph = SoftGlyph {
+            width: 2,
+            height: 1,
+            left: 0,
+            top: 0,
+            data: vec![128, 240],
+            color: false,
+        };
+        surface.blend_mask(0, 0, &glyph, [255, 255, 255]);
+        let material = design::material_alpha(Material::Mica);
+        let image = surface.finish(material);
+
+        let edge = image.pixels[0];
+        assert_eq!(
+            edge.a(),
+            material.max(128),
+            "a soft edge keeps max(material, coverage)"
+        );
+        assert_eq!(
+            [edge.r(), edge.g(), edge.b()],
+            [
+                premultiply(128, material.max(128)),
+                premultiply(128, material.max(128)),
+                premultiply(128, material.max(128)),
+            ],
+            "edge colour stays premultiplied by the chosen alpha"
+        );
+
+        let core = image.pixels[1];
+        assert_eq!(core.a(), 240, "near-opaque coverage outranks the material");
+        assert_eq!(
+            [core.r(), core.g(), core.b()],
+            [
+                premultiply(240, 240),
+                premultiply(240, 240),
+                premultiply(240, 240),
+            ],
+            "near-opaque ink stays premultiplied by its coverage"
         );
     }
 
