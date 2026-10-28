@@ -2860,6 +2860,18 @@ impl IllnessApp {
                 self.ctx.request_repaint();
                 self.persist();
             }
+            // Clearing modes goes through the session so the shell stops
+            // receiving CSI-u reports for Ctrl+C after a TUI dies.
+            Action::ResetTerminal => {
+                let reset = self.active_terminal().and_then(|tab| tab.session.as_ref());
+                if let Some(session) = reset {
+                    session.reset_terminal();
+                    self.ctx.request_repaint();
+                }
+                let reset = reset.is_some();
+                self.overlays
+                    .set_toast(reset_terminal_toast(reset).to_owned());
+            }
             Action::Copy => self.copy_selection(),
             Action::Paste => self.paste_clipboard(),
             Action::Search(request) => self.run_search(request),
@@ -5349,6 +5361,16 @@ fn paste_gate(overlay_open: bool, text_edit_focused: bool, live_session: bool) -
     }
 }
 
+/// Toast copy after a Reset Terminal request. The no-session case cannot
+/// return without one, so it reports instead of panicking.
+fn reset_terminal_toast(reset: bool) -> &'static str {
+    if reset {
+        "Terminal reset"
+    } else {
+        "No running terminal to reset"
+    }
+}
+
 /// The toast for a file-hover edge: only 0→N toasts, so a drag that stays over
 /// the window does not reset the toast deadline every frame.
 fn hover_toast(seen: &mut usize, hovered: usize) -> Option<String> {
@@ -6743,6 +6765,12 @@ mod tests {
         );
         assert_eq!(paste_gate(false, false, false), PasteGate::Allowed);
         assert_ne!(PASTE_NO_SESSION_TOAST, PASTE_TEXT_FIELD_TOAST);
+    }
+
+    #[test]
+    fn reset_terminal_reports_a_missing_session_instead_of_panicking() {
+        assert_eq!(reset_terminal_toast(true), "Terminal reset");
+        assert_eq!(reset_terminal_toast(false), "No running terminal to reset");
     }
 
     #[test]

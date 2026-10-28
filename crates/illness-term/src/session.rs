@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -26,7 +26,7 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use illness_core::CursorKind;
 
 use crate::query_replies::{
-    QueryAnsweringPty, color_scheme_notification, pack_cell_px, unpack_cell_px,
+    QueryAnsweringPty, QueryShared, color_scheme_notification, pack_cell_px, unpack_cell_px,
 };
 use crate::snapshot::{
     Cursor, GridSize, SelectionSpan, SelectionType, Side, Snapshot, SnapshotCell,
@@ -34,6 +34,9 @@ use crate::snapshot::{
 
 /// Default scrollback used by [`SpawnSpec`].
 const SCROLLBACK_LINES: usize = 10_000;
+
+/// Full terminal reset. Sent to the child verbatim by [`Session::reset_terminal`].
+const RIS: &[u8] = b"\x1bc";
 
 /// Bit offset of the kitty keyboard flags inside `TermMode::KITTY_KEYBOARD_PROTOCOL`.
 const KITTY_KEYBOARD_PROTOCOL_SHIFT: u32 = TermMode::DISAMBIGUATE_ESC_CODES.bits().trailing_zeros();
@@ -211,15 +214,15 @@ pub struct Session {
     /// Monotonic count of off→on transitions of DEC mode 2031, shared with the PTY
     /// query scanner. A disable and re-enable inside one frame still gets a report.
     color_scheme_generation: Arc<AtomicU32>,
-    /// Alternate-screen state observed by the previous [`Session::term_modes`] call.
-    last_alt_screen: AtomicBool,
-    /// Set when the alternate screen was left while kitty flags were still latched.
-    kitty_masked: AtomicBool,
-    /// Raw kitty flags at the moment they were masked; a different value means the child
-    /// pushed flags again and the encoder should see them.
-    kitty_at_mask: AtomicU8,
+    /// Scanner position and unanswered replies, shared with the PTY query reader so
+    /// [`Session::reset_terminal`] can clear them. `None` only in sessions without a
+    /// PTY.
+    query_state: Option<Arc<Mutex<QueryShared>>>,
     /// Native PID of the shell process attached to the PTY.
     child_pid: Option<u32>,
+    /// Writes captured by tests, so `reset_terminal` can prove it emits exactly RIS.
+    #[cfg(test)]
+    captured_writes: Mutex<Vec<u8>>,
 }
 
 impl Session {
@@ -269,6 +272,7 @@ impl Session {
         let pty_cell_px = pty.cell_px_handle();
         let color_scheme_reporting = pty.color_scheme_reporting_handle();
         let color_scheme_generation = pty.color_scheme_generation_handle();
+        let query_state = pty.query_state_handle();
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)
             .context("failed to start terminal event loop")?;
         let sender = event_loop.channel();
@@ -286,10 +290,10 @@ impl Session {
             pty_cell_px,
             color_scheme_reporting,
             color_scheme_generation,
-            last_alt_screen: AtomicBool::new(false),
-            kitty_masked: AtomicBool::new(false),
-            kitty_at_mask: AtomicU8::new(0),
+            query_state: Some(query_state),
             child_pid,
+            #[cfg(test)]
+            captured_writes: Mutex::new(Vec::new()),
         })
     }
 
@@ -304,6 +308,11 @@ impl Session {
 
     /// Send raw bytes to the child process.
     pub fn write(&self, bytes: &[u8]) {
+        #[cfg(test)]
+        self.captured_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(bytes);
         self.send(Msg::Input(Cow::Owned(bytes.to_vec())));
     }
 
@@ -426,35 +435,45 @@ impl Session {
     /// application-cursor keys this frame would otherwise be encoded against the
     /// old state for one frame.
     ///
-    /// Once the child has exited, or once it leaves the alternate screen without popping
-    /// its kitty mode stack, the kitty keyboard flags are reported as zero. A TUI killed
-    /// with taskkill keeps the shell alive but leaves flags latched in `Term`; without
-    /// this mask the prompt receives CSI-u for Ctrl+C and the user cannot interrupt it.
-    /// The `Term` keeps the raw flags; only this encoder-facing view masks them until the
-    /// child pushes flags again, so every `encode_input` caller benefits.
+    /// Once the child has **exited**, the kitty keyboard flags are reported as zero.
+    /// That case is unambiguous: no process can own the keyboard any more, and a shell
+    /// left on the alternate screen would otherwise receive CSI-u for Ctrl+C.
+    ///
+    /// A TUI killed while the shell survives keeps its flags until the user resets the
+    /// terminal with [`Session::reset_terminal`]. That is deliberate and matches kitty
+    /// and alacritty; guessing from alt-screen transitions muted primary-screen apps
+    /// and missed relaunched TUIs, so there is no such heuristic here.
     pub fn term_modes(&self) -> TermModes {
         let term = self.term.lock();
         let mut modes = modes_from(*term.mode());
-
-        let previous_alt = self
-            .last_alt_screen
-            .swap(modes.alternate_screen, Ordering::AcqRel);
-        if previous_alt && !modes.alternate_screen {
-            // Leaving the alternate screen means a TUI can no longer own the keyboard.
-            self.kitty_at_mask
-                .store(modes.kitty_keyboard, Ordering::Release);
-            self.kitty_masked.store(true, Ordering::Release);
-        } else if self.kitty_masked.load(Ordering::Acquire)
-            && modes.kitty_keyboard != self.kitty_at_mask.load(Ordering::Acquire)
-        {
-            // The child pushed new flags, so it is driving the keyboard again.
-            self.kitty_masked.store(false, Ordering::Release);
-        }
-
-        if self.is_exited() || self.kitty_masked.load(Ordering::Acquire) {
+        if self.is_exited() {
             modes.kitty_keyboard = 0;
         }
         modes
+    }
+
+    /// Hard-reset a wedged terminal in one step.
+    ///
+    /// Writes RIS (`\x1bc`) to the child, feeds the same RIS into our `Term` so
+    /// alacritty clears its kitty stack, modes, and screen, and resets the PTY query
+    /// wrapper: scanner back to ground, pending replies dropped, DEC 2031 off. The
+    /// report generation is bumped so the UI cannot reuse a stale scheme cache.
+    pub fn reset_terminal(&self) {
+        {
+            let mut term = self.term.lock();
+            let mut processor = alacritty_terminal::vte::ansi::Processor::<
+                alacritty_terminal::vte::ansi::StdSyncHandler,
+            >::new();
+            processor.advance(&mut *term, RIS);
+        }
+        if let Some(state) = &self.query_state {
+            let mut state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.reset();
+        }
+        self.color_scheme_generation.fetch_add(1, Ordering::AcqRel);
+        self.write(RIS);
     }
 
     /// Start a selection at a viewport position.
@@ -639,6 +658,12 @@ impl Session {
         };
         let config = term_config(SCROLLBACK_LINES, CursorKind::Block);
         let term = Term::new(config, &grid, proxy);
+        let color_scheme_reporting = Arc::new(AtomicBool::new(false));
+        let color_scheme_generation = Arc::new(AtomicU32::new(0));
+        let query_state = Arc::new(Mutex::new(QueryShared::new(
+            color_scheme_reporting.clone(),
+            color_scheme_generation.clone(),
+        )));
 
         Self {
             term: Arc::new(FairMutex::new(term)),
@@ -650,12 +675,11 @@ impl Session {
             exited,
             hyperlinks: Mutex::new(HashMap::new()),
             pty_cell_px: Arc::new(AtomicU32::new(pack_cell_px((8, 16)))),
-            color_scheme_reporting: Arc::new(AtomicBool::new(false)),
-            color_scheme_generation: Arc::new(AtomicU32::new(0)),
-            last_alt_screen: AtomicBool::new(false),
-            kitty_masked: AtomicBool::new(false),
-            kitty_at_mask: AtomicU8::new(0),
+            color_scheme_reporting,
+            color_scheme_generation,
+            query_state: Some(query_state),
             child_pid: None,
+            captured_writes: Mutex::new(Vec::new()),
         }
     }
 
@@ -673,6 +697,21 @@ impl Session {
         >::new();
         let mut term = self.term.lock();
         processor.advance(&mut *term, bytes);
+    }
+
+    /// Test hook: the scanner state shared with the PTY query reader.
+    #[cfg(test)]
+    fn query_state_for_test(&self) -> &Arc<Mutex<QueryShared>> {
+        self.query_state.as_ref().expect("test session query state")
+    }
+
+    /// Test hook: every byte [`Session::write`] has been asked to send.
+    #[cfg(test)]
+    fn captured_writes_for_test(&self) -> Vec<u8> {
+        self.captured_writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 
@@ -1255,16 +1294,51 @@ mod tests {
     }
 
     #[test]
-    fn kitty_flags_clear_when_leaving_the_alternate_screen() {
+    fn kitty_flags_survive_leaving_the_alternate_screen() {
         let session = session(20, 5);
-        session.feed_for_test(b"\x1b[?1049h\x1b[>5u");
+        // A primary-screen app sets flags, then a TUI borrows the alternate screen.
+        session.feed_for_test(b"\x1b[>5u\x1b[?1049h");
         assert!(session.term_modes().alternate_screen);
-        assert_eq!(session.term_modes().kitty_keyboard, 5);
+        assert_eq!(session.term_modes().kitty_keyboard, 0);
 
-        // The TUI died without popping its mode stack; the prompt must get raw bytes.
+        // Leaving restores the primary screen's stack; no heuristic mutes it.
         session.feed_for_test(b"\x1b[?1049l");
         assert!(!session.term_modes().alternate_screen);
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+    }
+
+    #[test]
+    fn a_tui_killed_without_leaving_the_alternate_screen_keeps_its_flags() {
+        let session = session(20, 5);
+        session.feed_for_test(b"\x1b[?1049h\x1b[>5u");
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+
+        // Killed without `?1049l`: the shell survives and the flags stay latched,
+        // exactly like kitty and alacritty. `reset_terminal` is the recovery.
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+        session.reset_terminal();
         assert_eq!(session.term_modes().kitty_keyboard, 0);
+    }
+
+    #[test]
+    fn primary_screen_kitty_flags_survive_without_a_transition() {
+        let session = session(20, 5);
+        session.feed_for_test(b"\x1b[>5u");
+        assert!(!session.term_modes().alternate_screen);
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+        // Repeated reads on the primary screen never mask what the child set.
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+    }
+
+    #[test]
+    fn a_relaunched_tui_keeps_the_same_flags_visible() {
+        let session = session(20, 5);
+        // Push, pop, and push the exact same flag set again. A stale mask keyed on
+        // the previous value would leave the encoder blind to the relaunch.
+        session.feed_for_test(b"\x1b[>5u\x1b[<u");
+        assert_eq!(session.term_modes().kitty_keyboard, 0);
+        session.feed_for_test(b"\x1b[>5u");
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
         assert_eq!(
             encode_key(
                 KeyInput::new(
@@ -1280,22 +1354,43 @@ mod tests {
                     ..KeyModes::default()
                 },
             ),
-            vec![0x03]
+            b"\x1b[99;5u".to_vec()
         );
-
-        // A child that pushes flags again takes the keyboard back.
-        session.feed_for_test(b"\x1b[>3u");
-        assert_eq!(session.term_modes().kitty_keyboard, 3);
     }
 
     #[test]
-    fn primary_screen_kitty_flags_survive_without_a_transition() {
+    fn reset_terminal_writes_ris_and_clears_wrapper_state() {
         let session = session(20, 5);
         session.feed_for_test(b"\x1b[>5u");
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+
+        // Put the scanner mid-paste with DEC 2031 on, then reset.
+        {
+            let state = session.query_state_for_test();
+            let mut state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.scan_for_test(b"\x1b[?2031h\x1b[200~");
+            assert!(!state.scanner_in_ground());
+        }
+        assert!(session.color_scheme_reporting());
+        let generation = session.color_scheme_generation();
+
+        session.reset_terminal();
+
+        assert_eq!(session.captured_writes_for_test(), b"\x1bc");
+        {
+            let state = session.query_state_for_test();
+            let state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(state.scanner_in_ground());
+        }
+        assert!(!session.color_scheme_reporting());
+        assert_eq!(session.color_scheme_generation(), generation + 1);
+        // RIS also clears alacritty's kitty stack and modes.
+        assert_eq!(session.term_modes().kitty_keyboard, 0);
         assert!(!session.term_modes().alternate_screen);
-        assert_eq!(session.term_modes().kitty_keyboard, 5);
-        // Repeated reads on the primary screen never mask what the child set.
-        assert_eq!(session.term_modes().kitty_keyboard, 5);
     }
 
     #[test]

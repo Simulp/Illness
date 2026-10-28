@@ -1322,14 +1322,12 @@ impl TerminalView {
             } else if notches != 0 && self.modes.alternate_screen && !self.modes.mouse_reporting {
                 let count = notches.unsigned_abs().saturating_mul(3);
                 let key = if notches > 0 { Key::Up } else { Key::Down };
+                // Same encoder-facing modes as `encode_input`: the live session
+                // view, not the frame's raw snapshot modes, so a kitty mask or a
+                // mode change in progress cannot make the two paths disagree.
                 let bytes = encode_key(
                     KeyInput::new(key, Mods::default(), None),
-                    KeyModes {
-                        app_cursor: self.modes.app_cursor,
-                        bracketed_paste: self.modes.bracketed_paste,
-                        shift_enter_newline: config.shift_enter_newline,
-                        kitty_keyboard: self.modes.kitty_keyboard,
-                    },
+                    encoder_modes(session.term_modes(), config.shift_enter_newline),
                 );
                 for _ in 0..count {
                     session.write(&bytes);
@@ -2254,12 +2252,7 @@ impl TerminalView {
         let has_text = events
             .iter()
             .any(|event| matches!(event, Event::Text(_) | Event::Ime(ImeEvent::Commit(_))));
-        let modes = KeyModes {
-            app_cursor: modes.app_cursor,
-            bracketed_paste: modes.bracketed_paste,
-            shift_enter_newline,
-            kitty_keyboard: modes.kitty_keyboard,
-        };
+        let modes = encoder_modes(modes, shift_enter_newline);
         let mut bytes = Vec::new();
 
         for event in events {
@@ -3154,6 +3147,19 @@ fn key_mods(modifiers: &Modifiers) -> Mods {
         ctrl: modifiers.ctrl,
         alt: modifiers.alt,
         shift: modifiers.shift,
+    }
+}
+
+/// Convert a session-derived [`TermModes`] view into the modes input encoders use.
+///
+/// Every input path (`encode_input` and the alternate-screen wheel-to-arrow path)
+/// goes through this, so both agree on the live kitty flags and cursor mode.
+fn encoder_modes(modes: TermModes, shift_enter_newline: bool) -> KeyModes {
+    KeyModes {
+        app_cursor: modes.app_cursor,
+        bracketed_paste: modes.bracketed_paste,
+        shift_enter_newline,
+        kitty_keyboard: modes.kitty_keyboard,
     }
 }
 
@@ -4694,6 +4700,27 @@ mod tests {
             ),
             Some(b"\x1b[97;1u".to_vec())
         );
+    }
+
+    #[test]
+    fn wheel_arrow_encoding_matches_encode_input_modes() {
+        let modes = TermModes {
+            app_cursor: true,
+            kitty_keyboard: 5,
+            ..TermModes::default()
+        };
+        let view = TerminalView::default();
+        let from_input = view.encode_input(
+            &[key_event(EguiKey::ArrowUp, Modifiers::default())],
+            Modifiers::default(),
+            modes,
+            true,
+        );
+        let from_wheel = encode_key(
+            KeyInput::new(Key::Up, Mods::default(), None),
+            encoder_modes(modes, true),
+        );
+        assert_eq!(from_input, Some(from_wheel));
     }
 
     #[test]

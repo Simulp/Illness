@@ -355,6 +355,7 @@ enum Command {
     Copy,
     Paste,
     Find,
+    ResetTerminal,
     Settings,
     ToggleMaterial,
     SetTheme(String),
@@ -406,6 +407,12 @@ fn palette_items(query: &str, profiles: &[Profile], tabs: &[TabInfo]) -> Vec<Pal
             hint: "Ctrl+Shift+F".to_string(),
             icon: Icon::Search,
             command: Command::Find,
+        },
+        PaletteItem {
+            label: "Reset Terminal".to_string(),
+            hint: "Restores default terminal modes".to_string(),
+            icon: Icon::Restore,
+            command: Command::ResetTerminal,
         },
         PaletteItem {
             label: "Settings".to_string(),
@@ -468,6 +475,7 @@ fn execute_command(command: Command, config: &mut Config, actions: &mut Vec<Acti
         Command::Copy => actions.push(Action::Copy),
         Command::Paste => actions.push(Action::Paste),
         Command::Find => actions.push(Action::OpenSearch),
+        Command::ResetTerminal => actions.push(Action::ResetTerminal),
         Command::Settings => actions.push(Action::OpenSettings),
         Command::ToggleMaterial => actions.push(Action::ToggleMaterial),
         Command::SetTheme(name) => {
@@ -3838,6 +3846,32 @@ mod tests {
         assert_eq!(
             items.first().map(|item| item.label.as_str()),
             Some("Settings")
+        );
+    }
+
+    #[test]
+    fn palette_offers_reset_terminal_next_to_the_other_terminal_commands() {
+        let items = palette_items("", &[], &[]);
+        let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
+        let reset = labels
+            .iter()
+            .position(|label| *label == "Reset Terminal")
+            .expect("palette must offer Reset Terminal");
+        assert_eq!(
+            items[reset].hint, "Restores default terminal modes",
+            "the hint explains what the command does"
+        );
+        assert!(matches!(items[reset].command, Command::ResetTerminal));
+        assert_eq!(labels.get(reset + 1), Some(&"Settings"));
+        assert!(
+            reset >= 3,
+            "reset stays with the terminal commands after Copy/Paste/Find"
+        );
+
+        let filtered = palette_items("reset term", &[], &[]);
+        assert_eq!(
+            filtered.first().map(|item| item.label.as_str()),
+            Some("Reset Terminal")
         );
     }
 

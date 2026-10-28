@@ -83,6 +83,9 @@ pub enum Action {
     ToggleMaterial,
     Copy,
     Paste,
+    /// Restore default terminal modes on the active tab, recovering from a TUI
+    /// that exited while alternate-screen modes stayed latched.
+    ResetTerminal,
     Search(SearchRequest),
 }
 
