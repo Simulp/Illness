@@ -25,6 +25,7 @@ winit.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 image.workspace = true
+png = "0.17"
 window-vibrancy.workspace = true
 windows-sys.workspace = true
 raw-window-handle.workspace = true

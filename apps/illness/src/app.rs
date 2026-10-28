@@ -1,8 +1,9 @@
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use egui::{
     self, Color32, Event, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
@@ -11,8 +12,7 @@ use egui::{
 use illness_core::config::BackgroundMode;
 use illness_core::{Config, Material, Profile, Rgb, Theme, detect_profiles};
 use illness_term::{
-    GridSize, MouseButton, SelectionType, Session, SessionEvent, Side, SpawnSpec, encode_paste,
-    snapshot::CellFlags,
+    GridSize, MouseButton, Session, SessionEvent, SpawnSpec, encode_paste, snapshot::CellFlags,
 };
 use illness_ui::chrome::{self, Action, ChromeState, TabInfo};
 use illness_ui::overlays::{self, OverlayKind, OverlayState, SearchRequest};
@@ -514,6 +514,11 @@ pub struct IllnessApp {
     last_terminal_id: Option<u64>,
     /// Monotonic id source for terminal tabs.
     next_terminal_id: u64,
+    /// Image-paste staging: one unique file per paste, newest only.
+    paste_staging: PasteStaging,
+    /// Frames left before the bounded temp-dir paste prune runs. Two means
+    /// "after the first painted frame", zero means it already ran.
+    paste_prune_frames: u8,
     /// Whether the window can currently present native translucent materials:
     /// the swapchain exposes a transparent alpha mode and Windows transparency
     /// effects are enabled. The host keeps the static surface-alpha support and
@@ -577,6 +582,9 @@ pub struct IllnessApp {
     backdrop: Option<backdrop::Backdrop>,
 
     window_focused: bool,
+    /// Number of files hovered over the window last pass. Only the 0→N edge
+    /// toasts, so a hover does not reset the toast deadline every frame.
+    hovered_files_seen: usize,
     last_search: Option<(String, bool)>,
     bell_flash_until: f64,
     pending_material: bool,
@@ -660,7 +668,7 @@ impl IllnessApp {
         ensure_default_profile(&mut config);
 
         let theme = Theme::by_name(&config.theme);
-        let tokens = Tokens::from_theme(theme);
+        let tokens = tokens_for(theme, ctx.pixels_per_point());
         let ctx = ctx.clone();
         let profiles = config.profiles.clone();
 
@@ -669,6 +677,7 @@ impl IllnessApp {
             &ctx,
             theme,
             material_for_surface(config.material, native_transparency, false),
+            ctx.pixels_per_point(),
         );
         let mut atlas = GlyphAtlas::new(
             &ctx,
@@ -709,6 +718,8 @@ impl IllnessApp {
 
         let (backdrop_warm_tx, backdrop_warm_rx) = mpsc::channel();
         let (spawn_tx, spawn_rx) = mpsc::channel();
+        // Image pastes stage one unique file per paste. Stale files from older
+        // releases are pruned after the first frame; see `ui`.
         let mut app = Self {
             ctx,
             window: Arc::clone(&window),
@@ -717,6 +728,8 @@ impl IllnessApp {
             startup_folder,
             last_terminal_id: None,
             next_terminal_id: 1,
+            paste_staging: PasteStaging::new(),
+            paste_prune_frames: 2,
             native_transparency,
             theme,
             tokens,
@@ -752,6 +765,7 @@ impl IllnessApp {
             window_title: "Illness".to_string(),
             backdrop: None,
             window_focused: false,
+            hovered_files_seen: 0,
             last_search: None,
             bell_flash_until: 0.0,
             pending_material: false,
@@ -1219,7 +1233,12 @@ impl IllnessApp {
         // The panel fill follows the effective material: opaque for Solid,
         // transparent so the native backdrop can show through otherwise. This
         // also covers a fallback to Solid when the request is unavailable.
-        design::install(&self.ctx, self.theme, effective);
+        design::install(
+            &self.ctx,
+            self.theme,
+            effective,
+            self.ctx.pixels_per_point(),
+        );
         self.ctx.request_repaint();
     }
 
@@ -2025,9 +2044,14 @@ impl IllnessApp {
         let theme = Theme::by_name(&self.config.theme);
         let mut background_dirty = false;
         if theme.name != self.applied_theme.as_str() {
-            design::install(&self.ctx, theme, self.surface_material());
+            design::install(
+                &self.ctx,
+                theme,
+                self.surface_material(),
+                self.ctx.pixels_per_point(),
+            );
             self.theme = theme;
-            self.tokens = Tokens::from_theme(theme);
+            self.tokens = tokens_for(theme, self.ctx.pixels_per_point());
             self.applied_theme = theme.name.to_string();
             self.pending_material = true;
             // A loaded image does not depend on the theme; rebuild only the
@@ -2272,6 +2296,10 @@ impl IllnessApp {
         }
         self.saved = true;
 
+        // The staged paste images exist only for this run; remove the ring on
+        // exit instead of leaving it for the next startup prune.
+        self.paste_staging.discard();
+
         for entry in &self.tabs {
             let TabEntry::Terminal(tab) = entry else {
                 continue;
@@ -2465,60 +2493,166 @@ impl IllnessApp {
         (!text.is_empty()).then_some(text)
     }
 
+    /// Paste clipboard text, or the temp path of a clipboard image.
+    ///
+    /// The clipboard is only ever read: an image paste stages a PNG under the
+    /// temp directory and pastes its path, so the user's clipboard survives.
+    /// Nothing is staged unless a live terminal will receive the paste.
     fn paste_clipboard(&mut self) {
-        let text = match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-            Ok(text) => text,
-            Err(error) => {
-                self.overlays
-                    .set_toast(format!("Clipboard unavailable: {error}"));
-                return;
-            }
-        };
-        if text.is_empty() {
+        if let Some(toast) = self.paste_refusal() {
+            self.overlays.set_toast(toast.to_owned());
             return;
         }
+        match read_clipboard_payload() {
+            Ok(Some(PastePayload::Text(text))) => {
+                self.paste_text(&text);
+            }
+            Ok(Some(PastePayload::Image(image))) => {
+                if !self.has_live_session() {
+                    self.overlays
+                        .set_toast("No running terminal to paste into".to_owned());
+                    return;
+                }
+                match write_image_png(&mut self.paste_staging, &image) {
+                    Ok(path) => {
+                        // Generated names skip the drop filter: `%TEMP%` may
+                        // contain a shell-hostile character.
+                        self.paste_generated_paths(&[path]);
+                    }
+                    Err(error) => self
+                        .overlays
+                        .set_toast(format!("Could not paste image: {error}")),
+                }
+            }
+            Ok(Some(PastePayload::TooLarge { width, height })) => self
+                .overlays
+                .set_toast(paste_image_too_large(width, height)),
+            Ok(None) => {}
+            Err(error) => self
+                .overlays
+                .set_toast(format!("Clipboard unavailable: {error}")),
+        }
+    }
 
+    /// Whether the active tab has a running shell.
+    fn has_live_session(&self) -> bool {
+        self.active_terminal()
+            .and_then(|tab| tab.session.as_ref())
+            .is_some_and(|session| !session.is_exited())
+    }
+
+    /// Why this pass cannot paste, or `None` once the keyboard is clear.
+    ///
+    /// Only an open overlay refuses outright. A lingering `TextEdit` focus (a
+    /// Settings field, or the palette that closed in this same pass) is handed
+    /// to the terminal like a grid click does, so the palette's Paste command
+    /// and a right-click after visiting Settings both work. A text field that
+    /// still owns the keyboard after that transfer gets its own toast, and a
+    /// field on a tab with no live shell keeps the keyboard.
+    fn paste_refusal(&mut self) -> Option<&'static str> {
+        match paste_gate(
+            !matches!(self.overlays.kind, OverlayKind::None),
+            self.ctx.text_edit_focused(),
+            self.has_live_session(),
+        ) {
+            PasteGate::Allowed => None,
+            PasteGate::OverlayOpen => Some(PASTE_OVERLAY_TOAST),
+            // Settings is a tab too: with no live shell there is nowhere for
+            // the paste to go, so the field keeps the keyboard (its own
+            // `lost_focus` rollback stays valid) instead of being stolen.
+            PasteGate::NoLiveSession => Some(PASTE_NO_SESSION_TOAST),
+            PasteGate::TextFieldOwnsKeyboard => {
+                self.focus_terminal();
+                self.ctx
+                    .text_edit_focused()
+                    .then_some(PASTE_TEXT_FIELD_TOAST)
+            }
+        }
+    }
+
+    /// Paste dropped paths as one space-joined paste.
+    ///
+    /// Returns whether the paste reached a live session. No live session or an
+    /// open overlay is a toast, never a panic or a silent drop.
+    fn paste_paths(&mut self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let (text, skipped) = dropped_paths_text(paths);
+        self.paste_quoted_paths(text, skipped)
+    }
+
+    /// Paste paths this process generated, bypassing the drop filter.
+    fn paste_generated_paths(&mut self, paths: &[PathBuf]) -> bool {
+        let text = staged_paths_text(paths);
+        self.paste_quoted_paths(text, 0)
+    }
+
+    /// Write already-quoted paths, toasting any that the filter skipped.
+    fn paste_quoted_paths(&mut self, text: String, skipped: usize) -> bool {
+        if let Some(toast) = self.paste_refusal() {
+            self.overlays.set_toast(toast.to_owned());
+            return false;
+        }
+        if skipped > 0 {
+            self.overlays.set_toast(format!(
+                "Skipped {skipped} path(s) that cannot be quoted for the shell"
+            ));
+        }
+        if text.is_empty() {
+            return false;
+        }
+        self.focus_terminal();
+        self.paste_text(&text)
+    }
+
+    /// Write `text` to the active terminal through its bracketed-paste mode.
+    fn paste_text(&mut self, text: &str) -> bool {
+        if let Some(toast) = self.paste_refusal() {
+            self.overlays.set_toast(toast.to_owned());
+            return false;
+        }
+        let bracketed = self
+            .active_terminal()
+            .and_then(|tab| tab.session.as_ref())
+            .filter(|session| !session.is_exited())
+            .map(|session| session.snapshot().modes.bracketed_paste);
+        let Some(bracketed) = bracketed else {
+            self.overlays
+                .set_toast("No running terminal to paste into".to_owned());
+            return false;
+        };
         if let Some(tab) = self.active_terminal_mut()
             && let Some(session) = &tab.session
             && !session.is_exited()
         {
-            let bracketed = session.snapshot().modes.bracketed_paste;
-            session.write(&format_paste(&text, bracketed));
-            // Clipboard paste is real input to this shell, unlike a titlebar
-            // click or a Settings control.
+            session.write(&format_paste(text, bracketed));
+            // A paste is real input to this shell, unlike a titlebar click or
+            // a Settings control.
             tab.user_acted = true;
         }
+        true
+    }
+
+    /// Give the terminal the keyboard without a widget round trip.
+    ///
+    /// Terminal bytes are gated on a focused *text edit*, not on widget focus,
+    /// so releasing any focused widget (an overlay field, the tab dropdown) is
+    /// what makes the next keystroke and paste land in the shell.
+    fn focus_terminal(&mut self) {
+        self.chrome.dropdown_open = false;
+        self.ctx.memory_mut(|memory| {
+            if let Some(id) = memory.focused() {
+                memory.surrender_focus(id);
+            }
+        });
+        self.ctx.request_repaint();
     }
 
     fn open_link(&mut self, url: &str) {
         if let Err(error) = open::that(url) {
             self.overlays
                 .set_toast(format!("Could not open link: {error}"));
-        }
-    }
-
-    fn select_all(&mut self) {
-        if let Some(tab) = self.active_terminal()
-            && let Some(session) = &tab.session
-        {
-            let snapshot = session.snapshot();
-            if snapshot.cols > 0 && snapshot.rows > 0 {
-                session.selection_start(SelectionType::Simple, 0, 0, Side::Left);
-                session.selection_update(snapshot.cols - 1, snapshot.rows - 1, Side::Right);
-            }
-        }
-    }
-
-    fn clear_view(&mut self) {
-        if let Some(tab) = self.active_terminal_mut()
-            && let Some(session) = &tab.session
-        {
-            session.selection_clear();
-            let offset = i32::try_from(session.snapshot().display_offset).unwrap_or(i32::MAX);
-            if offset > 0 {
-                session.scroll(-offset);
-            }
-            tab.view.scroll_target = 0;
         }
     }
 
@@ -2723,8 +2857,6 @@ impl IllnessApp {
             }
             Action::Copy => self.copy_selection(),
             Action::Paste => self.paste_clipboard(),
-            Action::SelectAll => self.select_all(),
-            Action::Clear => self.clear_view(),
             Action::Search(request) => self.run_search(request),
         }
     }
@@ -2966,6 +3098,37 @@ impl IllnessApp {
 impl IllnessApp {
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Read this frame's drops first: egui clears `raw` after the pass, and
+        // a dropped path is only available on the frame it arrives.
+        let dropped_paths: Vec<PathBuf> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect()
+        });
+        let hovered_files = ctx.input(|input| input.raw.hovered_files.len());
+        // Stale `illness-paste-*` files from older releases are cleared once,
+        // after the first frame is painted, with a bounded scan: walking the
+        // whole temp dir before the first paint added tens of milliseconds to
+        // startup.
+        if self.paste_prune_frames > 0 {
+            self.paste_prune_frames -= 1;
+            if self.paste_prune_frames == 0 {
+                let pruned = prune_stale_paste_images(
+                    &std::env::temp_dir(),
+                    PASTE_PRUNE_SCAN_LIMIT,
+                    SystemTime::now(),
+                );
+                if pruned > 0 {
+                    log::info!("pruned {pruned} stale paste image(s)");
+                }
+            }
+        }
+        if let Some(toast) = hover_toast(&mut self.hovered_files_seen, hovered_files) {
+            self.overlays.set_toast(toast);
+        }
         // Attach completed spawns before reading this frame's input: buffered
         // pre-attach keys are written first, and chrome/overlay activity is
         // never counted as shell use.
@@ -2989,6 +3152,12 @@ impl IllnessApp {
         let ppp = ctx.pixels_per_point();
         if (ppp - self.applied_ppp).abs() > f32::EPSILON {
             self.atlas.set_size(&ctx, self.config.font_size, ppp);
+            // Snapped UI sizes are physical-pixel multiples, so a move to a
+            // different monitor scale must rebuild the style too.
+            design::install(&ctx, self.theme, self.surface_material(), ppp);
+            // `design::install` snaps its private token copy; the painters here
+            // read `self.tokens`, so it must be snapped with the same ppp.
+            self.tokens = tokens_for(self.theme, ppp);
             if let Some(gpu) = &self.gpu_text {
                 gpu.reset();
             }
@@ -3028,6 +3197,11 @@ impl IllnessApp {
         self.drain_events();
         self.sync_tabs();
         self.clamp_active();
+        if !dropped_paths.is_empty() {
+            // The drag ended, so the next hover is a new 0→N edge.
+            self.hovered_files_seen = 0;
+            self.paste_paths(&dropped_paths);
+        }
         self.sync_live_search();
         let focused = ctx
             .input(|input| input.viewport().focused)
@@ -3068,10 +3242,21 @@ impl IllnessApp {
             surface_material,
         );
 
-        // The profile dropdown is mouse-driven chrome, not an egui overlay, so
-        // it must join the gate explicitly: shortcuts must not fire behind it.
+        // The profile dropdown is mouse-driven chrome, not an egui overlay. A
+        // keystroke that the shell would receive dismisses it *before* the
+        // keyboard gate reads `overlay_open`, so the same keystroke still lands
+        // in the shell. `typed` reads this frame's raw events, after chrome's
+        // own Escape consumption, and the frame that opens the menu has no
+        // typed event, so it cannot dismiss itself immediately.
+        let typed = ctx.input(|input| input.events.iter().any(is_terminal_input_event));
+        let focus_lost = !focused;
+        if chrome::dropdown_should_close(self.chrome.dropdown_open, typed, false, focus_lost) {
+            self.chrome.dropdown_open = false;
+        }
         let overlay_kind_open = !matches!(self.overlays.kind, OverlayKind::None);
-        let overlay_open = chrome_owns_keyboard(overlay_kind_open, self.chrome.dropdown_open);
+        // The dropdown is no longer part of the keyboard gate: it has just been
+        // dismissed by the keystroke that is about to be forwarded.
+        let overlay_open = overlay_kind_open;
         let settings_active = matches!(self.tabs.get(self.active), Some(TabEntry::Settings));
         // Shortcuts yield to real text entry only. `egui_wants_keyboard_input()`
         // is true whenever *any* widget holds focus — including the terminal
@@ -3147,7 +3332,8 @@ impl IllnessApp {
         // The active tab paints a recovery card over its grid, so the grid's
         // hover does not describe the pointer.
         let mut grid_recovery = false;
-        let mut context_menu_pos = None;
+        let mut right_click_paste = false;
+        let mut primary_grid_click = false;
         let mut recovery_action = None;
         let mut starting_action = None;
         let mut settings_outcome = overlays::SettingsOutcome::default();
@@ -3204,6 +3390,8 @@ impl IllnessApp {
                         surface_material,
                     );
                     terminal_rect = Some(response.response.rect);
+                    primary_grid_click |=
+                        response.response.clicked_by(egui::PointerButton::Primary);
                     // Only a plain grid is pointer-inert. The scrollbar strip
                     // at the right edge highlights on hover, and the resize
                     // zones change the cursor icon, so both stay out. The
@@ -3234,10 +3422,16 @@ impl IllnessApp {
                         tab.user_acted = true;
                     }
                     terminal_actions = response.actions;
+                    // A reporting child owns the click. Shift is the paste
+                    // override, and egui still delivers the release to the
+                    // grid so no report is lost either way.
                     if response.response.secondary_clicked()
-                        && (!tab.view.mouse_reporting() || ui.input(|input| input.modifiers.shift))
+                        && right_click_pastes(
+                            tab.view.mouse_reporting(),
+                            ui.input(|input| input.modifiers.shift),
+                        )
                     {
-                        context_menu_pos = response.response.interact_pointer_pos();
+                        right_click_paste = true;
                     }
                 } else {
                     // Pending spawns and failed spawns have no grid yet. Keep a
@@ -3339,10 +3533,21 @@ impl IllnessApp {
             }
         }
 
-        if let Some(pos) = context_menu_pos
-            && matches!(self.overlays.kind, OverlayKind::None)
-        {
-            self.overlays.kind = OverlayKind::ContextMenu(pos);
+        if right_click_paste {
+            self.paste_clipboard();
+        }
+
+        // The dropdown is mouse-driven chrome, not an egui overlay, so it needs
+        // this explicit dismissal for the remaining paths: a click into the
+        // grid or losing window focus. Typing was handled before the keyboard
+        // gate; Escape is consumed inside chrome.
+        if chrome::dropdown_should_close(
+            self.chrome.dropdown_open,
+            false,
+            primary_grid_click,
+            focus_lost,
+        ) {
+            self.chrome.dropdown_open = false;
         }
 
         if !overlay_open {
@@ -4393,6 +4598,292 @@ fn format_paste(text: &str, bracketed: bool) -> Vec<u8> {
     encode_paste(text, bracketed)
 }
 
+/// A pasted clipboard payload. Text wins whenever the clipboard offers it:
+/// word processors put both an image and its caption on the clipboard, and the
+/// user's text is what they meant to paste.
+enum PastePayload {
+    Text(String),
+    Image(ImagePixels),
+    /// An image clipboard that exceeded [`MAX_PASTE_PIXELS`]. Its pixels were
+    /// never materialised, so only the dimensions reach the toast.
+    TooLarge {
+        width: u32,
+        height: u32,
+    },
+}
+
+/// Raw RGBA pixels read from the clipboard, kept independent of `arboard` so
+/// the encoding helper stays pure and testable.
+struct ImagePixels {
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+/// One path as it should appear in a paste, or `None` when it cannot be quoted
+/// safely.
+///
+/// Every path is double-quoted, which is right for cmd and PowerShell. Inside
+/// double quotes, though, bash and zsh still expand `$`, backticks and `!`, cmd
+/// still expands `%VAR%`, and with bracketed paste off a newline ends the line
+/// so the rest of the name runs as a command. A path containing any of those, a
+/// control character, an embedded `"`, or a non-UTF-8 name has no safe
+/// single-word form, so it is skipped instead of pasting a wrong path.
+fn dropped_path(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    if text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '"' | '$' | '`' | '!' | '%'))
+    {
+        return None;
+    }
+    Some(quoted_path(text))
+}
+
+/// One path quoted as a single shell word, without the shell-hostile filter.
+///
+/// Callers must own the name: only [`dropped_path`] may be used for a path that
+/// came from outside the process.
+fn quoted_path(text: &str) -> String {
+    format!("\"{text}\"")
+}
+
+/// The paste text for a drop and how many paths were skipped.
+fn dropped_paths_text(paths: &[PathBuf]) -> (String, usize) {
+    let mut text = String::new();
+    let mut skipped = 0;
+    for path in paths {
+        match dropped_path(path) {
+            Some(quoted) => {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&quoted);
+            }
+            None => skipped += 1,
+        }
+    }
+    (text, skipped)
+}
+
+/// The paste text for generated staging files.
+///
+/// These names are ours, so the shell-hostile filter does not apply: a temp
+/// directory containing `$`, `!`, backtick or `%` must not turn an image paste
+/// into a "cannot be quoted" skip. Everything is skipped instead only when the
+/// name is not valid UTF-8.
+fn staged_paths_text(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .filter_map(|path| path.to_str())
+        .map(quoted_path)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Staging for image pastes: one unique file per process and paste.
+///
+/// The last [`STAGED_PASTE_RING`] paths are kept readable, not just the newest:
+/// an agent TUI (Claude Code, Codex) receives the path as text and only reads it
+/// when the user submits the line, which can be minutes and several pastes
+/// later. A fixed name would rewrite an image path already sent to a TUI and
+/// would make two windows race.
+#[derive(Debug)]
+struct PasteStaging {
+    dir: PathBuf,
+    pid: u32,
+    counter: u64,
+    /// Oldest first; every entry is still on disk until it leaves the ring.
+    ring: VecDeque<PathBuf>,
+}
+
+/// Staged images kept on disk. Bounds disk use to eight PNGs per window.
+const STAGED_PASTE_RING: usize = 8;
+
+impl PasteStaging {
+    fn new() -> Self {
+        Self {
+            dir: std::env::temp_dir(),
+            pid: std::process::id(),
+            counter: 0,
+            ring: VecDeque::new(),
+        }
+    }
+
+    /// The next unique name. The process id separates windows; the counter
+    /// separates pastes inside one window.
+    fn next_path(&mut self) -> PathBuf {
+        self.counter = self.counter.wrapping_add(1);
+        self.dir
+            .join(format!("illness-paste-{}-{}.png", self.pid, self.counter))
+    }
+
+    /// Write `bytes` to a fresh name and add it to the ring.
+    ///
+    /// Nothing is deleted unless this write succeeded: a failed write leaves
+    /// every path already handed to a shell readable.
+    fn write_png(&mut self, bytes: &[u8]) -> Result<PathBuf, String> {
+        let path = self.next_path();
+        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+        self.ring.push_back(path.clone());
+        while self.ring.len() > STAGED_PASTE_RING {
+            if let Some(oldest) = self.ring.pop_front() {
+                let _ = std::fs::remove_file(oldest);
+            }
+        }
+        Ok(path)
+    }
+
+    /// Delete every staged file this process still owns.
+    fn discard(&mut self) {
+        for path in self.ring.drain(..) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for PasteStaging {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+/// Whether a temp entry is an `illness-paste-*` PNG left over from an older
+/// run. Age is required so a live second window's newest file is never pruned.
+fn stale_paste_image(name: &str, modified: Option<SystemTime>, now: SystemTime) -> bool {
+    if !name.starts_with("illness-paste-") || !name.ends_with(".png") {
+        return false;
+    }
+    modified.is_some_and(|modified| {
+        now.duration_since(modified)
+            .is_ok_and(|age| age >= PASTE_IMAGE_MAX_AGE)
+    })
+}
+
+/// Files left by an older release become stale after a day.
+const PASTE_IMAGE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Entries examined by the startup prune. The temp dir can hold tens of
+/// thousands of entries, so a stale paste file past this budget waits for the
+/// next startup instead of delaying this one.
+const PASTE_PRUNE_SCAN_LIMIT: usize = 2000;
+
+/// Delete `illness-paste-*.png` files older than [`PASTE_IMAGE_MAX_AGE`],
+/// stopping after `max_entries` directory entries.
+fn prune_stale_paste_images(dir: &Path, max_entries: usize, now: SystemTime) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut pruned = 0;
+    for entry in entries.take(max_entries).flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        if stale_paste_image(name, modified, now) && std::fs::remove_file(entry.path()).is_ok() {
+            pruned += 1;
+        }
+    }
+    pruned
+}
+
+/// Largest clipboard image that is staged for a paste, in pixels. Encoding is
+/// synchronous on the UI thread, so an unbounded clipboard image would stall
+/// the frame.
+const MAX_PASTE_PIXELS: u64 = 16_000_000;
+
+/// Whether an image is small enough to encode without stalling the UI thread.
+fn paste_image_fits(width: u32, height: u32) -> bool {
+    u64::from(width) * u64::from(height) <= MAX_PASTE_PIXELS
+}
+
+/// The toast for an image clipboard over the cap.
+fn paste_image_too_large(width: u32, height: u32) -> String {
+    format!("Image is {width}x{height}; the paste limit is 16 megapixels")
+}
+
+/// Encode an RGBA buffer as a PNG. Split from the file write so a test can
+/// check the bytes without touching disk. Rejects oversized images before
+/// touching the buffer, and uses fast compression because the file is a
+/// short-lived staging artifact.
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    if !paste_image_fits(width, height) {
+        return Err(paste_image_too_large(width, height));
+    }
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+        writer
+            .write_image_data(rgba)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(png_bytes)
+}
+
+/// Encode the clipboard image into a fresh staging file and return its path.
+fn write_image_png(staging: &mut PasteStaging, image: &ImagePixels) -> Result<PathBuf, String> {
+    let bytes = encode_rgba_png(image.width, image.height, &image.rgba)?;
+    staging.write_png(&bytes)
+}
+
+/// Pick what a paste should carry. An empty or missing text selection yields to
+/// an image; any real text beats an image.
+fn choose_paste(text: Option<String>, image: Option<ImagePixels>) -> Option<PastePayload> {
+    match text {
+        Some(text) if !text.is_empty() => Some(PastePayload::Text(text)),
+        _ => image.map(PastePayload::Image),
+    }
+}
+
+/// Read the clipboard once and decide between text and image.
+///
+/// A text read that fails only becomes an error when no image is available, so
+/// an image-only clipboard is not reported as a clipboard failure.
+fn read_clipboard_payload() -> Result<Option<PastePayload>, String> {
+    let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+    let text = clipboard.get_text();
+    if let Ok(text) = &text
+        && !text.is_empty()
+    {
+        return Ok(choose_paste(Some(text.clone()), None));
+    }
+    match clipboard.get_image() {
+        Ok(image) => {
+            // Check the dimensions before `into_owned`: a 100 MP clipboard
+            // image would otherwise allocate hundreds of MB just to be
+            // rejected.
+            let width = u32::try_from(image.width).unwrap_or(u32::MAX);
+            let height = u32::try_from(image.height).unwrap_or(u32::MAX);
+            if !paste_image_fits(width, height) {
+                return Ok(Some(PastePayload::TooLarge { width, height }));
+            }
+            Ok(choose_paste(
+                None,
+                Some(ImagePixels {
+                    width,
+                    height,
+                    rgba: image.bytes.into_owned(),
+                }),
+            ))
+        }
+        Err(_) => match text {
+            Err(error) => Err(error.to_string()),
+            Ok(_) => Ok(None),
+        },
+    }
+}
+
+/// A secondary click pastes unless the child is receiving mouse reports; then
+/// the click belongs to the child and Shift is the paste override.
+fn right_click_pastes(child_reports_mouse: bool, shift: bool) -> bool {
+    shift || !child_reports_mouse
+}
+
 fn window_title_for(title: Option<&str>) -> String {
     match title.filter(|title| !title.is_empty()) {
         Some(title) => format!("{title} — Illness"),
@@ -4757,11 +5248,65 @@ fn shortcuts_allowed(overlay_open: bool, settings_active: bool, text_edit_focuse
     !overlay_open && !settings_active && !text_edit_focused
 }
 
-/// Whether chrome currently owns the keyboard: an egui overlay or the profile
-/// dropdown. The dropdown is not an `OverlayKind`, so it needs this explicit
-/// union; keeping it pure lets the gate test pin that without an app instance.
-fn chrome_owns_keyboard(overlay_open: bool, dropdown_open: bool) -> bool {
-    overlay_open || dropdown_open
+/// Toast copy for a paste that an open overlay owns.
+const PASTE_OVERLAY_TOAST: &str = "Close the overlay to paste";
+
+/// Toast copy for a paste a real text field still owns after the terminal
+/// could not take the keyboard.
+const PASTE_TEXT_FIELD_TOAST: &str = "A text field has the keyboard; click the terminal to paste";
+
+/// Toast copy for a paste while the active tab has no running shell (for
+/// example the Settings tab). The text field keeps the keyboard.
+const PASTE_NO_SESSION_TOAST: &str = "Open a terminal tab to paste";
+
+/// What a paste must do about the keyboard this pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PasteGate {
+    Allowed,
+    OverlayOpen,
+    TextFieldOwnsKeyboard,
+    /// A text field owns the keyboard and the active tab has no live shell.
+    NoLiveSession,
+}
+
+/// A lingering `TextEdit` focus is not an overlay: Settings, a profile name
+/// field, or the palette that closed in this same pass can leave the terminal's
+/// widget focus behind. Only a real overlay refuses a paste; a text field is
+/// handed to the terminal by the caller and pasted into, but only when the
+/// active tab has a live shell to hand it to.
+fn paste_gate(overlay_open: bool, text_edit_focused: bool, live_session: bool) -> PasteGate {
+    if overlay_open {
+        PasteGate::OverlayOpen
+    } else if text_edit_focused {
+        if live_session {
+            PasteGate::TextFieldOwnsKeyboard
+        } else {
+            PasteGate::NoLiveSession
+        }
+    } else {
+        PasteGate::Allowed
+    }
+}
+
+/// The toast for a file-hover edge: only 0→N toasts, so a drag that stays over
+/// the window does not reset the toast deadline every frame.
+fn hover_toast(seen: &mut usize, hovered: usize) -> Option<String> {
+    let first = hovered > 0 && *seen == 0;
+    *seen = hovered;
+    if !first {
+        return None;
+    }
+    Some(match hovered {
+        1 => "Drop to paste this file's path".to_owned(),
+        count => format!("Drop to paste these {count} paths"),
+    })
+}
+
+/// UI tokens snapped for the current scale. Painters read `tokens.font_*`, so a
+/// fractional size would land off the physical-pixel grid that
+/// [`design::install`] uses for its own copy.
+fn tokens_for(theme: &Theme, ppp: f32) -> Tokens {
+    Tokens::from_theme(theme).snapped(ppp)
 }
 
 /// Runtime form of [`shortcuts_allowed`], shared by `ui()` and the focus tests.
@@ -5181,16 +5726,6 @@ mod tests {
         assert!(!shortcuts_allowed(true, false, false));
         assert!(!shortcuts_allowed(false, true, false));
         assert!(!shortcuts_allowed(false, false, true));
-    }
-
-    #[test]
-    fn an_open_dropdown_is_part_of_the_shortcut_gate() {
-        assert!(!chrome_owns_keyboard(false, false));
-        assert!(chrome_owns_keyboard(true, false));
-        assert!(
-            chrome_owns_keyboard(false, true),
-            "the profile dropdown must block shortcuts like an overlay"
-        );
     }
 
     #[test]
@@ -5924,6 +6459,333 @@ mod tests {
             format_paste("a\x1b[201~\x03b", true),
             b"\x1b[200~a[201~b\x1b[201~"
         );
+    }
+
+    #[test]
+    fn right_click_pastes_only_when_the_child_does_not_report_mouse() {
+        assert!(right_click_pastes(false, false));
+        assert!(!right_click_pastes(true, false));
+        assert!(right_click_pastes(true, true));
+    }
+
+    /// A staging area isolated from the real temp dir.
+    fn test_staging(dir: &Path, pid: u32) -> PasteStaging {
+        PasteStaging {
+            dir: dir.to_path_buf(),
+            pid,
+            counter: 0,
+            ring: std::collections::VecDeque::new(),
+        }
+    }
+
+    #[test]
+    fn image_pastes_stage_unique_files_and_keep_the_last_eight() {
+        let dir = std::env::temp_dir().join(format!("illness-paste-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp test dir");
+        let mut staging = test_staging(&dir, 4242);
+        let first = staging.write_png(b"one").expect("first write");
+        let second = staging.write_png(b"two").expect("second write");
+        assert_ne!(first, second, "every paste gets its own path");
+        assert!(
+            first.exists(),
+            "a path already typed into a TUI stays readable"
+        );
+        assert_eq!(std::fs::read(&second).expect("second file"), b"two");
+        let name = second.file_name().and_then(|name| name.to_str()).unwrap();
+        assert!(name.starts_with("illness-paste-4242-"), "{name}");
+        assert!(name.ends_with(".png"), "{name}");
+        let mut staged = vec![first, second];
+        while staged.len() < STAGED_PASTE_RING {
+            staged.push(staging.write_png(b"x").expect("write"));
+        }
+        assert!(
+            staged.iter().all(|path| path.exists()),
+            "the ring keeps every recent paste"
+        );
+        let oldest = staged.remove(0);
+        let overflow = staging.write_png(b"y").expect("write past the ring");
+        assert!(!oldest.exists(), "only the oldest leaves the ring");
+        assert!(staged.iter().all(|path| path.exists()));
+        staging.discard();
+        assert!(!overflow.exists(), "exit removes the staged files");
+        assert!(
+            staged.iter().all(|path| !path.exists()),
+            "exit removes the whole ring"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_paste_write_keeps_every_staged_path() {
+        let dir = std::env::temp_dir().join(format!("illness-paste-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp test dir");
+        let mut staging = test_staging(&dir, 4243);
+        let kept = staging.write_png(b"one").expect("first write");
+        // A directory where the next file must go makes that write fail.
+        let blocked = dir.join(format!("illness-paste-4243-{}.png", staging.counter + 1));
+        std::fs::create_dir(&blocked).expect("blocking dir");
+        assert!(staging.write_png(b"two").is_err());
+        assert!(kept.exists(), "a failed write deletes nothing");
+        staging.discard();
+        assert!(!kept.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_paste_images_need_the_prefix_a_png_suffix_and_a_day() {
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(2 * 24 * 60 * 60);
+        assert!(stale_paste_image("illness-paste-1-2.png", Some(old), now));
+        assert!(
+            !stale_paste_image("illness-paste-1-2.png", Some(now), now),
+            "a live second window's newest file is not pruned"
+        );
+        assert!(
+            !stale_paste_image("illness-paste.png", Some(old), now),
+            "the old fixed name is not pruned by prefix alone"
+        );
+    }
+
+    #[test]
+    fn dropped_file_pastes_a_quoted_path() {
+        assert_eq!(
+            dropped_paths_text(&[PathBuf::from("notes.txt")]),
+            ("\"notes.txt\"".to_owned(), 0)
+        );
+        // Shell metacharacters that stay literal inside double quotes are
+        // legal in Windows names, so quoting is not limited to spaces.
+        assert_eq!(
+            dropped_paths_text(&[PathBuf::from("a&b;c^d(e)'g,h.txt")]),
+            ("\"a&b;c^d(e)'g,h.txt\"".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn dropped_multiple_files_join_with_spaces() {
+        assert_eq!(
+            dropped_paths_text(&[PathBuf::from("one.txt"), PathBuf::from("two.txt")]),
+            ("\"one.txt\" \"two.txt\"".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn dropped_paths_quote_spaces() {
+        assert_eq!(
+            dropped_paths_text(&[PathBuf::from("my file.txt"), PathBuf::from("plain.txt")]),
+            ("\"my file.txt\" \"plain.txt\"".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn dropped_paths_with_shell_expansion_characters_are_skipped() {
+        let (text, skipped) = dropped_paths_text(&[
+            PathBuf::from("bad\"name.txt"),
+            PathBuf::from("cost$5.txt"),
+            PathBuf::from("tick`name.txt"),
+            PathBuf::from("bang!name.txt"),
+            PathBuf::from("ok.txt"),
+        ]);
+        assert_eq!(text, "\"ok.txt\"");
+        assert_eq!(skipped, 4);
+        assert_eq!(dropped_path(Path::new("bad\"name.txt")), None);
+        assert_eq!(dropped_path(Path::new("cost$5.txt")), None);
+        assert_eq!(dropped_path(Path::new("tick`name.txt")), None);
+        assert_eq!(dropped_path(Path::new("bang!name.txt")), None);
+    }
+
+    #[test]
+    fn dropped_paths_with_control_characters_or_percent_are_skipped() {
+        // A newline ends the line when bracketed paste is off, and cmd still
+        // expands `%VAR%` inside double quotes.
+        for name in [
+            "line\nbreak.txt",
+            "carriage\rreturn.txt",
+            "tab\tname.txt",
+            "cost%PATH%.txt",
+        ] {
+            assert_eq!(dropped_path(Path::new(name)), None, "{name:?}");
+        }
+        let (text, skipped) = dropped_paths_text(&[
+            PathBuf::from("line\nbreak.txt"),
+            PathBuf::from("cost%PATH%.txt"),
+            PathBuf::from("ok.txt"),
+        ]);
+        assert_eq!(text, "\"ok.txt\"");
+        assert_eq!(skipped, 2, "skips share the cannot-be-quoted toast");
+        assert_eq!(
+            dropped_path(Path::new("clear.txt")),
+            Some("\"clear.txt\"".to_owned())
+        );
+    }
+
+    #[test]
+    fn generated_staging_paths_skip_the_shell_filter() {
+        // `%TEMP%` may legitimately contain a character the drop filter
+        // rejects; our own generated names must still be pasted.
+        let path = PathBuf::from("temp$dir!with`odd/illness-paste-1-1.png");
+        assert_eq!(dropped_path(&path), None);
+        assert_eq!(
+            staged_paths_text(std::slice::from_ref(&path)),
+            format!("\"{}\"", path.display())
+        );
+        assert_eq!(staged_paths_text(&[]), "");
+    }
+
+    #[test]
+    fn hover_toast_fires_only_on_the_zero_to_n_edge() {
+        let mut seen = 0;
+        assert!(hover_toast(&mut seen, 1).is_some());
+        assert!(
+            hover_toast(&mut seen, 1).is_none(),
+            "same hover does not re-toast"
+        );
+        assert!(hover_toast(&mut seen, 2).is_none());
+        assert!(hover_toast(&mut seen, 0).is_none());
+        assert!(
+            hover_toast(&mut seen, 2).is_some(),
+            "a new drag toasts again"
+        );
+        assert_eq!(seen, 2);
+    }
+
+    #[test]
+    fn paste_is_refused_only_by_an_open_overlay() {
+        assert_eq!(paste_gate(false, false, true), PasteGate::Allowed);
+        assert_eq!(paste_gate(true, false, true), PasteGate::OverlayOpen);
+        assert_eq!(
+            paste_gate(false, true, true),
+            PasteGate::TextFieldOwnsKeyboard,
+            "a lingering text field is handed to the terminal, not refused"
+        );
+        assert_eq!(
+            paste_gate(true, true, true),
+            PasteGate::OverlayOpen,
+            "an open overlay wins over a text field"
+        );
+        assert_ne!(PASTE_OVERLAY_TOAST, PASTE_TEXT_FIELD_TOAST);
+    }
+
+    #[test]
+    fn a_text_field_keeps_focus_when_the_active_tab_has_no_session() {
+        assert_eq!(paste_gate(false, true, false), PasteGate::NoLiveSession);
+        assert_eq!(
+            paste_gate(false, true, true),
+            PasteGate::TextFieldOwnsKeyboard,
+            "a live tab may take the keyboard from the field"
+        );
+        assert_eq!(
+            paste_gate(true, true, false),
+            PasteGate::OverlayOpen,
+            "the overlay toast still wins"
+        );
+        assert_eq!(paste_gate(false, false, false), PasteGate::Allowed);
+        assert_ne!(PASTE_NO_SESSION_TOAST, PASTE_TEXT_FIELD_TOAST);
+    }
+
+    #[test]
+    fn palette_paste_is_allowed_once_the_overlay_closes() {
+        // The palette closes itself in the same pass that it returns
+        // `Action::Paste`, so the gate must see no open overlay.
+        let open = paste_gate(true, false, true);
+        assert_eq!(open, PasteGate::OverlayOpen);
+        assert_eq!(paste_gate(false, false, true), PasteGate::Allowed);
+        // A lingering palette text field is not an overlay and must not
+        // produce the overlay toast.
+        let lingering = paste_gate(false, true, true);
+        assert_ne!(lingering, PasteGate::OverlayOpen);
+    }
+
+    #[test]
+    fn tokens_are_snapped_after_a_ppp_change() {
+        let theme = Theme::by_name("Illness Dark");
+        let raw = Tokens::from_theme(theme);
+        let tokens = tokens_for(theme, 1.25);
+        // 14 × 1.25 = 17.5 physical px would leave fractional advances.
+        assert_eq!(tokens.font_body, design::snap_ui_size(raw.font_body, 1.25));
+        assert_eq!(tokens.font_body, 14.4);
+        assert_ne!(tokens.font_body, raw.font_body);
+        // Idempotent: re-snapping an already snapped token changes nothing.
+        assert_eq!(tokens.snapped(1.25).font_body, tokens.font_body);
+        assert_eq!(tokens.font_small, 12.0, "already whole at 1.25");
+    }
+
+    #[test]
+    fn image_clipboard_writes_a_png_signature() {
+        let bytes = encode_rgba_png(1, 1, &[10, 20, 30, 255]).expect("1x1 PNG encodes");
+        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn image_pixel_cap_allows_a_4k_screenshot() {
+        assert_eq!(MAX_PASTE_PIXELS, 16_000_000);
+        assert!(
+            paste_image_fits(3840, 2160),
+            "a 4K screenshot (8.3 MP) is allowed"
+        );
+        assert!(
+            paste_image_fits(4000, 4000),
+            "the 16 MP boundary is allowed"
+        );
+        assert!(!paste_image_fits(4001, 4000), "just over the boundary");
+        assert!(paste_image_fits(2828, 2828));
+        // Rejected before the buffer is touched, so an empty buffer is enough.
+        let error = encode_rgba_png(4001, 4000, &[]).expect_err("over the cap must be refused");
+        assert!(error.contains("16 megapixels"), "{error}");
+    }
+
+    #[test]
+    fn text_clipboard_still_wins_over_an_image() {
+        let chosen = choose_paste(
+            Some("hello".to_owned()),
+            Some(ImagePixels {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+            }),
+        );
+        assert!(matches!(&chosen, Some(PastePayload::Text(text)) if text == "hello"));
+        let image_only = choose_paste(
+            None,
+            Some(ImagePixels {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 255],
+            }),
+        );
+        assert!(matches!(image_only, Some(PastePayload::Image(_))));
+    }
+
+    #[test]
+    fn typing_dismisses_the_dropdown_and_the_key_still_reaches_the_shell() {
+        let events = [Event::Text("a".to_owned())];
+        let typed = events.iter().any(is_terminal_input_event);
+        assert!(typed);
+        assert!(
+            chrome::dropdown_should_close(true, typed, false, false),
+            "the menu closes before the keyboard gate"
+        );
+        // The dropdown is not part of `overlay_open`, so the same frame's key
+        // is forwarded to the shell.
+        assert!(terminal_input_allowed(false, false, false, false));
+        // A key release, pointer move or click is not typing.
+        assert!(!is_terminal_input_event(&Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: Modifiers::default(),
+        }));
+    }
+
+    #[test]
+    fn opening_click_cannot_dismiss_the_new_dropdown() {
+        // The chevron click frame has no typed event, no grid click and the
+        // window is focused, so the menu survives the frame that opened it.
+        assert!(!chrome::dropdown_should_close(true, false, false, false));
+        assert!(chrome::dropdown_should_close(true, false, false, true));
+        assert!(chrome::dropdown_should_close(true, false, true, false));
     }
 
     #[test]

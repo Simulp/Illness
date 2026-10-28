@@ -13,14 +13,18 @@ pub const INTER_ITALIC: &[u8] = include_bytes!("../../../assets/fonts/InterVaria
 pub const FAMILY_INTER_ITALIC: &str = "inter-italic";
 /// Named font family for Inter at weight 700.
 pub const FAMILY_INTER_BOLD: &str = "inter-bold";
+/// Named font family for semibold UI text (wght 600).
+pub const FAMILY_UI_SEMIBOLD: &str = "ui-semibold";
 
 const INTER_KEY: &str = "illness-inter";
 const INTER_BOLD_KEY: &str = "illness-inter-bold";
 const INTER_ITALIC_KEY: &str = "illness-inter-italic";
+const INTER_SEMIBOLD_KEY: &str = "illness-inter-semibold";
 const CASCADIA_KEY: &str = "illness-cascadia-mono";
 const UI_REGULAR_KEY: &str = "illness-ui-regular";
 const UI_BOLD_KEY: &str = "illness-ui-bold";
 const UI_ITALIC_KEY: &str = "illness-ui-italic";
+const UI_SEMIBOLD_KEY: &str = "illness-ui-semibold";
 const INSTALLED_ID: &str = "illness-fonts-installed";
 
 /// Installed UI families to use for chrome text, most preferred first.
@@ -42,18 +46,46 @@ fn bold_tweak() -> FontTweak {
     }
 }
 
+/// Weight 600 instance for faces that only ship a `wght` axis.
+fn semibold_tweak() -> FontTweak {
+    FontTweak {
+        coords: egui::epaint::text::VariationCoords::new([("wght", 600.0)]),
+        ..Default::default()
+    }
+}
+
 /// Register bundled UI and terminal fonts.
 ///
 /// The system UI face (Segoe UI Variable Text, then Segoe UI) becomes the
 /// primary proportional family when installed; bundled Inter follows as the
 /// glyph fallback. egui has no italic family, so styled faces live in the
-/// named families [`FAMILY_INTER_ITALIC`] and [`FAMILY_INTER_BOLD`].
+/// named families [`FAMILY_INTER_ITALIC`], [`FAMILY_INTER_BOLD`] and
+/// [`FAMILY_UI_SEMIBOLD`].
+///
+/// The guard only covers the font data itself: callers that depend on the
+/// display scale re-apply their sizes in [`crate::design::install`].
 pub fn install(ctx: &egui::Context) {
     let installed = ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(INSTALLED_ID)));
     if installed == Some(true) {
         return;
     }
 
+    let fonts = build_font_definitions();
+
+    ctx.set_fonts(fonts);
+    ctx.all_styles_mut(|style| {
+        style.visuals.text_options.font_hinting = true;
+        // UI text is laid out at logical sizes: subpixel positioning keeps the
+        // per-glyph x offsets continuous, so advances are not rounded while the
+        // glyph bitmaps stay on whole pixels. The terminal grid does not use
+        // egui text; it renders through `GlyphAtlas` and keeps its own settings.
+        style.visuals.text_options.subpixel_binning = true;
+    });
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(INSTALLED_ID), true));
+}
+
+/// Builds the full font definition set, including the named styled families.
+fn build_font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     fonts
         .font_data
@@ -70,6 +102,10 @@ pub fn install(ctx: &egui::Context) {
         INTER_BOLD_KEY.to_owned(),
         Arc::new(FontData::from_static(INTER).tweak(bold_tweak())),
     );
+    fonts.font_data.insert(
+        INTER_SEMIBOLD_KEY.to_owned(),
+        Arc::new(FontData::from_static(INTER).tweak(semibold_tweak())),
+    );
 
     // A real bold face wins; a variable face with a `wght` axis is asked for
     // weight 700 directly; otherwise the Inter bold definition stays in place.
@@ -85,6 +121,7 @@ pub fn install(ctx: &egui::Context) {
         .as_ref()
         .and_then(|font| font.italic.as_ref())
         .map(|face| face_font_data(face, None));
+    let ui_semibold = ui.as_ref().and_then(semibold_face);
 
     if let Some(font) = &ui {
         log::info!("using system UI font {}", font.family);
@@ -102,6 +139,12 @@ pub fn install(ctx: &egui::Context) {
         fonts
             .font_data
             .insert(UI_ITALIC_KEY.to_owned(), Arc::new(data));
+    }
+    let has_ui_semibold = ui_semibold.is_some();
+    if let Some(data) = ui_semibold {
+        fonts
+            .font_data
+            .insert(UI_SEMIBOLD_KEY.to_owned(), Arc::new(data));
     }
 
     {
@@ -129,6 +172,7 @@ pub fn install(ctx: &egui::Context) {
     } else {
         INTER_BOLD_KEY
     };
+    let semibold_key = semibold_primary(has_ui_semibold);
     let styled = |primary: &str, fallback: &str| {
         if primary == fallback {
             vec![fallback.to_owned()]
@@ -136,6 +180,11 @@ pub fn install(ctx: &egui::Context) {
             vec![primary.to_owned(), fallback.to_owned()]
         }
     };
+    let proportional = fonts
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
     fonts.families.insert(
         FontFamily::Name(FAMILY_INTER_ITALIC.into()),
         styled(italic_key, INTER_ITALIC_KEY),
@@ -144,13 +193,37 @@ pub fn install(ctx: &egui::Context) {
         FontFamily::Name(FAMILY_INTER_BOLD.into()),
         styled(bold_key, INTER_BOLD_KEY),
     );
+    fonts.families.insert(
+        FontFamily::Name(FAMILY_UI_SEMIBOLD.into()),
+        seed_fallback_chain(styled(semibold_key, INTER_SEMIBOLD_KEY), &proportional),
+    );
 
-    ctx.set_fonts(fonts);
-    ctx.all_styles_mut(|style| {
-        style.visuals.text_options.font_hinting = true;
-        style.visuals.text_options.subpixel_binning = false;
-    });
-    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(INSTALLED_ID), true));
+    fonts
+}
+
+/// Appends the proportional chain to a named family's own list.
+///
+/// A [`FontFamily::Name`] chain does not inherit egui's default families, so a
+/// glyph its primary faces lack (emoji, CJK, the egui icon glyphs) would render
+/// as tofu. Every proportional key is appended in order, skipping keys the
+/// styled list already has.
+fn seed_fallback_chain(styled: Vec<String>, proportional: &[String]) -> Vec<String> {
+    let mut chain = styled;
+    for key in proportional {
+        if !chain.contains(key) {
+            chain.push(key.clone());
+        }
+    }
+    chain
+}
+
+/// The data key backing [`FAMILY_UI_SEMIBOLD`] first in its family list.
+fn semibold_primary(has_system_face: bool) -> &'static str {
+    if has_system_face {
+        UI_SEMIBOLD_KEY
+    } else {
+        INTER_SEMIBOLD_KEY
+    }
 }
 
 /// The system UI family and the styles installed for it.
@@ -228,6 +301,19 @@ fn load_system_ui_font() -> Option<SystemUiFont> {
             true,
         ),
     })
+}
+
+/// The weight-600 data for the system UI family, if it can be produced.
+///
+/// A real weight-600 face wins; a variable face is asked for `wght` 600.
+/// A static face has no axis to bend, so synthesising a weight would just
+/// re-use the regular outlines: return `None` and let the bundled Inter
+/// semibold definition (a real 600 instance) stand instead.
+fn semibold_face(font: &SystemUiFont) -> Option<FontData> {
+    if let Some(face) = load_semibold_face(database(), &font.family) {
+        return Some(face_font_data(&face, None));
+    }
+    has_weight_axis(&font.regular).then(|| face_font_data(&font.regular, Some(semibold_tweak())))
 }
 
 /// Wraps system face bytes for egui, keeping the file index and any variation
@@ -430,6 +516,38 @@ fn load_face(
     db.with_face_data(id, |data, index| FontFace::new(data.to_vec(), index))
 }
 
+/// Loads a real weight-600 face for `family`, if the family ships one.
+///
+/// A variable face reports its default weight, so it returns `None` here and
+/// the caller asks the `wght` axis for 600 instead.
+fn load_semibold_face(db: &fontdb::Database, family: &str) -> Option<FontFace> {
+    let families = [fontdb::Family::Name(family)];
+    let query = fontdb::Query {
+        families: &families,
+        weight: fontdb::Weight(600),
+        stretch: fontdb::Stretch::Normal,
+        style: fontdb::Style::Normal,
+    };
+    let id = db.query(&query)?;
+    let face = db.face(id)?;
+
+    if !face
+        .families
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(family))
+    {
+        return None;
+    }
+    if !matches!(face.style, fontdb::Style::Normal)
+        || face.weight < fontdb::Weight(550)
+        || face.weight > fontdb::Weight(650)
+    {
+        return None;
+    }
+
+    db.with_face_data(id, |data, index| FontFace::new(data.to_vec(), index))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,7 +647,105 @@ mod tests {
         install(&ctx);
         let options = ctx.global_style().visuals.text_options;
         assert!(options.font_hinting);
-        assert!(!options.subpixel_binning);
+        assert!(
+            options.subpixel_binning,
+            "UI text uses subpixel positioning; the terminal grid has its own atlas"
+        );
+    }
+
+    #[test]
+    fn semibold_family_resolves_to_a_registered_face() {
+        assert_eq!(
+            semibold_primary(false),
+            INTER_SEMIBOLD_KEY,
+            "without a system face the semibold family is Inter at wght 600"
+        );
+
+        let fonts = build_font_definitions();
+        let family = fonts
+            .families
+            .get(&FontFamily::Name(FAMILY_UI_SEMIBOLD.into()))
+            .expect("semibold family must be registered");
+        assert!(!family.is_empty());
+        for key in family {
+            assert!(
+                fonts.font_data.contains_key(key),
+                "{key} is in the semibold family but has no font data"
+            );
+        }
+        // Invariant: the semibold family starts with the system semibold face when
+        // one exists, otherwise with the bundled Inter semibold, and always ends
+        // with the proportional fallback chain. The primary therefore follows the
+        // same `semibold_face` predicate the builder uses, not the mere presence
+        // of a system UI family (a static face has no `wght` axis to reweight).
+        let has_system_semibold = load_system_ui_font()
+            .as_ref()
+            .and_then(semibold_face)
+            .is_some();
+        let expected = semibold_primary(has_system_semibold);
+        assert_eq!(family.first().map(String::as_str), Some(expected));
+    }
+
+    #[test]
+    fn semibold_family_ends_with_the_proportional_chain() {
+        let fonts = build_font_definitions();
+        let proportional = fonts
+            .families
+            .get(&FontFamily::Proportional)
+            .expect("proportional family is always registered")
+            .clone();
+        assert!(
+            !proportional.is_empty(),
+            "the proportional chain must not be empty"
+        );
+
+        let family = fonts
+            .families
+            .get(&FontFamily::Name(FAMILY_UI_SEMIBOLD.into()))
+            .expect("semibold family must be registered");
+        assert!(
+            family.len() >= proportional.len(),
+            "semibold chain is shorter than the proportional fallbacks: {family:?}"
+        );
+        assert_eq!(
+            &family[family.len() - proportional.len()..],
+            proportional.as_slice(),
+            "the proportional chain must be the tail of the semibold chain, so \
+             emoji, CJK and egui icon glyphs still resolve"
+        );
+
+        let unique: HashSet<&String> = family.iter().collect();
+        assert_eq!(
+            unique.len(),
+            family.len(),
+            "duplicate key in the semibold chain: {family:?}"
+        );
+    }
+
+    #[test]
+    fn semibold_tweak_requires_a_weight_axis() {
+        assert!(
+            has_weight_axis(&FontFace::new(INTER.to_vec(), 0)),
+            "bundled Inter carries a wght axis"
+        );
+
+        // An unreadable face has no axis: the guard must refuse to synthesise a
+        // weight and leave the bundled Inter semibold definition in place.
+        let static_face = FontFace::new(vec![0u8; 64], 0);
+        assert!(
+            !has_weight_axis(&static_face),
+            "a face without a wght axis must not be treated as variable"
+        );
+        let font = SystemUiFont {
+            family: "illness-not-installed".to_owned(),
+            regular: static_face,
+            bold: None,
+            italic: None,
+        };
+        assert!(
+            semibold_face(&font).is_none(),
+            "a static face must fall back to bundled Inter at wght 600"
+        );
     }
 
     #[test]

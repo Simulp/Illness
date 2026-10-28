@@ -1,11 +1,60 @@
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Vec2, Visuals};
 use illness_core::{Material, Rgb, Theme};
 
-use crate::fonts;
+use crate::fonts::{self, FAMILY_UI_SEMIBOLD};
 
 /// Convert a terminal theme colour into an egui colour.
 pub fn color(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb.r, rgb.g, rgb.b)
+}
+
+/// Snap a logical UI size so it rasterizes at a whole physical pixel.
+///
+/// egui lays text out in logical points and then scales by the display's
+/// pixels-per-point. A fractional product (`14 × 1.25 = 17.5 px`) makes glyph
+/// bitmaps snap to integer rows while advances stay fractional, which shows up
+/// as uneven letter spacing. Snapping here keeps both integral.
+///
+/// Invalid or non-positive scales are treated as 1.0, and the result never
+/// drops below one logical point so text stays legible.
+pub fn snap_ui_size(size: f32, ppp: f32) -> f32 {
+    let ppp = if ppp.is_finite() && ppp > 0.0 {
+        ppp
+    } else {
+        1.0
+    };
+    ((size * ppp).round() / ppp).max(1.0)
+}
+
+/// Proportional UI [`FontId`] at `size` logical points, scaled to land on a
+/// whole physical pixel at `ppp` (see [`snap_ui_size`]).
+pub fn ui_font(size: f32, ppp: f32) -> FontId {
+    FontId::proportional(snap_ui_size(size, ppp))
+}
+
+/// Monospace UI [`FontId`] at `size` logical points, scaled to land on a whole
+/// physical pixel at `ppp` (see [`snap_ui_size`]).
+pub fn ui_mono_font(size: f32, ppp: f32) -> FontId {
+    FontId::monospace(snap_ui_size(size, ppp))
+}
+
+/// [`ui_font`] at the scale of `ui`'s context.
+pub fn snapped_font(ui: &egui::Ui, size: f32) -> FontId {
+    ui_font(size, ui.ctx().pixels_per_point())
+}
+
+/// [`ui_mono_font`] at the scale of `ui`'s context.
+pub fn snapped_mono_font(ui: &egui::Ui, size: f32) -> FontId {
+    ui_mono_font(size, ui.ctx().pixels_per_point())
+}
+
+/// Semibold UI text at `size` logical points.
+///
+/// Uses the named [`FAMILY_UI_SEMIBOLD`] family, which `fonts::install`
+/// registers from the system UI face at weight 600 and falls back to bundled
+/// Inter at `wght` 600.
+pub fn semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(FAMILY_UI_SEMIBOLD.into()))
 }
 
 /// Alpha for chrome surfaces painted over the window material. Opaque for
@@ -184,6 +233,16 @@ impl Tokens {
     pub fn contrast_ok(&self) -> bool {
         contrast_ratio(self.text, self.bg) >= 4.5
     }
+
+    /// The same tokens with every font size snapped to a whole physical pixel
+    /// at `ppp` (see [`snap_ui_size`]).
+    pub fn snapped(mut self, ppp: f32) -> Self {
+        self.font_small = snap_ui_size(self.font_small, ppp);
+        self.font_body = snap_ui_size(self.font_body, ppp);
+        self.font_title = snap_ui_size(self.font_title, ppp);
+        self.font_header = snap_ui_size(self.font_header, ppp);
+        self
+    }
 }
 
 /// WCAG 2.x relative luminance.
@@ -285,10 +344,18 @@ pub fn slider_style(tokens: &Tokens) -> egui::style::StyleModifier {
     })
 }
 
-pub fn install(ctx: &egui::Context, theme: &Theme, material: Material) {
+/// Install theme colours, spacing and text styles.
+///
+/// `ppp` is the display's pixels-per-point (`ctx.pixels_per_point()`); every
+/// token font size is snapped with it so UI text lands on whole physical
+/// pixels. This must be re-run whenever `ppp` changes: the font-data guard in
+/// [`fonts::install`] is independent of the display scale, but the sizes and
+/// styles set here are not cached, so a later call at a new `ppp` rebuilds
+/// them.
+pub fn install(ctx: &egui::Context, theme: &Theme, material: Material, ppp: f32) {
     fonts::install(ctx);
 
-    let tokens = Tokens::from_theme(theme);
+    let tokens = Tokens::from_theme(theme).snapped(ppp);
     let egui_theme = if theme.is_light() {
         egui::Theme::Light
     } else {
@@ -304,7 +371,10 @@ pub fn install(ctx: &egui::Context, theme: &Theme, material: Material) {
 
     visuals.dark_mode = !theme.is_light();
     visuals.text_options.font_hinting = true;
-    visuals.text_options.subpixel_binning = false;
+    // UI text only: subpixel positioning keeps glyph advances continuous so
+    // spacing stays even. The terminal grid renders through its own glyph
+    // atlas and is unaffected by this option.
+    visuals.text_options.subpixel_binning = true;
     visuals.override_text_color = Some(tokens.text);
     visuals.panel_fill = if material == Material::Solid {
         tokens.bg
@@ -459,6 +529,110 @@ mod tests {
                 theme.name
             );
         }
+    }
+
+    #[test]
+    fn snap_ui_size_lands_on_whole_physical_pixels() {
+        for ppp in [1.0_f32, 1.25, 1.5, 1.75] {
+            let snapped = snap_ui_size(14.0, ppp);
+            let physical = snapped * ppp;
+            assert!(
+                (physical - physical.round()).abs() < 1e-3,
+                "ppp {ppp} -> {physical} px"
+            );
+            assert!((snapped - 14.0).abs() <= 0.5);
+        }
+    }
+
+    #[test]
+    fn snap_ui_size_never_below_one() {
+        for ppp in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(
+                snap_ui_size(0.0, ppp) >= 1.0,
+                "ppp {ppp} must not return a sub-pixel size"
+            );
+        }
+        assert_eq!(snap_ui_size(0.4, 1.0), 1.0);
+        assert_eq!(snap_ui_size(14.0, 1.0), 14.0);
+        assert!((snap_ui_size(14.0, 1.25) - 14.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ui_font_lands_on_whole_physical_pixels() {
+        for ppp in [1.0_f32, 1.25, 1.5] {
+            for size in [10.5_f32, 11.0, 11.5, 12.0, 12.5, 13.5, 14.5, 15.0] {
+                let proportional = ui_font(size, ppp);
+                let mono = ui_mono_font(size, ppp);
+                for font in [&proportional, &mono] {
+                    let physical = font.size * ppp;
+                    assert!(
+                        (physical - physical.round()).abs() < 1e-3,
+                        "ppp {ppp} size {size} -> {physical} px"
+                    );
+                }
+                assert_eq!(proportional.family, FontFamily::Proportional);
+                assert_eq!(mono.family, FontFamily::Monospace);
+            }
+        }
+
+        let ctx = egui::Context::default();
+        let mut probed = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                probed = Some((
+                    snapped_font(ui, 12.5).size,
+                    snapped_mono_font(ui, 12.5).size,
+                ));
+            });
+        });
+        output.textures_delta.clear();
+        let (proportional, mono) = probed.expect("ui ran");
+        let expected = snap_ui_size(12.5, ctx.pixels_per_point());
+        assert!((proportional - expected).abs() < 1e-3);
+        assert!((mono - expected).abs() < 1e-3);
+    }
+
+    #[test]
+    fn semibold_uses_the_named_family() {
+        let id = semibold(15.0);
+        assert_eq!(id.family, FontFamily::Name(FAMILY_UI_SEMIBOLD.into()));
+        assert_eq!(id.size, 15.0);
+    }
+
+    #[test]
+    fn install_does_not_register_an_unused_header_text_style() {
+        let ctx = egui::Context::default();
+        install(&ctx, Theme::by_name("illness-dark"), Material::Solid, 1.0);
+        let styles = &ctx.global_style().text_styles;
+        assert!(
+            !styles.contains_key(&TextStyle::Name("header".into())),
+            "nothing selects the header style; sizes come from semibold()/ui_font()"
+        );
+        assert!(styles.contains_key(&TextStyle::Heading));
+    }
+
+    #[test]
+    fn install_enables_ui_subpixel_binning() {
+        let ctx = egui::Context::default();
+        install(&ctx, Theme::by_name("illness-dark"), Material::Solid, 1.25);
+        let options = ctx.global_style().visuals.text_options;
+        assert!(
+            options.subpixel_binning,
+            "UI text needs subpixel positioning"
+        );
+        assert!(options.font_hinting, "UI text keeps hinting");
+    }
+
+    #[test]
+    fn second_install_at_a_new_ppp_rebuilds_sizes() {
+        let ctx = egui::Context::default();
+        let theme = Theme::by_name("illness-dark");
+        install(&ctx, theme, Material::Solid, 1.0);
+        let one = ctx.global_style().text_styles[&TextStyle::Body].size;
+        install(&ctx, theme, Material::Solid, 1.25);
+        let two = ctx.global_style().text_styles[&TextStyle::Body].size;
+        assert!((one - 14.0).abs() < 1e-3, "1.0 ppp body {one}");
+        assert!((two - 14.4).abs() < 1e-3, "1.25 ppp body {two}");
     }
 
     #[test]

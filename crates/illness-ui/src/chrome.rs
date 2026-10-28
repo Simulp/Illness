@@ -83,8 +83,6 @@ pub enum Action {
     ToggleMaterial,
     Copy,
     Paste,
-    SelectAll,
-    Clear,
     Search(SearchRequest),
 }
 
@@ -275,7 +273,7 @@ pub fn show(
     state.hover_close = None;
     let top_radius = top_tab_radius(tokens);
     let tabs_painter = painter.with_clip_rect(tab_viewport);
-    let title_font = FontId::proportional(tokens.font_body);
+    let title_font = tab_title_font(design::snap_ui_size(tokens.font_body, ppp));
     let mut drag_started_this_frame = false;
     let mut closed_this_frame = false;
 
@@ -624,6 +622,9 @@ pub fn show(
     );
     if chevron.clicked() {
         state.dropdown_open = !state.dropdown_open;
+    }
+    if chevron.hovered() {
+        chevron.on_hover_text("New tab menu");
     }
 
     // Caption buttons (Minimize, Maximize, Close)
@@ -1049,6 +1050,25 @@ fn active_tab_fill(tokens: &Tokens, material: Material) -> Color32 {
     }
 }
 
+/// Font used for tab titles in the strip and the drag ghost.
+pub fn tab_title_font(size: f32) -> FontId {
+    design::semibold(size)
+}
+
+/// Whether an open new-tab dropdown should dismiss itself.
+///
+/// `pointer_in_terminal` is supplied by the caller only for a primary click
+/// inside the terminal grid, so clicks on the dropdown's own items never
+/// dismiss it through this path.
+pub fn dropdown_should_close(
+    open: bool,
+    typed: bool,
+    pointer_in_terminal: bool,
+    focus_lost: bool,
+) -> bool {
+    open && (typed || pointer_in_terminal || focus_lost)
+}
+
 fn menu_left(chevron: Rect, bar: Rect) -> f32 {
     let min = bar.left() + 4.0;
     let max = (bar.right() - MENU_WIDTH - 4.0).max(min);
@@ -1316,7 +1336,7 @@ fn menu_item(
     // can be ellipsized into the space that remains.
     let mut label_right = rect.right() - 8.0;
     if let Some(shortcut) = shortcut {
-        let font = FontId::proportional(10.5);
+        let font = design::snapped_font(ui, 10.5);
         let galley = painter.layout_no_wrap(shortcut.to_owned(), font, tokens.text_dim);
         let badge_size = galley.size() + Vec2::new(10.0, 4.0);
         let badge_rect = Rect::from_min_size(
@@ -1351,7 +1371,7 @@ fn menu_item(
         &painter,
         label,
         label_rect,
-        FontId::proportional(12.5),
+        design::snapped_font(ui, 12.5),
         tokens.text,
     );
 
@@ -2405,6 +2425,27 @@ mod tests {
             (rect.width() - MENU_WIDTH).abs() < 0.5,
             "dropdown width {} should be {MENU_WIDTH}",
             rect.width()
+        );
+    }
+
+    #[test]
+    fn dropdown_closes_on_typing_or_reaching_the_grid() {
+        assert!(dropdown_should_close(true, true, false, false));
+        assert!(dropdown_should_close(true, false, true, false));
+        assert!(dropdown_should_close(true, false, false, true));
+        assert!(!dropdown_should_close(false, true, true, true));
+        assert!(!dropdown_should_close(true, false, false, false));
+    }
+
+    #[test]
+    fn tab_titles_use_the_semibold_family() {
+        let font = tab_title_font(Tokens::default().font_body);
+        assert_eq!(
+            font,
+            FontId::new(
+                Tokens::default().font_body,
+                egui::FontFamily::Name(crate::fonts::FAMILY_UI_SEMIBOLD.into()),
+            )
         );
     }
 }

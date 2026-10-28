@@ -45,7 +45,6 @@ pub enum OverlayKind {
     None,
     Palette,
     Search,
-    ContextMenu(Pos2),
     /// Ask before closing the window while more than one tab is open.
     ConfirmClose,
 }
@@ -170,7 +169,6 @@ pub fn show(
         OverlayKind::None => Vec::new(),
         OverlayKind::Palette => show_palette(ctx, state, tokens, config, profiles, tabs),
         OverlayKind::Search => show_search(ctx, state, tokens),
-        OverlayKind::ContextMenu(pos) => show_context_menu(ctx, state, tokens, config, pos),
         OverlayKind::ConfirmClose => show_confirm_close(ctx, state, tokens, terminal_tabs),
     };
     actions
@@ -356,8 +354,6 @@ enum Command {
     NewTab(Option<String>),
     Copy,
     Paste,
-    SelectAll,
-    Clear,
     Find,
     Settings,
     ToggleMaterial,
@@ -471,8 +467,6 @@ fn execute_command(command: Command, config: &mut Config, actions: &mut Vec<Acti
         Command::NewTab(profile) => actions.push(Action::NewTab(profile)),
         Command::Copy => actions.push(Action::Copy),
         Command::Paste => actions.push(Action::Paste),
-        Command::SelectAll => actions.push(Action::SelectAll),
-        Command::Clear => actions.push(Action::Clear),
         Command::Find => actions.push(Action::OpenSearch),
         Command::Settings => actions.push(Action::OpenSettings),
         Command::ToggleMaterial => actions.push(Action::ToggleMaterial),
@@ -657,7 +651,7 @@ fn show_palette(
                     let output = TextEdit::singleline(&mut state.query)
                         .hint_text("Search commands, profiles, tabs…")
                         .desired_width(input_rect.width())
-                        .font(FontId::proportional(14.5))
+                        .font(design::snapped_font(ui, 14.5))
                         .text_color(tokens.text)
                         .margin(Margin::ZERO)
                         .align(Align2::LEFT_CENTER)
@@ -702,7 +696,7 @@ fn show_palette(
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new("No matching commands")
-                                    .size(13.0)
+                                    .size(design::snap_ui_size(13.0, ui.ctx().pixels_per_point()))
                                     .color(tokens.text_dim),
                             );
                         });
@@ -783,8 +777,8 @@ fn entry_progress(ctx: &Context, state: &OverlayState) -> (f32, f32) {
 }
 
 fn palette_footer_hint(ui: &mut Ui, tokens: &Tokens, key: &str, label: &str) {
-    let font = FontId::proportional(10.5);
-    let label_font = FontId::proportional(11.0);
+    let font = design::snapped_font(ui, 10.5);
+    let label_font = design::snapped_font(ui, 11.0);
     let key_galley = ui
         .painter()
         .layout_no_wrap(key.to_owned(), font.clone(), tokens.text_dim);
@@ -896,7 +890,7 @@ fn menu_row(
         Pos2::new(rect.left() + 46.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(tokens.font_body),
+        design::snapped_font(ui, tokens.font_body),
         tokens.text,
     );
 
@@ -904,7 +898,7 @@ fn menu_row(
     // cannot grow wider than the row.
     if !hint.is_empty() {
         let hint = elide_path(hint, 44);
-        let font = FontId::proportional(10.5);
+        let font = design::snapped_font(ui, 10.5);
         let galley = content.layout_no_wrap(hint, font.clone(), tokens.text_dim);
         let badge_size = galley.size() + Vec2::new(10.0, 4.0);
         let badge_rect = Rect::from_center_size(
@@ -1006,7 +1000,7 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
             } else {
                 String::new()
             };
-            let count_font = FontId::proportional(11.5);
+            let count_font = design::snapped_font(ui, 11.5);
             let count_galley = if show_count {
                 Some(ui.painter().layout_no_wrap(
                     count_text.clone(),
@@ -1054,7 +1048,7 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
             let output = TextEdit::singleline(&mut state.search)
                 .hint_text("Find in terminal…")
                 .desired_width(text_edit_rect.width())
-                .font(FontId::proportional(13.0))
+                .font(design::snapped_font(ui, 13.0))
                 .text_color(tokens.text)
                 .margin(Margin::ZERO)
                 .align(Align2::LEFT_CENTER)
@@ -1301,7 +1295,7 @@ fn search_toggle_button(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(12.5),
+        design::snapped_font(ui, 12.5),
         text_color,
     );
 
@@ -1391,8 +1385,7 @@ pub fn show_settings_panel(
                         // Header
                         ui.label(
                             RichText::new("Settings")
-                                .size(24.0)
-                                .strong()
+                                .font(semibold_font(ui, 24.0))
                                 .color(tokens.text),
                         );
                         ui.add_space(2.0);
@@ -1458,6 +1451,7 @@ fn appearance_section(
             let mut chosen = config.theme.clone();
             let current = Theme::by_name(&config.theme);
 
+            combo_style(tokens).apply(ui.style_mut());
             ComboBox::from_id_salt("illness_settings_theme")
                 .width(190.0)
                 .height(300.0)
@@ -1496,7 +1490,7 @@ fn appearance_section(
                             Pos2::new(row_rect.left() + 28.0, row_rect.center().y),
                             Align2::LEFT_CENTER,
                             theme.name,
-                            FontId::proportional(12.5),
+                            design::snapped_font(ui, 12.5),
                             if is_active {
                                 tokens.text
                             } else {
@@ -1521,6 +1515,7 @@ fn appearance_section(
         |ui| {
             let mut chosen = config.material;
             let mut picked = false;
+            combo_style(tokens).apply(ui.style_mut());
             ComboBox::from_id_salt("illness_settings_material")
                 .width(170.0)
                 .selected_text(material_label(config.material, material_fallback))
@@ -1562,6 +1557,7 @@ fn appearance_section(
         |ui| {
             ui.add_enabled_ui(background_enabled, |ui| {
                 let mut chosen = config.background;
+                combo_style(tokens).apply(ui.style_mut());
                 ComboBox::from_id_salt("illness_settings_background")
                     .width(170.0)
                     .selected_text(background_name(config.background))
@@ -1655,6 +1651,7 @@ fn appearance_section(
         |ui| {
             let families = fonts::installed_families();
             let mut chosen = config.font_family.clone();
+            combo_style(tokens).apply(ui.style_mut());
             ComboBox::from_id_salt("illness_settings_font")
                 .width(220.0)
                 .height(300.0)
@@ -1936,6 +1933,7 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
             } else {
                 chosen.clone()
             };
+            combo_style(tokens).apply(ui.style_mut());
             ComboBox::from_id_salt("illness_settings_default_shell")
                 .width(170.0)
                 .selected_text(selected)
@@ -2088,19 +2086,20 @@ fn profiles_section(
 
                 // Top Header Row: Vertically Centered
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = tokens.gap_sm;
 
                     // Accent Dot. Painted after the name so it can follow the
                     // text's line box: a singleline TextEdit's glyphs sit below
                     // the row centre, which makes a row-centred dot look high.
-                    let (swatch, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                    let (swatch, _) =
+                        ui.allocate_exact_size(Vec2::splat(PROFILE_DOT_SIZE), Sense::hover());
 
                     // In-place Profile Name
                     let name_width = (ui.available_width() - 36.0).max(100.0);
                     let name_output = TextEdit::singleline(&mut name)
                         .hint_text("Profile name")
                         .desired_width(name_width)
-                        .font(FontId::proportional(14.0))
+                        .font(design::snapped_font(ui, 14.0))
                         .text_color(tokens.text)
                         .margin(Margin::ZERO)
                         .align(Align2::LEFT_CENTER)
@@ -2165,7 +2164,9 @@ fn profiles_section(
 
                 // Executable Row: Unified 30px height and centered layout
                 ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.spacing_mut().item_spacing.x = tokens.gap_sm;
+                    // Match the name text, which starts after the accent dot.
+                    ui.add_space(profile_field_origin(tokens));
 
                     let browse_width = 74.0;
                     let input_width = (ui.available_width() - browse_width - 8.0).max(120.0);
@@ -2174,11 +2175,10 @@ fn profiles_section(
                         [input_width, 30.0],
                         TextEdit::singleline(&mut profile.program)
                             .hint_text("Command or executable path")
-                            .font(FontId::monospace(11.5))
+                            .font(design::snapped_mono_font(ui, 11.5))
                             .text_color(tokens.text)
-                            .margin(Margin::symmetric(16, 0))
                             .align(Align2::LEFT_CENTER)
-                            .frame(edit_frame(tokens)),
+                            .frame(profile_field_frame(tokens, ui.ctx().pixels_per_point())),
                     );
 
                     if program.changed() {
@@ -2212,13 +2212,13 @@ fn profiles_section(
                     ui.horizontal_centered(|ui| {
                         ui.label(
                             RichText::new("Arguments:")
-                                .size(11.0)
+                                .size(design::snap_ui_size(11.0, ui.ctx().pixels_per_point()))
                                 .color(tokens.text_dim),
                         );
                         let summary = elide_path(&args, 46);
                         let badge = ui.label(
                             RichText::new(summary)
-                                .size(11.0)
+                                .size(design::snap_ui_size(11.0, ui.ctx().pixels_per_point()))
                                 .monospace()
                                 .color(tokens.text),
                         );
@@ -2316,7 +2316,11 @@ fn about_button_width(content_widths: &[f32]) -> f32 {
 /// Width of `text` in the card's proportional face, without laying out a widget.
 fn about_text_width(ui: &Ui, text: &str, size: f32) -> f32 {
     ui.painter()
-        .layout_no_wrap(text.to_owned(), FontId::proportional(size), Color32::WHITE)
+        .layout_no_wrap(
+            text.to_owned(),
+            design::snapped_font(ui, size),
+            Color32::WHITE,
+        )
         .size()
         .x
 }
@@ -2335,7 +2339,7 @@ fn about_section(ui: &mut Ui, tokens: &Tokens, theme: &Theme, state: &mut Overla
             // Header: App Icon + Name + Version + Tagline
             let logo_size = about_logo_size(ui.available_width());
             let version = concat!("v", env!("CARGO_PKG_VERSION"));
-            let version_font = FontId::proportional(10.5);
+            let version_font = design::snapped_font(ui, 10.5);
             let v_galley =
                 ui.painter()
                     .layout_no_wrap(version.to_owned(), version_font.clone(), tokens.text);
@@ -2382,7 +2386,10 @@ fn about_section(ui: &mut Ui, tokens: &Tokens, theme: &Theme, state: &mut Overla
                             ui.add(
                                 Label::new(
                                     RichText::new("Illness Terminal")
-                                        .size(15.0)
+                                        .size(design::snap_ui_size(
+                                            15.0,
+                                            ui.ctx().pixels_per_point(),
+                                        ))
                                         .strong()
                                         .color(tokens.text),
                                 )
@@ -2410,7 +2417,7 @@ fn about_section(ui: &mut Ui, tokens: &Tokens, theme: &Theme, state: &mut Overla
                     });
                     ui.label(
                         RichText::new("The Terminal Emulator for the Terminally Ill.")
-                            .size(11.5)
+                            .size(design::snap_ui_size(11.5, ui.ctx().pixels_per_point()))
                             .color(tokens.text_dim),
                     );
                 });
@@ -2427,15 +2434,23 @@ fn about_section(ui: &mut Ui, tokens: &Tokens, theme: &Theme, state: &mut Overla
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.label(
                     RichText::new("Active Theme:")
-                        .size(11.5)
+                        .size(design::snap_ui_size(11.5, ui.ctx().pixels_per_point()))
                         .color(tokens.text_dim),
                 );
-                ui.label(RichText::new(theme.name).size(11.5).color(tokens.text));
+                ui.label(
+                    RichText::new(theme.name)
+                        .size(design::snap_ui_size(11.5, ui.ctx().pixels_per_point()))
+                        .color(tokens.text),
+                );
                 ui.add_space(10.0);
-                ui.label(RichText::new("License:").size(11.5).color(tokens.text_dim));
+                ui.label(
+                    RichText::new("License:")
+                        .size(design::snap_ui_size(11.5, ui.ctx().pixels_per_point()))
+                        .color(tokens.text_dim),
+                );
                 ui.label(
                     RichText::new("MIT OR Apache-2.0")
-                        .size(11.5)
+                        .size(design::snap_ui_size(11.5, ui.ctx().pixels_per_point()))
                         .color(tokens.text),
                 );
             });
@@ -2548,7 +2563,7 @@ fn show_confirm_close(
         fonts
             .layout(
                 "Close window?".to_owned(),
-                FontId::proportional(tokens.font_title + 2.0),
+                design::ui_font(tokens.font_title + 2.0, ctx.pixels_per_point()),
                 tokens.text,
                 content_width,
             )
@@ -2559,7 +2574,7 @@ fn show_confirm_close(
         fonts
             .layout(
                 message.clone(),
-                FontId::proportional(tokens.font_body),
+                design::ui_font(tokens.font_body, ctx.pixels_per_point()),
                 tokens.text_dim,
                 content_width,
             )
@@ -2620,7 +2635,10 @@ fn show_confirm_close(
 
                         ui.label(
                             RichText::new("Close window?")
-                                .size(tokens.font_title + 2.0)
+                                .size(design::snap_ui_size(
+                                    tokens.font_title + 2.0,
+                                    ui.ctx().pixels_per_point(),
+                                ))
                                 .strong()
                                 .color(tokens.text),
                         );
@@ -2630,7 +2648,10 @@ fn show_confirm_close(
 
                     ui.label(
                         RichText::new(message)
-                            .size(tokens.font_body)
+                            .size(design::snap_ui_size(
+                                tokens.font_body,
+                                ui.ctx().pixels_per_point(),
+                            ))
                             .color(tokens.text_dim),
                     );
 
@@ -2681,125 +2702,6 @@ fn show_confirm_close(
     Vec::new()
 }
 
-fn show_context_menu(
-    ctx: &Context,
-    state: &mut OverlayState,
-    tokens: &Tokens,
-    config: &mut Config,
-    position: Pos2,
-) -> Vec<Action> {
-    if backdrop(ctx, "illness_context_backdrop", 0) {
-        state.close();
-        return Vec::new();
-    }
-
-    let screen = ctx.content_rect();
-    let width = 220.0;
-    let estimated_height = 296.0;
-    let x = position
-        .x
-        .min(screen.right() - width - 8.0)
-        .max(screen.left() + 8.0);
-    let y = position
-        .y
-        .min(screen.bottom() - estimated_height - 8.0)
-        .max(screen.top() + 8.0);
-    let mut chosen = None;
-
-    Area::new(Id::unique("illness_context_menu"))
-        .order(Order::Foreground)
-        .fixed_pos(Pos2::new(x, y))
-        .sense(Sense::click())
-        .show(ctx, |ui| {
-            Frame::new()
-                .fill(tokens.bg_elev)
-                .stroke(Stroke::new(1.0, tokens.border))
-                .corner_radius(tokens.radius_md)
-                .inner_margin(4)
-                .show(ui, |ui| {
-                    ui.set_width(width - 8.0);
-                    let entries = [
-                        ("Copy", "Ctrl+Shift+C", Icon::Copy, Command::Copy),
-                        ("Paste", "Ctrl+Shift+V", Icon::Paste, Command::Paste),
-                        ("Select All", "Ctrl+A", Icon::Copy, Command::SelectAll),
-                        ("Clear", "", Icon::Terminal, Command::Clear),
-                    ];
-                    for (label, hint, icon, command) in entries {
-                        if menu_row(
-                            ui,
-                            tokens,
-                            label,
-                            hint,
-                            icon,
-                            Id::unique(("illness_context_row", label)),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            chosen = Some(command);
-                        }
-                    }
-
-                    ui.add_space(4.0);
-                    let (line, _) = ui
-                        .allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                    ui.painter().rect_filled(line, 0.0, tokens.border);
-                    ui.add_space(4.0);
-
-                    let entries = [
-                        ("New Tab", "Ctrl+Shift+T", Icon::Plus, Command::NewTab(None)),
-                        ("Settings", "Ctrl+,", Icon::Settings, Command::Settings),
-                    ];
-                    for (label, hint, icon, command) in entries {
-                        if menu_row(
-                            ui,
-                            tokens,
-                            label,
-                            hint,
-                            icon,
-                            Id::unique(("illness_context_row", label)),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            chosen = Some(command);
-                        }
-                    }
-                });
-        });
-
-    if let Some(command) = chosen {
-        let mut actions = Vec::new();
-        execute_command(command, config, &mut actions);
-        state.close();
-        actions
-    } else {
-        Vec::new()
-    }
-}
-
-fn backdrop(ctx: &Context, id: &str, alpha: u8) -> bool {
-    dim(ctx, id, ctx.content_rect(), alpha)
-}
-
-fn dim(ctx: &Context, id: &str, area: Rect, alpha: u8) -> bool {
-    if area.width() <= 0.0 || area.height() <= 0.0 {
-        return false;
-    }
-    let mut clicked = false;
-    Area::new(Id::unique(id))
-        .order(Order::Foreground)
-        .fixed_pos(area.min)
-        .interactable(true)
-        .show(ctx, |ui| {
-            let (rect, response) = ui.allocate_exact_size(area.size(), Sense::click());
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_black_alpha(alpha));
-            clicked = response.clicked();
-        });
-    clicked
-}
-
 fn show_toast(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) {
     let Some(message) = state.toast.clone() else {
         state.toast_deadline = None;
@@ -2846,7 +2748,11 @@ fn show_toast(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) {
                 .corner_radius(tokens.radius_md)
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
-                    ui.label(RichText::new(message).size(12.5).color(tokens.text));
+                    ui.label(
+                        RichText::new(message)
+                            .size(design::snap_ui_size(12.5, ui.ctx().pixels_per_point()))
+                            .color(tokens.text),
+                    );
                 });
         });
 }
@@ -2897,14 +2803,14 @@ fn setting_card<R>(
             title_pos,
             Align2::LEFT_CENTER,
             title,
-            FontId::proportional(tokens.font_body),
+            semibold_font(ui, tokens.font_body),
             tokens.text,
         );
         ui.painter().text(
             desc_pos,
             Align2::LEFT_CENTER,
             desc,
-            FontId::proportional(tokens.font_small),
+            design::snapped_font(ui, tokens.font_small),
             tokens.text_dim,
         );
     } else {
@@ -2912,7 +2818,7 @@ fn setting_card<R>(
             Pos2::new(text_left, rect.center().y),
             Align2::LEFT_CENTER,
             title,
-            FontId::proportional(tokens.font_body),
+            semibold_font(ui, tokens.font_body),
             tokens.text,
         );
     }
@@ -2976,7 +2882,7 @@ fn stepper_widget(
         minus_rect.center(),
         Align2::CENTER_CENTER,
         "−",
-        FontId::proportional(15.0),
+        design::snapped_font(ui, 15.0),
         if minus_resp.hovered() {
             tokens.text
         } else {
@@ -3008,7 +2914,7 @@ fn stepper_widget(
         plus_rect.center(),
         Align2::CENTER_CENTER,
         "+",
-        FontId::proportional(15.0),
+        design::snapped_font(ui, 15.0),
         if plus_resp.hovered() {
             tokens.text
         } else {
@@ -3023,11 +2929,98 @@ fn stepper_widget(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(tokens.font_small),
+        design::snapped_font(ui, tokens.font_small),
         tokens.text,
     );
 
     changed
+}
+
+/// Reserved width of the accent dot column at the start of a profile card.
+const PROFILE_DOT_SIZE: f32 = 14.0;
+
+/// Left inset that lines a profile card's program field up with the name
+/// text: the reserved dot column plus the row's item spacing.
+fn profile_row_inset(tokens: &Tokens) -> f32 {
+    PROFILE_DOT_SIZE + tokens.gap_sm
+}
+
+/// Requested logical padding between a profile's program text and the field
+/// border, before pixel snapping.
+const PROFILE_FIELD_TEXT_INSET: f32 = 12.0;
+
+/// Inner margin of the program field, snapped to physical pixels so the text
+/// does not land on a half-pixel. Horizontal padding only; the 30 pt row
+/// supplies the vertical centring.
+fn profile_field_margin(ppp: f32) -> Margin {
+    let inset = design::snap_ui_size(PROFILE_FIELD_TEXT_INSET, ppp)
+        .round()
+        .max(8.0) as i8;
+    Margin::symmetric(inset, 0)
+}
+
+/// Left padding the program text gets from its field border.
+#[cfg(test)]
+fn profile_field_text_inset(ppp: f32) -> f32 {
+    f32::from(profile_field_margin(ppp).left)
+}
+
+/// X origin of the program field, relative to the card body: the reserved dot
+/// column plus one item spacing, which is also where the profile name starts.
+fn profile_field_origin(tokens: &Tokens) -> f32 {
+    profile_row_inset(tokens)
+}
+
+/// Sunken field frame for the program path, carrying the text padding. A
+/// custom [`Frame`] replaces `TextEdit::margin`, so the inset must live here.
+fn profile_field_frame(tokens: &Tokens, ppp: f32) -> Frame {
+    edit_frame(tokens).inner_margin(profile_field_margin(ppp))
+}
+
+/// Fill for the selected segment of a segmented control.
+///
+/// An elevated fill is invisible because the control sits on an elevated card,
+/// so the selection is carried by an accent tint instead.
+fn pill_fill(tokens: &Tokens) -> Color32 {
+    design::mix(tokens.bg_elev, tokens.accent, 0.24)
+}
+
+/// Accent-leaning border for the selected segment, so it still reads on light
+/// themes where the fill difference from the card is smaller.
+fn pill_stroke(tokens: &Tokens) -> Color32 {
+    design::mix(tokens.accent, tokens.text, 0.20)
+}
+
+/// Sunken field fill so a closed combo box reads as an input rather than a
+/// second elevated panel.
+fn combo_fill(tokens: &Tokens) -> Color32 {
+    tokens.bg_sunken
+}
+
+/// Stronger stroke for input controls: `tokens.border` over an equal elevated
+/// fill was too faint to reveal the control's edge.
+fn combo_stroke(tokens: &Tokens) -> Color32 {
+    design::mix(tokens.border, tokens.text, 0.18)
+}
+
+/// Input styling for combo boxes and their popups.
+fn combo_style(tokens: &Tokens) -> egui::style::StyleModifier {
+    let tokens = *tokens;
+    egui::style::StyleModifier::new(move |style| {
+        let stroke = Stroke::new(1.0, combo_stroke(&tokens));
+        let fill = combo_fill(&tokens);
+        style.visuals.widgets.inactive.bg_fill = fill;
+        style.visuals.widgets.inactive.weak_bg_fill = fill;
+        style.visuals.widgets.inactive.bg_stroke = stroke;
+        style.visuals.widgets.hovered.bg_stroke = stroke;
+        style.visuals.widgets.active.bg_stroke = stroke;
+        style.visuals.widgets.open.bg_stroke = stroke;
+    })
+}
+
+/// Semi-bold font at `size`, snapped to the current display scale.
+fn semibold_font(ui: &Ui, size: f32) -> FontId {
+    design::semibold(design::snap_ui_size(size, ui.ctx().pixels_per_point()))
 }
 
 fn segmented_cursor_widget(
@@ -3066,11 +3059,11 @@ fn segmented_cursor_widget(
         if selected {
             let pill = opt_rect.shrink(2.0);
             ui.painter()
-                .rect_filled(pill, tokens.radius_sm - 1.0, tokens.bg_elev);
+                .rect_filled(pill, tokens.radius_sm - 1.0, pill_fill(tokens));
             ui.painter().rect_stroke(
                 pill,
                 tokens.radius_sm - 1.0,
-                Stroke::new(1.0, tokens.border),
+                Stroke::new(1.0, pill_stroke(tokens)),
                 StrokeKind::Inside,
             );
         } else if resp.hovered() {
@@ -3082,7 +3075,7 @@ fn segmented_cursor_widget(
             opt_rect.center(),
             Align2::CENTER_CENTER,
             *label,
-            FontId::proportional(tokens.font_small),
+            design::snapped_font(ui, tokens.font_small),
             if selected {
                 tokens.text
             } else {
@@ -3103,7 +3096,7 @@ fn popup_style(tokens: &Tokens) -> egui::style::StyleModifier {
     let tokens = *tokens;
     egui::style::StyleModifier::new(move |style| {
         style.visuals.window_fill = tokens.bg_elev;
-        style.visuals.window_stroke = Stroke::new(1.0, tokens.border);
+        style.visuals.window_stroke = Stroke::new(1.0, combo_stroke(&tokens));
         style.visuals.window_corner_radius = egui::CornerRadius::same(tokens.radius_md as u8);
         style.visuals.menu_corner_radius = egui::CornerRadius::same(tokens.radius_md as u8);
         style.spacing.menu_margin = Margin::same(4);
@@ -3114,20 +3107,27 @@ fn section_title(ui: &mut Ui, tokens: &Tokens, title: &str) {
     ui.add_space(14.0);
     ui.label(
         RichText::new(title)
-            .size(tokens.font_title)
-            .strong()
+            .font(semibold_font(ui, tokens.font_title))
             .color(tokens.text),
     );
     ui.add_space(2.0);
 }
 
 fn info_note(ui: &mut Ui, tokens: &Tokens, text: &str) {
-    ui.label(RichText::new(text).size(11.0).color(tokens.text_dim));
+    ui.label(
+        RichText::new(text)
+            .size(design::snap_ui_size(11.0, ui.ctx().pixels_per_point()))
+            .color(tokens.text_dim),
+    );
     ui.add_space(2.0);
 }
 
 fn muted_label(ui: &mut Ui, tokens: &Tokens, text: impl Into<String>) {
-    ui.label(RichText::new(text.into()).size(11.0).color(tokens.text_dim));
+    ui.label(
+        RichText::new(text.into())
+            .size(design::snap_ui_size(11.0, ui.ctx().pixels_per_point()))
+            .color(tokens.text_dim),
+    );
 }
 
 fn text_button(ui: &mut Ui, tokens: &Tokens, label: &str, selected: bool, size: Vec2) -> Response {
@@ -3168,7 +3168,7 @@ fn text_button(ui: &mut Ui, tokens: &Tokens, label: &str, selected: bool, size: 
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(11.5),
+        design::snapped_font(ui, 11.5),
         text_color,
     );
     response
@@ -3193,7 +3193,7 @@ fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2) -> Respo
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(11.5),
+        design::snapped_font(ui, 11.5),
         Color32::WHITE,
     );
 
@@ -3286,7 +3286,7 @@ fn link_row(ui: &mut Ui, tokens: &Tokens, label: &str, url: &str, size: Vec2) ->
         StrokeKind::Inside,
     );
 
-    let font = FontId::proportional(11.5);
+    let font = design::snapped_font(ui, 11.5);
     let text_width = about_text_width(ui, label, 11.5);
     let content = ABOUT_ICON_SIZE + ABOUT_ICON_GAP + text_width;
     let left = rect.center().x - content * 0.5;
@@ -3884,5 +3884,76 @@ mod tests {
         assert_eq!(state.kind, OverlayKind::Palette);
         assert!(handle_escape(&mut state, true));
         assert_eq!(state.kind, OverlayKind::None);
+    }
+
+    /// Sum of the per-channel differences between two colours.
+    fn color_delta(a: Color32, b: Color32) -> u32 {
+        a.to_array()
+            .iter()
+            .zip(b.to_array())
+            .map(|(left, right)| u32::from(left.abs_diff(right)))
+            .sum()
+    }
+
+    #[test]
+    fn selected_segment_differs_from_the_card() {
+        let tokens = Tokens::default();
+        let delta = color_delta(pill_fill(&tokens), tokens.bg_elev);
+        assert!(
+            delta > 6,
+            "selected pill must not equal the card fill, delta {delta}"
+        );
+    }
+
+    #[test]
+    fn combo_border_has_contrast() {
+        for theme in Theme::all() {
+            let tokens = Tokens::from_theme(theme);
+            let track = color_delta(tokens.border, tokens.bg_sunken);
+            let combo = color_delta(combo_stroke(&tokens), combo_fill(&tokens));
+            assert!(
+                combo >= track,
+                "{}: combo border delta {combo} must beat the track border {track}",
+                theme.name
+            );
+            assert_ne!(
+                combo_stroke(&tokens),
+                tokens.border,
+                "{}: combo stroke must be stronger than the faint border",
+                theme.name
+            );
+        }
+    }
+
+    #[test]
+    fn profile_row_inset_matches_the_name() {
+        let tokens = Tokens::default();
+        assert_eq!(profile_row_inset(&tokens), PROFILE_DOT_SIZE + tokens.gap_sm);
+        assert!(
+            profile_row_inset(&tokens) > 0.0,
+            "the program field cannot start at the card edge"
+        );
+    }
+
+    #[test]
+    fn profile_field_pads_and_shares_the_name_column() {
+        let tokens = Tokens::default();
+        for ppp in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let margin = profile_field_margin(ppp);
+            assert_eq!(
+                margin.left, margin.right,
+                "program text must be inset the same on both sides at {ppp} ppp"
+            );
+            assert!(
+                profile_field_text_inset(ppp) >= 8.0,
+                "program text inset {} pt is too tight at {ppp} ppp",
+                profile_field_text_inset(ppp)
+            );
+            assert_eq!(
+                profile_field_origin(&tokens),
+                PROFILE_DOT_SIZE + tokens.gap_sm,
+                "program field must start on the profile name's column at {ppp} ppp"
+            );
+        }
     }
 }
