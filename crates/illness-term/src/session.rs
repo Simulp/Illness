@@ -410,9 +410,19 @@ impl Session {
     /// the previous frame's snapshot: a program that enables bracketed paste or
     /// application-cursor keys this frame would otherwise be encoded against the
     /// old state for one frame.
+    ///
+    /// Once the child has exited, the kitty keyboard flags are reported as zero. A TUI
+    /// killed on the alternate screen never pops its mode stack, so a shell prompt in the
+    /// same `Term` would otherwise receive CSI-u for Ctrl+C and the user could not
+    /// interrupt it. The `Term` keeps the raw flags; only this encoder-facing view masks
+    /// them, so every `encode_input` caller benefits.
     pub fn term_modes(&self) -> TermModes {
         let term = self.term.lock();
-        modes_from(*term.mode())
+        let mut modes = modes_from(*term.mode());
+        if self.is_exited() {
+            modes.kitty_keyboard = 0;
+        }
+        modes
     }
 
     /// Start a selection at a viewport position.
@@ -525,10 +535,11 @@ impl Session {
     /// Writes through [`Session::write`], i.e. the event loop's `Msg::Input` path, so it shares
     /// the ordering of all other input. Nothing is written unless the child enabled DEC mode
     /// 2031 first.
-    pub fn set_color_scheme(&self, dark: bool) {
-        if let Some(bytes) = color_scheme_notification(self.color_scheme_reporting(), dark) {
-            self.write(bytes);
-        }
+    pub fn set_color_scheme(&self, dark: bool) -> bool {
+        let Some(bytes) = color_scheme_notification(self.color_scheme_reporting(), dark) else {
+            return false;
+        };
+        self.try_send(Msg::Input(Cow::Owned(bytes.to_vec())))
     }
 
     /// Set the window title locally and notify the UI.
@@ -553,11 +564,19 @@ impl Session {
     }
 
     fn send(&self, message: Msg) {
+        let _ = self.try_send(message);
+    }
+
+    fn try_send(&self, message: Msg) -> bool {
         let Some(sender) = &self.sender else {
-            return;
+            return false;
         };
-        if let Err(err) = sender.send(message) {
-            log::warn!("failed to send message to terminal event loop: {err}");
+        match sender.send(message) {
+            Ok(()) => true,
+            Err(err) => {
+                log::warn!("failed to send message to terminal event loop: {err}");
+                false
+            }
         }
     }
 
@@ -807,6 +826,7 @@ mod tests {
     use illness_core::CursorKind;
 
     use super::*;
+    use crate::input::{Key, KeyInput, KeyModes, Mods, encode_key};
     use crate::snapshot::{CellFlags, SelectionType, Side};
 
     fn session(cols: usize, rows: usize) -> Session {
@@ -1156,6 +1176,40 @@ mod tests {
     }
 
     #[test]
+    fn kitty_flags_clear_once_the_child_exits() {
+        let session = session(20, 5);
+        session.feed_for_test(b"\x1b[>5u");
+        let ctrl_c = || {
+            encode_key(
+                KeyInput::new(
+                    Key::Char('c'),
+                    Mods {
+                        ctrl: true,
+                        ..Mods::default()
+                    },
+                    None,
+                ),
+                KeyModes {
+                    kitty_keyboard: session.term_modes().kitty_keyboard,
+                    ..KeyModes::default()
+                },
+            )
+        };
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+        assert_eq!(ctrl_c(), b"\x1b[99;5u".to_vec());
+
+        session.exited.store(true, Ordering::Release);
+
+        assert!(session.is_exited());
+        // The encoder must see an empty kitty stack, or a shell prompt left on the
+        // alternate screen would receive CSI-u for Ctrl+C and the user could not interrupt.
+        assert_eq!(session.term_modes().kitty_keyboard, 0);
+        assert_eq!(ctrl_c(), vec![0x03]);
+        // The raw `Term` flags are untouched; only the encoder's view is masked.
+        assert_eq!(session.snapshot().modes.kitty_keyboard, 5);
+    }
+
+    #[test]
     fn kitty_keyboard_is_silent_when_disabled() {
         let mut config = term_config(SCROLLBACK_LINES, CursorKind::Block);
         config.kitty_keyboard = false;
@@ -1244,9 +1298,23 @@ mod tests {
         let session = session(20, 5);
         assert!(!session.color_scheme_reporting());
         // Without a reporter the call is a no-op: it must not panic or queue input.
-        session.set_color_scheme(true);
-        session.set_color_scheme(false);
+        assert!(!session.set_color_scheme(true));
+        assert!(!session.set_color_scheme(false));
         assert!(!session.color_scheme_reporting());
+    }
+
+    #[test]
+    fn set_color_scheme_reports_whether_bytes_were_sent() {
+        let session = session(20, 5);
+        // Reporting is off, so no notification is produced.
+        assert!(!session.set_color_scheme(true));
+
+        // Reporting is on, but this test session has no event-loop sender, so nothing is sent.
+        session
+            .color_scheme_reporting
+            .store(true, Ordering::Release);
+        assert!(!session.set_color_scheme(true));
+        assert!(!session.set_color_scheme(false));
     }
 
     #[test]

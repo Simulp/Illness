@@ -2985,8 +2985,10 @@ impl IllnessApp {
                 tab.reported_scheme = None;
                 continue;
             }
-            if tab.reported_scheme != Some(dark) {
-                session.set_color_scheme(dark);
+            // Record the report only when the bytes actually reached the PTY: a child
+            // that enabled DEC 2031 between the check above and this write must still
+            // receive the report on a later frame.
+            if tab.reported_scheme != Some(dark) && session.set_color_scheme(dark) {
                 tab.reported_scheme = Some(dark);
             }
         }

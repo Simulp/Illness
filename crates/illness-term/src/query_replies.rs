@@ -3,42 +3,32 @@
 //! The event loop is generic over a [`tty::EventedPty`], so this module wraps the real PTY and
 //! scans every chunk read from the child. Replies are written straight to the child through the
 //! shared writer; the bytes handed back to the parser are never modified.
+//!
+//! Matching only happens in the ground state. Bytes inside DCS, OSC, APC, SOS, PM, and
+//! bracketed-paste content are output, not input requests, and must never produce a reply.
 
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite};
 use polling::{Event, PollMode, Poller};
 
-/// XTVERSION request.
+/// XTVERSION request (used by the scanner tests).
+#[cfg(test)]
 const XTVERSION_QUERY: &[u8] = b"\x1b[>0q";
-/// Cell pixel size request.
+/// Cell pixel size request (used by the scanner tests).
+#[cfg(test)]
 const CELL_SIZE_QUERY: &[u8] = b"\x1b[16t";
-/// DECSET 2031: the child wants `CSI ? 997 n` colour-scheme reports.
-const COLOR_SCHEME_SET: &[u8] = b"\x1b[?2031h";
-/// DECRST 2031: stop sending colour-scheme reports.
-const COLOR_SCHEME_RESET: &[u8] = b"\x1b[?2031l";
-
-/// A sequence the scanner knows how to act on.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Query {
-    XtVersion,
-    CellSize,
-    /// DEC mode 2031 was set (`true`) or reset (`false`).
-    ColorSchemeReporting(bool),
-}
-
-const PATTERNS: [(&[u8], Query); 4] = [
-    (XTVERSION_QUERY, Query::XtVersion),
-    (CELL_SIZE_QUERY, Query::CellSize),
-    (COLOR_SCHEME_SET, Query::ColorSchemeReporting(true)),
-    (COLOR_SCHEME_RESET, Query::ColorSchemeReporting(false)),
-];
-/// Longest pattern, and therefore the carry-over cap.
-const MAX_PATTERN: usize = 8;
+/// Bracketed-paste end marker, the only content that ends a paste block.
+const PASTE_END: &[u8] = b"\x1b[201~";
 const ESC: u8 = 0x1b;
+/// Maximum number of writable attempts before a reply is dropped.
+const WRITE_ATTEMPTS: usize = 20;
+/// Parameter bytes kept for one CSI sequence.
+const CSI_PARAMS_CAPACITY: usize = 32;
 
 /// Pack a cell size into one atomic slot so the reader and `Session::resize` share it.
 pub(crate) fn pack_cell_px(cell_px: (u16, u16)) -> u32 {
@@ -73,127 +63,268 @@ pub(crate) fn color_scheme_notification(reporting: bool, dark: bool) -> Option<&
     reporting.then(|| color_scheme_report(dark))
 }
 
-/// Incremental scanner for the query sequences.
+/// Where the incremental byte parser is inside a control sequence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Ground,
+    Escape,
+    /// `ESC` followed by an intermediate byte; ignored until its final byte.
+    EscapeIntermediate,
+    Csi,
+    Osc,
+    /// Saw `ESC` inside an OSC string; `\\` terminates it, another `ESC` keeps waiting.
+    OscEscape,
+    /// DCS, APC, SOS, or PM body; only ST (`ESC \\`) terminates it.
+    String,
+    StringEscape,
+    /// Inside `ESC [ 200 ~ ... ESC [ 201 ~`; every byte is paste content.
+    Paste,
+}
+
+/// Parameter bytes collected for the current CSI sequence.
+#[derive(Clone, Copy)]
+struct CsiParams {
+    prefix: u8,
+    bytes: [u8; CSI_PARAMS_CAPACITY],
+    len: usize,
+    overflow: bool,
+}
+
+impl CsiParams {
+    fn reset(&mut self) {
+        self.prefix = 0;
+        self.len = 0;
+        self.overflow = false;
+    }
+
+    fn push(&mut self, byte: u8) {
+        if self.len < CSI_PARAMS_CAPACITY {
+            self.bytes[self.len] = byte;
+            self.len += 1;
+        } else {
+            self.overflow = true;
+        }
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+/// Incremental parser for the query sequences.
 ///
-/// It keeps up to [`MAX_PATTERN`]` - 1` trailing bytes that could begin a pattern, so a sequence
-/// split across two `read()` calls is still answered. Everything else is scanned in place; no
-/// allocation happens unless a query actually matches.
+/// It tracks enough of the escape-sequence state to know where queries are legal, so a query
+/// printed by the child (inside a log line, a cast, a paste payload, or any string sequence) is
+/// treated as output instead of steering input.
 pub(crate) struct QueryScanner {
-    carry: [u8; MAX_PATTERN - 1],
-    carry_len: usize,
+    state: State,
+    csi: CsiParams,
+    paste_match: usize,
     color_scheme_reporting: Arc<AtomicBool>,
 }
 
 impl QueryScanner {
     pub(crate) fn new(color_scheme_reporting: Arc<AtomicBool>) -> Self {
+        let mut csi = CsiParams {
+            prefix: 0,
+            bytes: [0; CSI_PARAMS_CAPACITY],
+            len: 0,
+            overflow: false,
+        };
+        csi.reset();
         Self {
-            carry: [0; MAX_PATTERN - 1],
-            carry_len: 0,
+            state: State::Ground,
+            csi,
+            paste_match: 0,
             color_scheme_reporting,
         }
     }
 
     /// Scan `data`, appending any reply bytes to `emit` and recording mode changes.
     pub(crate) fn feed(&mut self, data: &[u8], cell_px: (u16, u16), mut emit: impl FnMut(&[u8])) {
-        let carry_len = self.carry_len;
-        let total = carry_len + data.len();
-        let mut cursor = 0;
-
-        while cursor < total {
-            let Some(esc) = self.next_escape(cursor, data) else {
-                break;
-            };
-
-            if let Some((pattern, query)) = self.match_at(esc, data, total) {
-                match query {
-                    Query::XtVersion => emit(xtversion_reply().as_bytes()),
-                    Query::CellSize => emit(cell_size_reply(cell_px).as_bytes()),
-                    Query::ColorSchemeReporting(enabled) => {
-                        self.color_scheme_reporting
-                            .store(enabled, Ordering::Release);
+        for &byte in data {
+            self.state = match self.state {
+                State::Ground => self.ground(byte),
+                State::Escape => self.escape(byte),
+                State::EscapeIntermediate => {
+                    if byte == ESC {
+                        State::Escape
+                    } else if (0x30..=0x7e).contains(&byte) {
+                        State::Ground
+                    } else {
+                        State::EscapeIntermediate
                     }
                 }
-                cursor = esc + pattern.len();
-            } else {
-                cursor = esc + 1;
+                State::Csi => self.csi_byte(byte, cell_px, &mut emit),
+                State::Osc => match byte {
+                    ESC => State::OscEscape,
+                    0x07 => State::Ground,
+                    _ => State::Osc,
+                },
+                State::OscEscape => match byte {
+                    b'\\' => State::Ground,
+                    ESC => State::OscEscape,
+                    _ => State::Osc,
+                },
+                State::String => {
+                    if byte == ESC {
+                        State::StringEscape
+                    } else {
+                        State::String
+                    }
+                }
+                State::StringEscape => match byte {
+                    b'\\' => State::Ground,
+                    ESC => State::StringEscape,
+                    _ => State::String,
+                },
+                State::Paste => self.paste_byte(byte),
+            };
+        }
+    }
+
+    fn ground(&self, byte: u8) -> State {
+        if byte == ESC {
+            State::Escape
+        } else {
+            State::Ground
+        }
+    }
+
+    fn escape(&mut self, byte: u8) -> State {
+        match byte {
+            b'[' => {
+                self.csi.reset();
+                State::Csi
+            }
+            b']' => State::Osc,
+            b'P' | b'_' | b'X' | b'^' => State::String,
+            // RIS resets every mode, including DEC mode 2031.
+            b'c' => {
+                self.color_scheme_reporting.store(false, Ordering::Release);
+                State::Ground
+            }
+            0x20..=0x2f => State::EscapeIntermediate,
+            _ => State::Ground,
+        }
+    }
+
+    fn csi_byte(&mut self, byte: u8, cell_px: (u16, u16), emit: &mut impl FnMut(&[u8])) -> State {
+        match byte {
+            ESC => {
+                self.csi.reset();
+                State::Escape
+            }
+            0x3c..=0x3f if self.csi.len == 0 && self.csi.prefix == 0 => {
+                self.csi.prefix = byte;
+                State::Csi
+            }
+            0x30..=0x3b => {
+                self.csi.push(byte);
+                State::Csi
+            }
+            // Intermediates are not part of any query we answer.
+            0x20..=0x2f => {
+                self.csi.overflow = true;
+                State::Csi
+            }
+            0x40..=0x7e => self.finish_csi(byte, cell_px, emit),
+            // A C0 control inside CSI aborts the sequence in practice.
+            _ => {
+                self.csi.reset();
+                State::Ground
             }
         }
-
-        self.update_carry(data);
     }
 
-    /// Combined byte at `index`: the carry first, then this read's bytes.
-    fn byte(&self, carry_len: usize, data: &[u8], index: usize) -> u8 {
-        if index < carry_len {
-            self.carry[index]
-        } else {
-            data[index - carry_len]
+    fn finish_csi(
+        &mut self,
+        final_byte: u8,
+        cell_px: (u16, u16),
+        emit: &mut impl FnMut(&[u8]),
+    ) -> State {
+        let csi = self.csi;
+        self.csi.reset();
+        if csi.overflow {
+            return State::Ground;
         }
-    }
+        let params = csi.as_slice();
 
-    /// First `ESC` at or after `cursor`, across the carry and the new data.
-    fn next_escape(&self, cursor: usize, data: &[u8]) -> Option<usize> {
-        let carry_len = self.carry_len;
-        if cursor < carry_len {
-            self.carry[cursor..carry_len]
-                .iter()
-                .position(|&byte| byte == ESC)
-                .map(|offset| cursor + offset)
-                .or_else(|| {
-                    data.iter()
-                        .position(|&byte| byte == ESC)
-                        .map(|offset| carry_len + offset)
-                })
-        } else {
-            data[cursor - carry_len..]
-                .iter()
-                .position(|&byte| byte == ESC)
-                .map(|offset| cursor + offset)
-        }
-    }
-
-    fn match_at(&self, start: usize, data: &[u8], total: usize) -> Option<(&'static [u8], Query)> {
-        PATTERNS.iter().copied().find(|(pattern, _)| {
-            start + pattern.len() <= total
-                && pattern.iter().enumerate().all(|(offset, &expected)| {
-                    self.byte(self.carry_len, data, start + offset) == expected
-                })
-        })
-    }
-
-    /// Keep the longest suffix (shorter than any full pattern) that prefixes a pattern.
-    fn update_carry(&mut self, data: &[u8]) {
-        let carry_len = self.carry_len;
-        let total = carry_len + data.len();
-        let max = (MAX_PATTERN - 1).min(total);
-
-        let mut keep = 0;
-        for len in (1..=max).rev() {
-            let suffix = total - len;
-            let is_prefix = PATTERNS.iter().any(|(pattern, _)| {
-                pattern.len() > len
-                    && (0..len).all(|offset| {
-                        self.byte(carry_len, data, suffix + offset) == pattern[offset]
-                    })
-            });
-            if is_prefix {
-                keep = len;
-                break;
+        match (csi.prefix, final_byte) {
+            (b'>', b'q') if params == b"0" => emit(xtversion_reply().as_bytes()),
+            (0, b't') if params == b"16" => emit(cell_size_reply(cell_px).as_bytes()),
+            (0, b'~') if params == b"200" => {
+                self.paste_match = 0;
+                return State::Paste;
             }
+            (b'?', b'h' | b'l') if params_contain(params, 2031) => {
+                self.color_scheme_reporting
+                    .store(final_byte == b'h', Ordering::Release);
+            }
+            _ => {}
         }
-
-        for offset in 0..keep {
-            let byte = self.byte(carry_len, data, total - keep + offset);
-            self.carry[offset] = byte;
-        }
-        self.carry_len = keep;
+        State::Ground
     }
+
+    fn paste_byte(&mut self, byte: u8) -> State {
+        if byte == PASTE_END[self.paste_match] {
+            self.paste_match += 1;
+            if self.paste_match == PASTE_END.len() {
+                self.paste_match = 0;
+                return State::Ground;
+            }
+            State::Paste
+        } else {
+            self.paste_match = usize::from(byte == ESC);
+            State::Paste
+        }
+    }
+}
+
+/// Whether a `;`-separated parameter list contains `wanted`. Subparameters (`:`) are ignored.
+fn params_contain(params: &[u8], wanted: u32) -> bool {
+    params.split(|&byte| byte == b';').any(|param| {
+        let digits = param.split(|&byte| byte == b':').next().unwrap_or(&[]);
+        std::str::from_utf8(digits)
+            .ok()
+            .and_then(|digits| digits.parse::<u32>().ok())
+            == Some(wanted)
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Write one coalesced reply buffer, retrying short writes a bounded number of times.
+fn write_replies(writer: &mut impl Write, bytes: &[u8]) {
+    let mut remaining = bytes;
+    let mut attempts = 0;
+
+    while !remaining.is_empty() && attempts < WRITE_ATTEMPTS {
+        attempts += 1;
+        match writer.write(remaining) {
+            Ok(0) => {}
+            Ok(written) => remaining = &remaining[written.min(remaining.len())..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => {
+                log::warn!("failed to answer terminal query: {error}");
+                return;
+            }
+        }
+        if !remaining.is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    if !remaining.is_empty() {
+        log::warn!(
+            "dropping {} bytes of terminal query replies after {attempts} attempts",
+            remaining.len()
+        );
+    }
 }
 
 /// Reader half: scans each chunk and answers from the shared writer.
@@ -210,13 +341,13 @@ impl<P: EventedPty> Read for QueryReader<P> {
         let read = pty.reader().read(buf)?;
 
         if read > 0 {
+            let mut replies = Vec::new();
             self.scanner.feed(&buf[..read], cell_px, |reply| {
-                let writer = pty.writer();
-                if let Err(error) = writer.write_all(reply).and_then(|()| writer.flush()) {
-                    // Query replies are best-effort; a full pipe must not stop the event loop.
-                    log::debug!("failed to answer terminal query: {error}");
-                }
+                replies.extend_from_slice(reply)
             });
+            if !replies.is_empty() {
+                write_replies(pty.writer(), &replies);
+            }
         }
 
         Ok(read)
@@ -437,6 +568,24 @@ mod tests {
     }
 
     #[test]
+    fn dec_mode_2031_matches_inside_a_parameter_list() {
+        let (mut scanner, reporting) = new_scanner();
+
+        assert!(feed(&mut scanner, b"\x1b[?2031;1004h", (8, 16)).is_empty());
+        assert!(reporting.load(Ordering::Acquire));
+
+        assert!(feed(&mut scanner, b"\x1b[?1004;2031l", (8, 16)).is_empty());
+        assert!(!reporting.load(Ordering::Acquire));
+
+        assert!(feed(&mut scanner, b"\x1b[?1;2031h", (8, 16)).is_empty());
+        assert!(reporting.load(Ordering::Acquire));
+
+        // A reset anywhere in the list clears it.
+        assert!(feed(&mut scanner, b"\x1b[?1;2031l", (8, 16)).is_empty());
+        assert!(!reporting.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn dec_mode_2031_is_recognised_across_chunk_boundaries() {
         let (mut scanner, reporting) = new_scanner();
         for chunk in [b"\x1b[?2" as &[u8], b"03", b"1", b"h"] {
@@ -445,11 +594,11 @@ mod tests {
         assert!(reporting.load(Ordering::Acquire));
 
         // Every possible split of the reset must also clear the flag.
-        for split in 1..COLOR_SCHEME_RESET.len() {
+        for split in 1..b"\x1b[?2031l".len() {
             let (mut scanner, reporting) = new_scanner();
-            feed(&mut scanner, COLOR_SCHEME_SET, (8, 16));
+            feed(&mut scanner, b"\x1b[?2031h", (8, 16));
             assert!(reporting.load(Ordering::Acquire));
-            let (head, tail) = COLOR_SCHEME_RESET.split_at(split);
+            let (head, tail) = b"\x1b[?2031l".split_at(split);
             feed(&mut scanner, head, (8, 16));
             feed(&mut scanner, tail, (8, 16));
             assert!(
@@ -466,12 +615,138 @@ mod tests {
             b"\x1b[?203h" as &[u8],
             b"\x1b[?20311h",
             b"\x1b[?1031h",
-            b"\x1b[?2031;2h",
             b"\x1b[2031h",
         ] {
             assert!(feed(&mut scanner, chunk, (8, 16)).is_empty());
             assert!(!reporting.load(Ordering::Acquire), "{chunk:?} toggled 2031");
         }
+    }
+
+    #[test]
+    fn ris_clears_colour_scheme_reporting() {
+        let (mut scanner, reporting) = new_scanner();
+        feed(&mut scanner, b"\x1b[?2031h", (8, 16));
+        assert!(reporting.load(Ordering::Acquire));
+
+        assert!(feed(&mut scanner, b"\x1bc", (8, 16)).is_empty());
+        assert!(!reporting.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn containers_suppress_matching() {
+        let containers: [(&[u8], &[u8]); 5] = [
+            (b"\x1bP", b"\x1b\\"),
+            (b"\x1b]", b"\x07"),
+            (b"\x1b_", b"\x1b\\"),
+            (b"\x1bX", b"\x1b\\"),
+            (b"\x1b^", b"\x1b\\"),
+        ];
+
+        for (open, close) in containers {
+            let (mut scanner, reporting) = new_scanner();
+            let mut out = feed(&mut scanner, open, (8, 16));
+            out.extend(feed(&mut scanner, b"\x1b[>0q", (8, 16)));
+            out.extend(feed(&mut scanner, b"\x1b[16t\x1b[?2031h", (8, 16)));
+            out.extend(feed(&mut scanner, close, (8, 16)));
+
+            assert!(out.is_empty(), "{open:?} leaked a reply");
+            assert!(!reporting.load(Ordering::Acquire), "{open:?} toggled 2031");
+            // Ground-state matching works again once the container closes.
+            assert_eq!(
+                feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)),
+                b"\x1b[6;16;8t"
+            );
+        }
+    }
+
+    #[test]
+    fn osc_accepts_bel_and_st_terminators() {
+        for close in [b"\x07" as &[u8], b"\x1b\\"] {
+            let (mut scanner, _reporting) = new_scanner();
+            let mut out = feed(&mut scanner, b"\x1b]0;\x1b[16t", (8, 16));
+            out.extend(feed(&mut scanner, close, (8, 16)));
+            assert!(out.is_empty());
+            assert_eq!(
+                feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)),
+                b"\x1b[6;16;8t"
+            );
+        }
+    }
+
+    #[test]
+    fn query_split_inside_a_container_is_still_ignored() {
+        let (mut scanner, _reporting) = new_scanner();
+        let mut out = feed(&mut scanner, b"\x1bP", (8, 16));
+        out.extend(feed(&mut scanner, b"\x1b[", (8, 16)));
+        out.extend(feed(&mut scanner, b">0q\x1b[16t", (8, 16)));
+        out.extend(feed(&mut scanner, b"\x1b", (8, 16)));
+        out.extend(feed(&mut scanner, b"\\", (8, 16)));
+        assert!(out.is_empty());
+
+        assert_eq!(
+            feed(&mut scanner, XTVERSION_QUERY, (8, 16)),
+            format!("\x1bP>|Illness({})\x1b\\", env!("CARGO_PKG_VERSION")).into_bytes()
+        );
+    }
+
+    #[test]
+    fn paste_payload_query_produces_no_reply() {
+        let (mut scanner, _reporting) = new_scanner();
+        assert!(feed(&mut scanner, b"\x1b[200~", (8, 16)).is_empty());
+        assert!(feed(&mut scanner, b"\x1b[16t", (8, 16)).is_empty());
+        // The end marker may itself be split across reads.
+        assert!(feed(&mut scanner, b"\x1b[201", (8, 16)).is_empty());
+        assert!(feed(&mut scanner, b"~", (8, 16)).is_empty());
+
+        assert_eq!(
+            feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)),
+            b"\x1b[6;16;8t"
+        );
+    }
+
+    #[derive(Default)]
+    struct MockWriter {
+        zeroes: usize,
+        always_zero: bool,
+        written: Vec<u8>,
+    }
+
+    impl Write for MockWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.always_zero {
+                return Ok(0);
+            }
+            if self.zeroes > 0 {
+                self.zeroes -= 1;
+                return Ok(0);
+            }
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn reply_survives_short_writes() {
+        let mut writer = MockWriter {
+            zeroes: 2,
+            ..MockWriter::default()
+        };
+        write_replies(&mut writer, b"reply");
+        assert_eq!(writer.written, b"reply");
+    }
+
+    #[test]
+    fn permanently_full_writer_drops_after_bounded_retries() {
+        let mut writer = MockWriter {
+            always_zero: true,
+            ..MockWriter::default()
+        };
+        write_replies(&mut writer, b"reply");
+        assert!(writer.written.is_empty());
     }
 
     #[test]

@@ -4,6 +4,8 @@ const ESC: u8 = 0x1b;
 
 /// Kitty keyboard protocol flag 1: disambiguate escape codes.
 const KITTY_DISAMBIGUATE: u8 = 1;
+/// Kitty keyboard protocol flag 8: report all keys as CSI-u escape codes.
+const KITTY_REPORT_ALL_KEYS: u8 = 8;
 
 /// Modifier state for a key or mouse event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -126,9 +128,12 @@ pub enum MouseButton {
 ///
 /// With the kitty keyboard protocol's disambiguate flag set, keys that the
 /// legacy encoding cannot tell apart are sent as `CSI ... u` reports, the
-/// protocol's progress flag 1. Report-alternate-keys (2), report-event-types
-/// (4) and report-associated-text (16) are ignored: we only encode presses,
-/// and an omitted event-type suffix already means "press".
+/// protocol's progress flag 1. Report-all-keys (8) sends every key, including
+/// unmodified printables and Enter/Tab/Escape/Backspace, as CSI-u.
+///
+/// Flag 4 (report event types) remains unimplemented: we only encode presses,
+/// and an omitted event-type suffix already means "press". Report-alternate-keys
+/// (2) and report-associated-text (16) are also ignored.
 pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
     let KeyInput {
         key,
@@ -137,7 +142,12 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
         repeat: _,
     } = input;
     let kitty = modes.kitty_keyboard & KITTY_DISAMBIGUATE != 0;
+    let kitty_all = modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0;
     let modified = mods.shift || mods.ctrl || mods.alt;
+
+    if kitty_all {
+        return csi_u_always(kitty_codepoint(key), mods);
+    }
 
     match key {
         Key::Enter => {
@@ -273,7 +283,7 @@ fn single(byte: u8, alt: bool) -> Vec<u8> {
 
 fn encode_char(c: char, text: Option<&str>, mods: Mods, kitty: bool) -> Vec<u8> {
     if kitty && (mods.shift || mods.ctrl || mods.alt) {
-        return csi_u(c as u32, mods);
+        return csi_u(unshift(c) as u32, mods);
     }
 
     if mods.ctrl
@@ -330,6 +340,76 @@ fn csi_u(codepoint: u32, mods: Mods) -> Vec<u8> {
     match modifier_param(mods) {
         Some(param) => format!("\x1b[{codepoint};{param}u").into_bytes(),
         None => format!("\x1b[{codepoint}u").into_bytes(),
+    }
+}
+
+/// CSI-u report that always includes the modifier parameter, defaulting to 1.
+fn csi_u_always(codepoint: u32, mods: Mods) -> Vec<u8> {
+    let param = modifier_param(mods).unwrap_or(1);
+    format!("\x1b[{codepoint};{param}u").into_bytes()
+}
+
+/// Kitty key codepoint for keys that have no literal character.
+fn kitty_codepoint(key: Key) -> u32 {
+    match key {
+        Key::Char(c) => unshift(c) as u32,
+        Key::Enter => 13,
+        Key::Tab => 9,
+        Key::Backspace => 127,
+        Key::Escape => 27,
+        Key::Space => 32,
+        Key::Up => 57352,
+        Key::Down => 57353,
+        Key::Left => 57350,
+        Key::Right => 57351,
+        Key::Home => 57356,
+        Key::End => 57357,
+        Key::PageUp => 57354,
+        Key::PageDown => 57355,
+        Key::Insert => 57348,
+        Key::Delete => 57349,
+        Key::F1 => 57364,
+        Key::F2 => 57365,
+        Key::F3 => 57366,
+        Key::F4 => 57367,
+        Key::F5 => 57368,
+        Key::F6 => 57369,
+        Key::F7 => 57370,
+        Key::F8 => 57371,
+        Key::F9 => 57372,
+        Key::F10 => 57373,
+        Key::F11 => 57374,
+        Key::F12 => 57375,
+    }
+}
+
+/// Map a shifted US-layout character back to its unshifted key. The kitty
+/// protocol reports the key, not the produced text, so CSI-u uses this.
+fn unshift(c: char) -> char {
+    match c {
+        'A'..='Z' => c.to_ascii_lowercase(),
+        '!' => '1',
+        '@' => '2',
+        '#' => '3',
+        '$' => '4',
+        '%' => '5',
+        '^' => '6',
+        '&' => '7',
+        '*' => '8',
+        '(' => '9',
+        ')' => '0',
+        '_' => '-',
+        '+' => '=',
+        '{' => '[',
+        '}' => ']',
+        '|' => '\\',
+        ':' => ';',
+        '"' => '\'',
+        '<' => ',',
+        '>' => '.',
+        '?' => '/',
+        '~' => '`',
+        c => c,
     }
 }
 
@@ -496,6 +576,93 @@ mod tests {
     fn alt_shift_1_kitty_uses_the_codepoint() {
         assert_eq!(
             encode_key(key(Key::Char('1'), SHIFT_ALT), kitty()),
+            b"\x1b[49;4u"
+        );
+    }
+
+    fn kitty_all() -> KeyModes {
+        KeyModes {
+            kitty_keyboard: 1 | 8,
+            ..KeyModes::default()
+        }
+    }
+
+    #[test]
+    fn report_all_keys_sends_printables_and_controls_as_csi_u() {
+        assert_eq!(
+            encode_key(key(Key::Char('a'), NONE), kitty_all()),
+            b"\x1b[97;1u"
+        );
+        assert_eq!(
+            encode_key(key(Key::Enter, NONE), kitty_all()),
+            b"\x1b[13;1u"
+        );
+        assert_eq!(encode_key(key(Key::Tab, NONE), kitty_all()), b"\x1b[9;1u");
+        assert_eq!(
+            encode_key(key(Key::Escape, NONE), kitty_all()),
+            b"\x1b[27;1u"
+        );
+        assert_eq!(
+            encode_key(key(Key::Backspace, NONE), kitty_all()),
+            b"\x1b[127;1u"
+        );
+        assert_eq!(
+            encode_key(key(Key::Char('a'), CTRL), kitty_all()),
+            b"\x1b[97;5u"
+        );
+    }
+
+    #[test]
+    fn flag_one_only_keeps_unmodified_keys_legacy() {
+        assert_eq!(encode_key(key(Key::Char('a'), NONE), kitty()), b"a");
+        assert_eq!(encode_key(key(Key::Enter, NONE), kitty()), b"\r");
+        assert_eq!(encode_key(key(Key::Tab, NONE), kitty()), b"\t");
+        assert_eq!(encode_key(key(Key::Escape, NONE), kitty()), b"\x1b");
+        assert_eq!(encode_key(key(Key::Backspace, NONE), kitty()), b"\x7f");
+    }
+
+    #[test]
+    fn csi_u_unshifts_letters_digits_and_punctuation() {
+        let cases: [(char, u32); 23] = [
+            ('A', 97),
+            ('Z', 122),
+            ('!', 49),
+            ('@', 50),
+            ('#', 51),
+            ('$', 52),
+            ('%', 53),
+            ('^', 54),
+            ('&', 55),
+            ('*', 56),
+            ('(', 57),
+            (')', 48),
+            ('_', 45),
+            ('+', 61),
+            ('{', 91),
+            ('}', 93),
+            ('|', 92),
+            (':', 59),
+            ('"', 39),
+            ('<', 44),
+            ('>', 46),
+            ('?', 47),
+            ('~', 96),
+        ];
+
+        for (shifted, unshifted) in cases {
+            assert_eq!(
+                encode_key(key(Key::Char(shifted), SHIFT), kitty()),
+                format!("\x1b[{unshifted};2u").into_bytes(),
+                "Shift+{shifted}"
+            );
+        }
+
+        assert_eq!(
+            encode_key(key(Key::Char('A'), SHIFT_ALT), kitty()),
+            b"\x1b[97;4u"
+        );
+        assert_eq!(
+            encode_key(key(Key::Char('!'), SHIFT_ALT), kitty()),
             b"\x1b[49;4u"
         );
     }
