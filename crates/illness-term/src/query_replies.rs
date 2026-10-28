@@ -139,9 +139,9 @@ pub(crate) struct QueryScanner {
     paste_seq: [u8; PASTE_SEQ_CAPACITY],
     paste_seq_len: usize,
     color_scheme_reporting: Arc<AtomicBool>,
-    /// Bumped on every off→on transition of DEC mode 2031. A child can disable and
-    /// re-enable reporting inside one chunk, so a light/dark cache alone would miss
-    /// that the new reporter still needs its first report.
+    /// Bumped on every enable of DEC mode 2031. A new TUI in the same tab re-pushes
+    /// `?2031h`, and a child can disable and re-enable inside one chunk; either way
+    /// the new reporter still needs its first report.
     color_scheme_generation: Arc<AtomicU32>,
 }
 
@@ -171,12 +171,14 @@ impl QueryScanner {
     ///
     /// [`crate::Session::reset_terminal`] calls this, so a scanner that was
     /// mid-sequence or inside a pasted block starts over cleanly. DEC mode 2031 is
-    /// app-owned state: clearing it here would stop theme sync for a live TUI, so the
-    /// flag and its generation survive.
+    /// cleared too: a TUI killed while reporting would otherwise keep receiving
+    /// `CSI ? 997 n` on later theme switches, and a live app re-enables it (bumping
+    /// the generation) when it restarts.
     pub(crate) fn reset(&mut self) {
         self.state = State::Ground;
         self.csi.reset();
         self.paste_seq_len = 0;
+        self.color_scheme_reporting.store(false, Ordering::Release);
     }
 
     /// Scan `data`, appending any reply bytes to `replies` and recording mode changes.
@@ -296,8 +298,12 @@ impl QueryScanner {
             }
             (b'?', b'h' | b'l') if params_contain(params, 2031) => {
                 let enabled = final_byte == b'h';
-                let was_enabled = self.color_scheme_reporting.swap(enabled, Ordering::AcqRel);
-                if enabled && !was_enabled {
+                self.color_scheme_reporting
+                    .store(enabled, Ordering::Release);
+                if enabled {
+                    // Every enable bumps, even if reporting was already on: a new TUI
+                    // in the same tab re-pushes `?2031h`, and the generation must change
+                    // so it still receives its first report.
                     self.color_scheme_generation.fetch_add(1, Ordering::AcqRel);
                 }
             }
@@ -397,6 +403,12 @@ pub(crate) struct QueryShared {
     /// reset have to close an abandoned sequence; bytes the child never read clear
     /// silently.
     partial_written: bool,
+    /// A string terminator is owed to the child after a reset abandoned a partly
+    /// written reply. It stays owed until the remaining bytes are written, so any
+    /// number of resets can never drop the escape that closes the child's DCS.
+    abort_owed: bool,
+    /// How many bytes of [`STRING_TERMINATOR`] already reached the child.
+    abort_written: usize,
 }
 
 impl QueryShared {
@@ -408,6 +420,8 @@ impl QueryShared {
             scanner: QueryScanner::new(color_scheme_reporting, color_scheme_generation),
             pending: Vec::new(),
             partial_written: false,
+            abort_owed: false,
+            abort_written: 0,
         }
     }
 
@@ -415,31 +429,67 @@ impl QueryShared {
     ///
     /// A reply that was only partly written is abandoned mid-sequence, so its
     /// remainder is replaced by the string terminator instead of being truncated.
-    /// Bytes the child never accepted are cleared without a terminator. An abort
-    /// terminator queued by an earlier reset is left in place so a second reset cannot
-    /// erase the escape that closes the child's abandoned DCS; the write path delivers it.
+    /// Bytes the child never accepted are cleared without a terminator. The terminator
+    /// is tracked by [`Self::abort_owed`], not by matching the pending buffer, so a
+    /// later reply queued before it is written cannot make a second reset erase it.
     pub(crate) fn reset(&mut self) {
         self.scanner.reset();
-        if self.pending.is_empty() || self.pending == STRING_TERMINATOR {
-            return;
+        if self.partial_written {
+            self.abort_owed = true;
         }
-        abort_pending(&mut self.pending, self.partial_written);
+        self.pending.clear();
         self.partial_written = false;
     }
 
     /// Write whatever the child accepts from `pending`, updating the partial-write flag.
     fn flush(&mut self, writer: &mut impl Write) {
+        if self.abort_owed && !self.write_abort(writer) {
+            return;
+        }
         flush_replies(writer, &mut self.pending, &mut self.partial_written);
     }
 
     /// Append scanner replies and write what the child accepts right now.
     fn queue(&mut self, writer: &mut impl Write, replies: &[u8]) {
-        queue_replies(
-            writer,
-            &mut self.pending,
-            replies,
-            &mut self.partial_written,
-        );
+        if replies.is_empty() {
+            return;
+        }
+        if self.pending.len().saturating_add(replies.len()) > PENDING_REPLY_CAPACITY {
+            log::debug!(
+                "dropping {} bytes of terminal query replies; {} bytes are already pending",
+                replies.len(),
+                self.pending.len()
+            );
+            return;
+        }
+        self.pending.extend_from_slice(replies);
+        self.flush(writer);
+    }
+
+    /// Write the rest of an owed string terminator. Returns whether the whole
+    /// terminator reached the child, i.e. whether later replies may follow it.
+    fn write_abort(&mut self, writer: &mut impl Write) -> bool {
+        let mut retried = false;
+        while self.abort_written < STRING_TERMINATOR.len() {
+            match writer.write(&STRING_TERMINATOR[self.abort_written..]) {
+                Ok(0) => return false,
+                Ok(written) => {
+                    self.abort_written += written.min(STRING_TERMINATOR.len() - self.abort_written);
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted && !retried => {
+                    retried = true;
+                }
+                Err(error) => {
+                    log::debug!("failed to close an abandoned terminal reply: {error}");
+                    self.abort_owed = false;
+                    self.abort_written = 0;
+                    return true;
+                }
+            }
+        }
+        self.abort_owed = false;
+        self.abort_written = 0;
+        true
     }
 
     /// Test hook: feed the scanner without a PTY.
@@ -460,14 +510,24 @@ impl QueryShared {
     pub(crate) fn pending_for_test(&self) -> &[u8] {
         &self.pending
     }
+
+    /// Test hook: whether a terminator is still owed to the child.
+    #[cfg(test)]
+    pub(crate) fn abort_owed_for_test(&self) -> bool {
+        self.abort_owed
+    }
 }
 
 /// Queue replies and write what the child accepts right now.
+///
+/// Kept for the write-path unit tests; production code goes through
+/// [`QueryShared::queue`], which also flushes an owed abort terminator first.
 ///
 /// The reader thread must never block or sleep: a child that is not draining stdin
 /// keeps the unwritten remainder in `pending`, bounded by [`PENDING_REPLY_CAPACITY`],
 /// and the next [`QueryReader::read`] flushes it before reading. Dropping the tail
 /// would leave an unterminated DCS in the child's stdin.
+#[cfg(test)]
 fn queue_replies(
     writer: &mut impl Write,
     pending: &mut Vec<u8>,
@@ -923,24 +983,25 @@ mod tests {
     }
 
     #[test]
-    fn dec_mode_2031_off_on_transition_bumps_the_generation() {
+    fn dec_mode_2031_bumps_the_generation_on_every_enable() {
         let (mut scanner, reporting, generation) = new_scanner_with_generation();
         assert_eq!(generation.load(Ordering::Acquire), 0);
 
-        // Enabling bumps once; a redundant enable does not.
+        // Enabling bumps; a redundant enable bumps again because a new TUI may have
+        // pushed the same no-op mode.
         feed(&mut scanner, b"\x1b[?2031h", (8, 16));
         assert_eq!(generation.load(Ordering::Acquire), 1);
         feed(&mut scanner, b"\x1b[?2031h", (8, 16));
-        assert_eq!(generation.load(Ordering::Acquire), 1);
+        assert_eq!(generation.load(Ordering::Acquire), 2);
 
         // Disabling alone is not a transition.
         feed(&mut scanner, b"\x1b[?2031l", (8, 16));
-        assert_eq!(generation.load(Ordering::Acquire), 1);
+        assert_eq!(generation.load(Ordering::Acquire), 2);
         assert!(!reporting.load(Ordering::Acquire));
 
-        // A disable and enable inside one chunk still bumps exactly once.
+        // A disable and enable inside one chunk bumps exactly once for the enable.
         feed(&mut scanner, b"\x1b[?2031l\x1b[?2031h", (8, 16));
-        assert_eq!(generation.load(Ordering::Acquire), 2);
+        assert_eq!(generation.load(Ordering::Acquire), 3);
         assert!(reporting.load(Ordering::Acquire));
     }
 
@@ -1289,21 +1350,50 @@ mod tests {
     }
 
     #[test]
-    fn two_resets_leave_exactly_one_terminator_pending() {
+    fn two_resets_leave_the_abort_owed_until_it_is_written() {
         let (mut state, _reporting, _generation) = new_shared();
         state.pending.extend_from_slice(b"\x1bP>|Illness");
         state.partial_written = true;
 
         state.reset();
-        assert_eq!(state.pending_for_test(), STRING_TERMINATOR);
+        assert!(state.abort_owed_for_test());
+        assert!(state.pending_for_test().is_empty());
 
-        // A second reset must deliver the abort it already queued, not erase it.
+        // A second reset must deliver the abort it already owes, not erase it.
         state.reset();
-        assert_eq!(
-            state.pending_for_test(),
-            STRING_TERMINATOR,
+        assert!(
+            state.abort_owed_for_test(),
             "the abandoned DCS terminator was dropped"
         );
+    }
+
+    #[test]
+    fn reset_preserves_an_owed_terminator_when_a_later_reply_is_queued() {
+        let (mut state, _reporting, _generation) = new_shared();
+        state.pending.extend_from_slice(b"\x1bP>|Illness");
+        state.partial_written = true;
+        state.reset();
+        assert!(state.abort_owed_for_test());
+
+        // The child is not draining, so the terminator is still unwritten when a new
+        // reply is queued behind it.
+        let mut writer = MockWriter {
+            accept: Some(0),
+            ..MockWriter::default()
+        };
+        state.queue(&mut writer, b"reply");
+        state.reset();
+        assert!(
+            state.abort_owed_for_test(),
+            "a second reset erased the owed terminator"
+        );
+        assert!(state.pending_for_test().is_empty());
+
+        // Once the child drains, the terminator still arrives.
+        writer.accept = None;
+        state.flush(&mut writer);
+        assert_eq!(writer.written, STRING_TERMINATOR);
+        assert!(!state.abort_owed_for_test());
     }
 
     #[test]
@@ -1320,10 +1410,10 @@ mod tests {
         state.reset();
 
         assert!(state.scanner_in_ground());
-        // DEC 2031 is app-owned and survives a reset.
-        assert!(reporting.load(Ordering::Acquire));
+        // DEC 2031 is cleared so a killed TUI stops receiving theme reports.
+        assert!(!reporting.load(Ordering::Acquire));
         // The truncated DCS is closed rather than left unterminated in the child.
-        assert_eq!(state.pending_for_test(), STRING_TERMINATOR);
+        assert!(state.abort_owed_for_test());
         assert!(!state.partial_written);
     }
 

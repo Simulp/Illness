@@ -2862,8 +2862,8 @@ impl IllnessApp {
             }
             // Clearing modes goes through the session so the shell stops
             // receiving CSI-u reports for Ctrl+C after a TUI dies. The feed pops
-            // the whole kitty stack and clears mouse/focus reporting, while
-            // shell-owned modes (alt screen, bracketed paste, DEC 2031) stay.
+            // the whole kitty stack and clears mouse/focus reporting plus DEC 2031,
+            // while shell-owned modes (alt screen, bracketed paste) stay.
             Action::ResetTerminal => {
                 let reset = self
                     .active_terminal()
@@ -5092,9 +5092,9 @@ fn scheme_is_dark(rgb: Rgb) -> bool {
 
 /// Whether a light/dark report still has to be written to a child.
 ///
-/// The cache key is `(generation, dark)`: a theme flip changes `dark`, and a
-/// disable plus re-enable of DEC mode 2031 changes `generation`. So a re-enabled
-/// reporter gets its first `CSI ? 997 n` even when the scheme is unchanged.
+/// The cache key is `(generation, dark)`: a theme flip changes `dark`, and every
+/// enable of DEC mode 2031 changes `generation`. So a new TUI that re-pushes the
+/// mode gets its first `CSI ? 997 n` even when the scheme is unchanged.
 fn scheme_report_due(reported: Option<(u32, bool)>, generation: u32, dark: bool) -> bool {
     reported != Some((generation, dark))
 }
@@ -5366,7 +5366,7 @@ fn paste_gate(overlay_open: bool, text_edit_focused: bool, live_session: bool) -
 /// which cannot return without one, so it reports instead of panicking.
 fn reset_terminal_toast(reset: Option<bool>) -> &'static str {
     match reset {
-        Some(true) => "Mouse and keyboard modes reset",
+        Some(true) => "Cleared keyboard and mouse reports; restart a running app",
         Some(false) => "Nothing to reset",
         None => "No running terminal to reset",
     }
@@ -6772,7 +6772,7 @@ mod tests {
     fn reset_terminal_toast_distinguishes_no_session_from_nothing_to_reset() {
         assert_eq!(
             reset_terminal_toast(Some(true)),
-            "Mouse and keyboard modes reset"
+            "Cleared keyboard and mouse reports; restart a running app"
         );
         assert_eq!(reset_terminal_toast(Some(false)), "Nothing to reset");
         assert_eq!(reset_terminal_toast(None), "No running terminal to reset");
@@ -6781,7 +6781,8 @@ mod tests {
             reset_terminal_toast(Some(true)),
             reset_terminal_toast(Some(false))
         );
-        assert!(reset_terminal_toast(Some(true)).contains("Mouse"));
+        assert!(reset_terminal_toast(Some(true)).contains("keyboard"));
+        assert!(reset_terminal_toast(Some(true)).contains("restart"));
     }
 
     #[test]

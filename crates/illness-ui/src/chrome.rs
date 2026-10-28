@@ -83,8 +83,9 @@ pub enum Action {
     ToggleMaterial,
     Copy,
     Paste,
-    /// Restore default terminal modes on the active tab, recovering from a TUI
-    /// that exited while alternate-screen modes stayed latched.
+    /// Clear kitty keyboard and leftover mouse/focus reporting after an app died.
+    /// Alternate screen and bracketed paste are preserved, and a still-running
+    /// full-screen app may need to be restarted to re-enable its modes.
     ResetTerminal,
     Search(SearchRequest),
 }

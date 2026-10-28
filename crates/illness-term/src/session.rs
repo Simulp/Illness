@@ -36,21 +36,29 @@ use crate::snapshot::{
 const SCROLLBACK_LINES: usize = 10_000;
 
 /// Modes a killed TUI leaves latched that reset clears: mouse reporting in every
-/// encoding alacritty tracks, plus focus in/out reports. A dead `htop`/`less` can latch
-/// these without ever pushing a kitty mode, so the kitty pop alone is not enough.
-const RESET_POINTER_MODES: TermMode =
-    TermMode::from_bits_truncate(TermMode::MOUSE_MODE.bits() | TermMode::FOCUS_IN_OUT.bits());
+/// encoding alacritty tracks (`MOUSE_MODE` covers click/drag/motion, and the encoding
+/// bits `SGR_MOUSE`/`UTF8_MOUSE` latch independently), plus focus in/out reports. A dead
+/// `htop`/`less` can latch these without ever pushing a kitty mode, so the kitty pop
+/// alone is not enough.
+const RESET_POINTER_MODES: TermMode = TermMode::from_bits_truncate(
+    TermMode::MOUSE_MODE.bits()
+        | TermMode::SGR_MOUSE.bits()
+        | TermMode::UTF8_MOUSE.bits()
+        | TermMode::FOCUS_IN_OUT.bits(),
+);
 
 /// Feed parsed by our own `Term` in [`Session::reset_terminal`].
 ///
 /// `CSI < 4096 u` pops more than the kitty protocol's 4096-entry stack limit, so every
 /// wedged push is gone; one 8-entry pop leaves the mode set after a handful of launches.
 /// The mouse and focus disables cover a killed app that never used kitty at all.
-/// `?1049l` (alternate screen), `?2004l` (bracketed paste), and DEC 2031 are absent on
-/// purpose: a live shell or TUI legitimately owns those, and clearing them would desync
-/// our copy from the child's.
+/// `?1015l` is omitted: alacritty tracks no such mode, so the disable would only be
+/// noise. `?1049l` (alternate screen) and `?2004l` (bracketed paste) are absent on
+/// purpose: a live shell or TUI legitimately owns those, and clearing them would
+/// desync our copy from the child's. DEC 2031 is cleared through the query scanner
+/// instead, because the feed parser does not track it here.
 const RESET_MODES_FEED: &[u8] = concat!(
-    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1004l",
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1004l",
     "\x1b[<4096u",
 )
 .as_bytes();
@@ -228,8 +236,9 @@ pub struct Session {
     /// DEC mode 2031, shared with the PTY query scanner. When set, the child wants
     /// `CSI ? 997 n` reports after every light/dark change.
     color_scheme_reporting: Arc<AtomicBool>,
-    /// Monotonic count of off→on transitions of DEC mode 2031, shared with the PTY
-    /// query scanner. A disable and re-enable inside one frame still gets a report.
+    /// Monotonic count of DEC mode 2031 enables, shared with the PTY query scanner.
+    /// Every enable bumps it, so a new TUI that re-pushes the same mode still gets its
+    /// first `CSI ? 997 n` report. A disable and re-enable inside one frame still gets a report.
     color_scheme_generation: Arc<AtomicU32>,
     /// Scanner position and unanswered replies, shared with the PTY query reader so
     /// [`Session::reset_terminal`] can clear them. `None` only in sessions without a
@@ -474,12 +483,12 @@ impl Session {
     /// Feeds the pointer-mode disables and a whole-stack kitty keyboard pop
     /// ([`RESET_MODES_FEED`]) through the same parser path as output, so alacritty
     /// clears its keyboard mode stack and the mouse/focus modes a dead app left
-    /// behind. Bracketed paste, the alternate screen, DEC 2031, scrollback, and the
-    /// child's own state are untouched: a live shell or TUI legitimately owns them,
-    /// so clearing them would desync the two parsers.
+    /// behind. Bracketed paste, the alternate screen, scrollback, and the child's own
+    /// state are untouched: a live shell or TUI legitimately owns them, so clearing
+    /// them would desync the two parsers.
     ///
-    /// Also returns the PTY query scanner to ground and drops pending replies. DEC
-    /// 2031 and its generation are app-owned and survive. Nothing is written to the
+    /// Also returns the PTY query scanner to ground, drops pending replies, and clears
+    /// DEC 2031 so a killed TUI's theme requests stop. Nothing is written to the
     /// child.
     ///
     /// Returns whether any of the cleared modes was actually set before the feed. The
@@ -614,11 +623,11 @@ impl Session {
         self.color_scheme_reporting.load(Ordering::Acquire)
     }
 
-    /// Monotonic count of off→on transitions of DEC mode 2031.
+    /// Monotonic count of DEC mode 2031 enables.
     ///
-    /// A child can disable and re-enable reporting inside one frame; keying a report cache on
-    /// this generation as well as the light/dark value still sends `CSI ? 997 n` to the new
-    /// reporter.
+    /// Every enable bumps it, so a new TUI that re-pushes `?2031h` (or a child that
+    /// disables and re-enables inside one frame) still sends `CSI ? 997 n` to the new
+    /// reporter when the cache is keyed on this generation.
     pub fn color_scheme_generation(&self) -> u32 {
         self.color_scheme_generation.load(Ordering::Acquire)
     }
@@ -1434,8 +1443,8 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             assert!(state.scanner_in_ground());
         }
-        // DEC 2031 is app-owned: a live TUI keeps the flag and the generation.
-        assert!(session.color_scheme_reporting());
+        // DEC 2031 is cleared: a killed TUI must stop receiving theme reports.
+        assert!(!session.color_scheme_reporting());
         assert_eq!(session.color_scheme_generation(), generation);
         assert!(
             calls.load(Ordering::Relaxed) > before,
@@ -1493,7 +1502,23 @@ mod tests {
     }
 
     #[test]
-    fn reset_terminal_leaves_declaration_mode_2031_alone() {
+    fn reset_terminal_clears_mouse_encoding_latched_alone() {
+        let session = session(20, 5);
+        // Only the SGR encoding was latched; no click/drag/motion mode is set. The
+        // return value must still say it cleared something, because `?1006l` does.
+        session.feed_for_test(b"\x1b[?1006h");
+        assert!(session.term_modes().sgr_mouse);
+        assert!(!session.term_modes().mouse_reporting);
+
+        assert!(
+            session.reset_terminal(),
+            "an SGR-only wedge must report a reset"
+        );
+        assert!(!session.term_modes().sgr_mouse);
+    }
+
+    #[test]
+    fn reset_terminal_clears_declaration_mode_2031() {
         let session = session(20, 5);
         {
             let state = session.query_state_for_test();
@@ -1507,10 +1532,20 @@ mod tests {
 
         session.reset_terminal();
 
-        // A live TUI keeps its theme sync after a reset.
-        assert!(session.color_scheme_reporting());
+        // A killed TUI must not keep receiving `CSI ? 997 n` after a reset.
+        assert!(!session.color_scheme_reporting());
         assert_eq!(session.color_scheme_generation(), generation);
-        assert_eq!(generation, 1);
+
+        // A new TUI in the same tab re-enables reporting and gets a new generation.
+        {
+            let state = session.query_state_for_test();
+            let mut state = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.scan_for_test(b"\x1b[?2031h");
+        }
+        assert!(session.color_scheme_reporting());
+        assert_eq!(session.color_scheme_generation(), generation + 1);
     }
 
     #[test]

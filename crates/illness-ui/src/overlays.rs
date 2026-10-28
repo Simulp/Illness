@@ -410,7 +410,8 @@ fn palette_items(query: &str, profiles: &[Profile], tabs: &[TabInfo]) -> Vec<Pal
         },
         PaletteItem {
             label: "Reset Terminal".to_string(),
-            hint: "Restores default terminal modes".to_string(),
+            hint: "Clears leftover keyboard and mouse/focus reports; restart a running app"
+                .to_string(),
             icon: Icon::Restore,
             command: Command::ResetTerminal,
         },
@@ -3858,7 +3859,8 @@ mod tests {
             .position(|label| *label == "Reset Terminal")
             .expect("palette must offer Reset Terminal");
         assert_eq!(
-            items[reset].hint, "Restores default terminal modes",
+            items[reset].hint,
+            "Clears leftover keyboard and mouse/focus reports; restart a running app",
             "the hint explains what the command does"
         );
         assert!(matches!(items[reset].command, Command::ResetTerminal));
