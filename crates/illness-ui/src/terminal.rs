@@ -968,6 +968,13 @@ impl TerminalView {
         let blinking = config.cursor_blink && snapshot.cursor.blinking;
         let show_cursor =
             snapshot.cursor.visible && (!blinking || blink_phase(now - self.blink_epoch) < 0.53);
+        // The block caret replaces its cell's normal ink; the transparent
+        // painter pass must skip it exactly like the soft/GPU text passes.
+        let caret_cell = if show_cursor && snapshot.cursor.kind == CursorKind::Block {
+            soft::cursor_cell(&snapshot, cols, rows)
+        } else {
+            None
+        };
 
         let search = self.search.clone();
         let mut spec = SurfaceSpec {
@@ -1008,7 +1015,7 @@ impl TerminalView {
                 tokens,
             );
             paint_cells(
-                &painter, atlas, &snapshot, theme, origin, &metrics, cols, rows, ppp,
+                &painter, atlas, &snapshot, theme, origin, &metrics, cols, rows, ppp, caret_cell,
             );
             if show_cursor {
                 paint_cursor(
@@ -2576,9 +2583,15 @@ fn paint_cells(
     cols: usize,
     rows: usize,
     ppp: f32,
+    skip: Option<(usize, usize)>,
 ) {
     for row in 0..rows {
         for col in 0..cols {
+            if skip == Some((col, row)) {
+                // The caret pass inverts this cell; normal ink under it would
+                // show through the inset and the 92% fill.
+                continue;
+            }
             let Some(cell) = snapshot.cell(col, row) else {
                 continue;
             };
@@ -2635,14 +2648,9 @@ fn paint_cursor(
     rows: usize,
     ppp: f32,
 ) {
-    let mut col = snapshot.cursor.col.min(cols.saturating_sub(1));
-    let row = snapshot.cursor.row.min(rows.saturating_sub(1));
-    if let Some(cell) = snapshot.cell(col, row)
-        && cell.flags.contains(CellFlags::WIDE_CHAR_SPACER)
-        && col > 0
-    {
-        col -= 1;
-    }
+    let Some((col, row)) = soft::cursor_cell(snapshot, cols, rows) else {
+        return;
+    };
     let mut rect = cell_rect(origin, metrics, row, col);
     if let Some(cell) = snapshot.cell(col, row)
         && cell.flags.contains(CellFlags::WIDE_CHAR)
@@ -2660,7 +2668,7 @@ fn paint_cursor(
     );
     match snapshot.cursor.kind {
         CursorKind::Block => {
-            painter.rect_filled(fill, cursor_corner_radius(ppp), caret);
+            painter.rect_filled(fill, cursor_corner_radius(fill, ppp), caret);
             if let Some(cell) = snapshot.cell(col, row) {
                 let flags = cell.flags;
                 if !flags.intersects(
@@ -2670,10 +2678,12 @@ fn paint_cursor(
                 ) && cell.ch != ' '
                     && let Some(glyph) = atlas.glyph(cell.ch, glyph_style(flags))
                 {
-                    atlas.paint_glyph(painter, fill.min, &glyph, design::color(theme.bg));
+                    // The inverted glyph keeps the snapped cell origin: only
+                    // the fill is inset, so a blink never nudges the glyph.
+                    atlas.paint_glyph(painter, rect.min, &glyph, design::color(theme.bg));
                     for &mark in snapshot.zero_width(cell) {
                         if let Some(glyph) = atlas.glyph(mark, glyph_style(flags)) {
-                            atlas.paint_glyph(painter, fill.min, &glyph, design::color(theme.bg));
+                            atlas.paint_glyph(painter, rect.min, &glyph, design::color(theme.bg));
                         }
                     }
                 }
@@ -2703,33 +2713,43 @@ fn paint_cursor(
 
 /// Coverage of the block caret fill, so the window tint shows through.
 const CURSOR_FILL_ALPHA: f32 = 0.92;
-/// Physical-pixel inset from the cell edge for every caret shape.
-const CURSOR_INSET_PX: f32 = 1.0;
-/// Physical-pixel corner rounding for the block caret.
-const CURSOR_RADIUS_PX: f32 = 2.0;
 
-/// Cell rectangle shrunk by one physical pixel on every side.
+/// Cell rectangle shrunk by the same integer inset the soft/GPU paths use.
 ///
-/// The block caret must read as a caret, not a cell-sized glyph: the inset
-/// keeps it clear of the neighbouring cells. The result never collapses below
-/// one physical pixel and never leaves the cell, even for degenerate cells.
+/// The caret bounds are computed in whole physical pixels so all three render
+/// paths cover the same pixels: a cell wider than two inset pixels loses one
+/// pixel per side, a narrower one keeps its full extent, and the result never
+/// collapses below one pixel or leaves the cell.
 fn cursor_fill_rect(cell: Rect, ppp: f32) -> Rect {
-    let ppp = if ppp > 0.0 { ppp } else { 1.0 };
-    let inset = CURSOR_INSET_PX / ppp;
-    let minimum = 1.0 / ppp;
-    let fit = |start: f32, span: f32| {
-        let span = span.max(0.0);
-        let size = (span - 2.0 * inset).max(minimum.min(span));
-        (start + (span - size) * 0.5, size)
+    let ppp = if ppp > 0.0 && ppp.is_finite() {
+        ppp
+    } else {
+        1.0
     };
-    let (x, width) = fit(cell.left(), cell.width());
-    let (y, height) = fit(cell.top(), cell.height());
-    Rect::from_min_size(pos2(x, y), vec2(width, height))
+    let x0 = (cell.left() * ppp).round() as i32;
+    let y0 = (cell.top() * ppp).round() as i32;
+    let x1 = (cell.right() * ppp).round() as i32;
+    let y1 = (cell.bottom() * ppp).round() as i32;
+    let (fx0, fy0, fx1, fy1) = soft::cursor_bounds(x0, y0, x1, y1);
+    Rect::from_min_max(
+        pos2(fx0 as f32 / ppp, fy0 as f32 / ppp),
+        pos2(fx1 as f32 / ppp, fy1 as f32 / ppp),
+    )
 }
 
 /// Corner radius for the block caret, in logical points.
-fn cursor_corner_radius(ppp: f32) -> f32 {
-    CURSOR_RADIUS_PX / if ppp > 0.0 { ppp } else { 1.0 }
+///
+/// Derived from the same physical-pixel rectangle the soft and GPU passes
+/// round, so a small cell falls back to square corners everywhere.
+fn cursor_corner_radius(fill: Rect, ppp: f32) -> f32 {
+    let ppp = if ppp > 0.0 && ppp.is_finite() {
+        ppp
+    } else {
+        1.0
+    };
+    let width = (fill.width() * ppp).round() as i32;
+    let height = (fill.height() * ppp).round() as i32;
+    soft::caret_radius(0, 0, width, height) as f32 / ppp
 }
 
 pub(crate) fn cell_colors(cell: &SnapshotCell, theme: &Theme) -> (Color32, Color32) {
@@ -3253,57 +3273,55 @@ mod tests {
         );
     }
 
+    /// The painter's caret must cover the same physical pixels as the soft and
+    /// GPU paths for every cell width and DPI, including cells too narrow to
+    /// inset or round.
     #[test]
-    fn cursor_fill_rect_insets_one_physical_pixel() {
-        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            let cell = Rect::from_min_size(pos2(8.0, 16.0), vec2(9.0, 18.0));
-            let fill = cursor_fill_rect(cell, ppp);
-            let inset = 1.0 / ppp;
-            assert!(
-                ((fill.left() - cell.left()) * ppp - 1.0).abs() < 1e-4,
-                "ppp {ppp}: left inset is not one physical pixel"
-            );
-            assert!(
-                ((fill.top() - cell.top()) * ppp - 1.0).abs() < 1e-4,
-                "ppp {ppp}: top inset is not one physical pixel"
-            );
-            assert!(
-                ((cell.right() - fill.right()) * ppp - 1.0).abs() < 1e-4,
-                "ppp {ppp}: right inset is not one physical pixel"
-            );
-            assert!(
-                ((cell.bottom() - fill.bottom()) * ppp - 1.0).abs() < 1e-4,
-                "ppp {ppp}: bottom inset is not one physical pixel"
-            );
-            assert!((fill.width() - (9.0 - 2.0 * inset)).abs() < 1e-4);
-            assert!((fill.height() - (18.0 - 2.0 * inset)).abs() < 1e-4);
-            assert!(cell.contains_rect(fill), "ppp {ppp}: caret leaves the cell");
-        }
-    }
-
-    #[test]
-    fn cursor_fill_rect_keeps_one_pixel_and_stays_inside() {
-        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            for size in [1.0, 4.0, 9.0] {
-                let cell = Rect::from_min_size(Pos2::ZERO, vec2(size / ppp, 18.0));
+    fn cursor_fill_rect_matches_soft_geometry() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            for width_px in [2, 4, 6, 8] {
+                let cell_width = width_px as f32 / ppp;
+                let cell_height = 18.0 / ppp;
+                let cell = Rect::from_min_size(pos2(8.0, 16.0), vec2(cell_width, cell_height));
                 let fill = cursor_fill_rect(cell, ppp);
-                assert!(
-                    fill.width() * ppp >= 1.0 - 1e-4,
-                    "ppp {ppp}, {size}px cell: caret collapsed below one pixel"
+                let (fx0, fy0, fx1, fy1) = soft::cursor_bounds(0, 0, width_px, 18);
+                let origin_x = (cell.left() * ppp).round() as i32;
+                let origin_y = (cell.top() * ppp).round() as i32;
+                let left = (fill.left() * ppp).round() as i32 - origin_x;
+                let top = (fill.top() * ppp).round() as i32 - origin_y;
+                let right = (fill.right() * ppp).round() as i32 - origin_x;
+                let bottom = (fill.bottom() * ppp).round() as i32 - origin_y;
+                assert_eq!(
+                    (left, top, right, bottom),
+                    (fx0, fy0, fx1, fy1),
+                    "ppp {ppp}, {width_px}px cell: painter caret geometry differs"
                 );
-                assert!(
-                    fill.height() * ppp >= 1.0 - 1e-4,
-                    "ppp {ppp}, {size}px cell: caret collapsed below one pixel"
+                let radius = (cursor_corner_radius(fill, ppp) * ppp).round() as i32;
+                assert_eq!(
+                    radius,
+                    soft::caret_radius(fx0, fy0, fx1, fy1),
+                    "ppp {ppp}, {width_px}px cell: painter radius differs"
                 );
                 assert!(cell.contains_rect(fill), "ppp {ppp}: caret leaves the cell");
             }
         }
     }
 
+    /// A cell narrower than `2 * inset + 1` keeps its full width, so the caret
+    /// never becomes a floating bar or bleeds into the neighbour.
     #[test]
-    fn cursor_corner_radius_is_two_physical_pixels() {
-        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
-            assert!((cursor_corner_radius(ppp) * ppp - 2.0).abs() < 1e-4);
+    fn cursor_fill_rect_keeps_narrow_cells_whole() {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            for width_px in [1, 2] {
+                let cell = Rect::from_min_size(Pos2::ZERO, vec2(width_px as f32 / ppp, 18.0 / ppp));
+                let fill = cursor_fill_rect(cell, ppp);
+                assert_eq!(
+                    (fill.width() * ppp).round() as i32,
+                    width_px,
+                    "ppp {ppp}: narrow cell lost pixels"
+                );
+                assert!(cell.contains_rect(fill), "ppp {ppp}: caret leaves the cell");
+            }
         }
     }
 
@@ -4946,6 +4964,113 @@ mod tests {
         assert_eq!(
             debounce.poll((112, 32, 8, 18), Some(moved), start + 0.4, true),
             ResizePoll::Apply
+        );
+    }
+
+    /// Runs one painted pass and returns the glyph meshes it emitted.
+    fn painted_meshes(ctx: &egui::Context, paint: impl FnOnce(&egui::Painter)) -> Vec<egui::Mesh> {
+        let mut paint = Some(paint);
+        let mut output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            let Some(paint) = paint.take() else {
+                return;
+            };
+            let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("caret-pass"));
+            let painter = ctx.layer_painter(layer);
+            paint(&painter);
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) => Some(egui::Mesh::clone(mesh)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn caret_fixture() -> (egui::Context, GlyphAtlas, &'static Theme, Snapshot) {
+        let ctx = egui::Context::default();
+        let atlas = GlyphAtlas::new(&ctx, crate::fonts::CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cells[5].ch = 'A';
+        snapshot.cursor.visible = true;
+        snapshot.cursor.kind = CursorKind::Block;
+        snapshot.cursor.col = 1;
+        snapshot.cursor.row = 1;
+        (ctx, atlas, theme, snapshot)
+    }
+
+    /// The inverted glyph must keep the snapped cell origin; only the fill is
+    /// inset, so blinking cannot nudge the character by a pixel.
+    #[test]
+    fn painter_inverted_glyph_stays_at_cell_origin() {
+        let (ctx, mut atlas, theme, snapshot) = caret_fixture();
+        let metrics = atlas.metrics();
+        let origin = pos2(6.0, 4.0);
+        let ppp = 1.0;
+        let rect = snap_rect(cell_rect(origin, &metrics, 1, 1), ppp);
+        let fill = cursor_fill_rect(rect, ppp);
+        assert!(fill.min.x > rect.min.x, "fill must be inset");
+
+        let meshes = painted_meshes(&ctx, |painter| {
+            paint_cursor(
+                painter, &mut atlas, &snapshot, theme, origin, &metrics, 4, 2, ppp,
+            );
+        });
+        assert_eq!(meshes.len(), 1, "one inverted glyph quad");
+
+        let glyph = atlas.glyph('A', GlyphStyle::Regular).expect("rasterized A");
+        let expected = (rect.min.x + glyph.offset.x).round();
+        let buggy = (fill.min.x + glyph.offset.x).round();
+        assert!(
+            expected < buggy,
+            "test cell is too small to tell the origins apart"
+        );
+        assert_eq!(
+            meshes[0].vertices[0].pos.x.round(),
+            expected,
+            "inverted glyph followed the inset fill instead of the cell"
+        );
+    }
+
+    /// Normal ink under the caret would leave a ring around the inset fill.
+    #[test]
+    fn painter_text_pass_skips_block_caret_cell() {
+        let (ctx, mut atlas, theme, snapshot) = caret_fixture();
+        let metrics = atlas.metrics();
+        let origin = pos2(6.0, 4.0);
+        let ppp = 1.0;
+
+        let painted = painted_meshes(&ctx, |painter| {
+            paint_cells(
+                painter, &mut atlas, &snapshot, theme, origin, &metrics, 4, 2, ppp, None,
+            );
+        });
+        assert_eq!(
+            painted.len(),
+            1,
+            "the cell renders normally without a caret"
+        );
+
+        let skipped = painted_meshes(&ctx, |painter| {
+            paint_cells(
+                painter,
+                &mut atlas,
+                &snapshot,
+                theme,
+                origin,
+                &metrics,
+                4,
+                2,
+                ppp,
+                Some((1, 1)),
+            );
+        });
+        assert!(
+            skipped.is_empty(),
+            "the text pass must not paint the block caret's cell"
         );
     }
 }

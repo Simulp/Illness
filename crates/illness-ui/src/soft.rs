@@ -500,8 +500,14 @@ fn paint_text(
     cell_width: i32,
     cell_height: i32,
 ) {
+    let skip = block_caret_cell(snapshot, spec);
     for row in 0..spec.rows {
         for col in 0..spec.cols {
+            if skip == Some((col, row)) {
+                // The caret pass inverts this cell; normal ink under it would
+                // show through the inset and the 92% fill.
+                continue;
+            }
             let Some(cell) = snapshot.cell(col, row) else {
                 continue;
             };
@@ -578,6 +584,14 @@ fn paint_text(
     }
 }
 
+/// Cell whose normal text ink the block caret replaces, if any.
+fn block_caret_cell(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> Option<(usize, usize)> {
+    if !spec.show_cursor || snapshot.cursor.kind != CursorKind::Block {
+        return None;
+    }
+    cursor_cell(snapshot, spec.cols, spec.rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_cursor(
     surface: &mut Surface,
@@ -593,15 +607,9 @@ fn paint_cursor(
     if spec.cols == 0 || spec.rows == 0 {
         return;
     }
-    let mut col = snapshot.cursor.col.min(spec.cols - 1);
-    let row = snapshot.cursor.row.min(spec.rows - 1);
-    if col > 0
-        && snapshot
-            .cell(col, row)
-            .is_some_and(|cell| cell.flags.contains(CellFlags::WIDE_CHAR_SPACER))
-    {
-        col -= 1;
-    }
+    let Some((col, row)) = cursor_cell(snapshot, spec.cols, spec.rows) else {
+        return;
+    };
     let wide = snapshot
         .cell(col, row)
         .is_some_and(|cell| cell.flags.contains(CellFlags::WIDE_CHAR));
@@ -632,8 +640,10 @@ fn paint_cursor(
                     && glyph.width > 0
                     && glyph.height > 0
                 {
-                    let x = cx0 + glyph.left;
-                    let y = cy0 + baseline - glyph.top;
+                    // The inverted glyph keeps the cell origin: only the fill
+                    // is inset, so a blinking caret never nudges the glyph.
+                    let x = x0 + glyph.left;
+                    let y = y0 + baseline - glyph.top;
                     if glyph.color {
                         surface.blend_rgba(x, y, &glyph);
                     } else {
@@ -646,8 +656,8 @@ fn paint_cursor(
                         && glyph.width > 0
                         && glyph.height > 0
                     {
-                        let x = cx0 + glyph.left;
-                        let y = cy0 + baseline - glyph.top;
+                        let x = x0 + glyph.left;
+                        let y = y0 + baseline - glyph.top;
                         if glyph.color {
                             surface.blend_rgba(x, y, &glyph);
                         } else {
@@ -672,7 +682,7 @@ fn paint_cursor(
 
 /// Physical-pixel inset from the cell edge for every caret shape.
 pub(crate) const CURSOR_INSET_PX: i32 = 1;
-/// Physical-pixel corner rounding for the block caret.
+/// Maximum physical-pixel corner rounding for the block caret.
 pub(crate) const CURSOR_RADIUS_PX: i32 = 2;
 /// Coverage of the block caret fill, so the window tint shows through.
 pub(crate) const CURSOR_COVERAGE: u8 = 235;
@@ -693,6 +703,55 @@ pub(crate) fn cursor_bounds(x0: i32, y0: i32, x1: i32, y1: i32) -> (i32, i32, i3
         0
     };
     (x0 + inset_x, y0 + inset_y, x1 - inset_x, y1 - inset_y)
+}
+
+/// Cell the block caret covers, after wide-char and grid clamping.
+///
+/// A caret on the trailing half of a wide glyph owns the whole glyph, so every
+/// render path resolves the same lead cell (and can skip its normal glyph).
+pub(crate) fn cursor_cell(snapshot: &Snapshot, cols: usize, rows: usize) -> Option<(usize, usize)> {
+    if cols == 0 || rows == 0 {
+        return None;
+    }
+    let mut col = snapshot.cursor.col.min(cols - 1);
+    let row = snapshot.cursor.row.min(rows - 1);
+    if col > 0
+        && snapshot
+            .cell(col, row)
+            .is_some_and(|cell| cell.flags.contains(CellFlags::WIDE_CHAR_SPACER))
+    {
+        col -= 1;
+    }
+    Some((col, row))
+}
+
+/// Corner radius of a caret rectangle, in whole physical pixels.
+///
+/// Two pixels at most, and never more than the caret can give away while
+/// keeping a two-pixel body: a radius that consumes the whole height turns the
+/// caret into a floating bar instead of a rounded block.
+pub(crate) fn caret_radius(x0: i32, y0: i32, x1: i32, y1: i32) -> i32 {
+    CURSOR_RADIUS_PX
+        .min((x1 - x0 - 2) / 2)
+        .min((y1 - y0 - 2) / 2)
+        .max(0)
+}
+
+/// Three horizontal bands that approximate rounded corners.
+///
+/// The middle band spans the full width; the top and bottom bands are inset by
+/// the radius. A cell too small to round yields one plain rectangle, so the
+/// painter, software and GPU paths share the same degenerate case.
+pub(crate) fn caret_bands(x0: i32, y0: i32, x1: i32, y1: i32) -> [(i32, i32, i32, i32); 3] {
+    let radius = caret_radius(x0, y0, x1, y1);
+    if radius == 0 {
+        return [(x0, y0, x1, y1), (x0, y0, x0, y0), (x1, y1, x1, y1)];
+    }
+    [
+        (x0 + radius, y0, x1 - radius, y0 + radius),
+        (x0, y0 + radius, x1, y1 - radius),
+        (x0 + radius, y1 - radius, x1 - radius, y1),
+    ]
 }
 
 /// Intermediate surface: straight sRGB plus an ink coverage byte in the alpha
@@ -746,18 +805,10 @@ impl Surface {
     }
 
     /// Fills an inset caret rectangle with rounded corners, blending `color`
-    /// at `coverage` over the cell beneath and marking the result as ink.
+    /// at `coverage` over the cell beneath and raising the ink channel by the
+    /// same coverage.
     fn fill_caret(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], coverage: u8) {
-        let radius = CURSOR_RADIUS_PX
-            .min((x1 - x0) / 2)
-            .min((y1 - y0) / 2)
-            .max(0);
-        let bands = [
-            (x0 + radius, y0, x1 - radius, y0 + radius),
-            (x0, y0 + radius, x1, y1 - radius),
-            (x0 + radius, y1 - radius, x1 - radius, y1),
-        ];
-        for (bx0, by0, bx1, by1) in bands {
+        for (bx0, by0, bx1, by1) in caret_bands(x0, y0, x1, y1) {
             let Some((bx0, by0, bx1, by1)) = self.bounds(bx0, by0, bx1, by1) else {
                 continue;
             };
@@ -771,7 +822,11 @@ impl Surface {
                         let destination = u32::from(row[index + channel]) * inverse;
                         row[index + channel] = ((source + destination + 127) / 255).min(255) as u8;
                     }
-                    row[index + 3] = 255;
+                    // The caret is ink, but only as opaque as its own coverage:
+                    // 92% fill over 8% material tint, matching the GPU alpha.
+                    let ink = u32::from(row[index + 3]);
+                    let blended = (u32::from(coverage) * 255 + ink * inverse + 127) / 255;
+                    row[index + 3] = blended.min(255) as u8;
                 }
             }
         }
@@ -1255,5 +1310,166 @@ mod tests {
         // neighbouring cell.
         let corner = image.pixels[cell_height * image.size[0] + 2 * cell_width];
         assert_ne!(corner.r() as u32, mix(cursor.r(), bg.r()));
+    }
+
+    /// The inverted glyph is drawn at the cell origin; only the caret fill is
+    /// inset, so blinking cannot shift the character by one pixel.
+    #[test]
+    fn soft_inverted_glyph_stays_at_cell_origin() {
+        let ctx = egui::Context::default();
+        let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(
+                (metrics.width_px * 4) as f32,
+                (metrics.height_px * 2) as f32,
+            ),
+        );
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.material = Material::Solid;
+        spec.show_cursor = true;
+
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cells[5].ch = 'A';
+        snapshot.cursor.visible = true;
+        snapshot.cursor.kind = CursorKind::Block;
+        snapshot.cursor.col = 1;
+        snapshot.cursor.row = 1;
+
+        let image = render_surface(&mut atlas, &snapshot, &spec).expect("software surface");
+        let glyph = atlas
+            .soft_glyph('A', crate::glyph::GlyphStyle::Regular)
+            .expect("rasterized A");
+        assert!(!glyph.color);
+        let width = glyph.width as i32;
+        // An opaque texel whose up-left neighbour is empty: if the glyph were
+        // drawn at the inset fill origin, this pixel would show the fill.
+        let mut probe = None;
+        for gy in 1..glyph.height as i32 {
+            for gx in 1..width {
+                let index = (gy * width + gx) as usize;
+                if glyph.data[index] == 255 && glyph.data[index - width as usize - 1] == 0 {
+                    probe = Some((gx, gy));
+                    break;
+                }
+            }
+            if probe.is_some() {
+                break;
+            }
+        }
+        let (gx, gy) = probe.expect("opaque glyph texel with an empty up-left neighbour");
+
+        let cell_x = metrics.width_px as i32;
+        let cell_y = metrics.height_px as i32;
+        let baseline = (metrics.baseline * spec.ppp).round() as i32;
+        let x = cell_x + glyph.left + gx;
+        let y = cell_y + baseline - glyph.top + gy;
+        let pixel = image.pixels[(y as usize) * image.size[0] + x as usize];
+        let bg = design::color(theme.bg);
+        assert_eq!(
+            (pixel.r(), pixel.g(), pixel.b()),
+            (bg.r(), bg.g(), bg.b()),
+            "inverted glyph was translated with the caret fill"
+        );
+    }
+
+    /// The normal text pass must leave the caret cell blank, or its foregound
+    /// ink shows through the inset and the 92% fill.
+    #[test]
+    fn soft_text_pass_skips_block_caret_cell() {
+        let ctx = egui::Context::default();
+        let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let cell_width = metrics.width_px as usize;
+        let cell_height = metrics.height_px as usize;
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2((cell_width * 4) as f32, (cell_height * 2) as f32),
+        );
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.material = Material::Solid;
+        spec.show_cursor = true;
+
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cells[5].ch = 'A';
+        snapshot.cursor.visible = true;
+        snapshot.cursor.kind = CursorKind::Block;
+        snapshot.cursor.col = 1;
+        snapshot.cursor.row = 1;
+
+        let image = render_surface(&mut atlas, &snapshot, &spec).expect("software surface");
+        let fg = design::color(theme.fg);
+        let mut foreground = 0;
+        for y in cell_height..2 * cell_height {
+            for x in cell_width..2 * cell_width {
+                let pixel = image.pixels[y * image.size[0] + x];
+                if (pixel.r(), pixel.g(), pixel.b()) == (fg.r(), fg.g(), fg.b()) {
+                    foreground += 1;
+                }
+            }
+        }
+        assert_eq!(
+            foreground, 0,
+            "normal foreground ink survived under the caret"
+        );
+
+        // The same cell without the caret does paint foreground ink.
+        spec.show_cursor = false;
+        let plain = render_surface(&mut atlas, &snapshot, &spec).expect("plain surface");
+        let mut plain_foreground = 0;
+        for y in cell_height..2 * cell_height {
+            for x in cell_width..2 * cell_width {
+                let pixel = plain.pixels[y * plain.size[0] + x];
+                if (pixel.r(), pixel.g(), pixel.b()) == (fg.r(), fg.g(), fg.b()) {
+                    plain_foreground += 1;
+                }
+            }
+        }
+        assert!(
+            plain_foreground > 0,
+            "fixture glyph produced no foreground ink to skip"
+        );
+    }
+
+    /// The soft caret's ink channel must carry its fill coverage, the same
+    /// alpha the GPU caret quad writes.
+    #[test]
+    fn soft_caret_ink_matches_gpu_alpha() {
+        let mut surface = Surface::new(8, 8, [0, 0, 0], false);
+        surface.fill_caret(0, 0, 8, 8, [10, 20, 30], CURSOR_COVERAGE);
+        let interior = (4 * surface.width + 4) * 4;
+        assert_eq!(
+            surface.rgba[interior + 3],
+            CURSOR_COVERAGE,
+            "soft caret ink must match the GPU fill alpha"
+        );
+    }
+
+    /// Rounded corners clamp to the cell, and tiny cells fall back to a plain
+    /// rectangle instead of a floating bar.
+    #[test]
+    fn caret_bands_stay_inside_and_round_only_roomy_cells() {
+        for height in [2, 4, 6, 18] {
+            for width in [2, 4, 6, 8] {
+                let bands = caret_bands(0, 0, width, height);
+                let radius = caret_radius(0, 0, width, height);
+                assert_eq!(radius, 2.min((width - 2) / 2).min((height - 2) / 2).max(0));
+                for (x0, y0, x1, y1) in bands {
+                    assert!(x0 >= 0 && y0 >= 0 && x1 <= width && y1 <= height);
+                    assert!(x1 >= x0 && y1 >= y0);
+                }
+                if radius == 0 {
+                    assert_eq!(bands[0], (0, 0, width, height));
+                    assert!(bands[1].0 == bands[1].2 && bands[2].0 == bands[2].2);
+                } else {
+                    assert_eq!(bands[1], (0, radius, width, height - radius));
+                }
+            }
+        }
     }
 }

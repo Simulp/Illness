@@ -451,10 +451,15 @@ impl VertexBuilder {
         let [red, green, blue, alpha] = color.to_srgba_unmultiplied();
         let fill_alpha = f32::from(alpha) / 255.0;
         let color = if opaque {
+            // Premultiplied like every other fill: the pipeline blends with
+            // `One`/`OneMinusSrcAlpha`, so straight RGB would add
+            // `(1 - fill_alpha) * dst` on top of the fill instead of replacing
+            // it. The caret still ignores the material alpha, so only the fill
+            // coverage is folded in.
             [
-                f32::from(red) / 255.0,
-                f32::from(green) / 255.0,
-                f32::from(blue) / 255.0,
+                f32::from(red) / 255.0 * fill_alpha,
+                f32::from(green) / 255.0 * fill_alpha,
+                f32::from(blue) / 255.0 * fill_alpha,
                 fill_alpha,
             ]
         } else {
@@ -480,28 +485,21 @@ impl VertexBuilder {
         }
     }
 
-    /// Emits a caret rectangle whose corners are rounded by `radius` physical
-    /// pixels. Three quads approximate the rounded shape: the middle band
-    /// spans the full width, and the top/bottom bands are inset on both sides.
+    /// Emits a caret rectangle whose corners are rounded by the shared
+    /// [`soft::caret_bands`] split, so the GPU and software paths cover the
+    /// same pixels. A cell too small to round becomes a plain rectangle.
     #[allow(clippy::too_many_arguments)]
-    fn push_rounded_rect(
+    fn push_caret_rect(
         &mut self,
         x0: i32,
         y0: i32,
         x1: i32,
         y1: i32,
-        radius: i32,
         color: Color32,
         layer: usize,
         opaque: bool,
     ) {
-        let radius = radius.min((x1 - x0) / 2).min((y1 - y0) / 2).max(0);
-        let bands = [
-            (x0 + radius, y0, x1 - radius, y0 + radius),
-            (x0, y0 + radius, x1, y1 - radius),
-            (x0 + radius, y1 - radius, x1 - radius, y1),
-        ];
-        for (bx0, by0, bx1, by1) in bands {
+        for (bx0, by0, bx1, by1) in soft::caret_bands(x0, y0, x1, y1) {
             self.push_rect(bx0, by0, bx1, by1, color, layer, opaque);
         }
     }
@@ -596,15 +594,9 @@ fn build_fills(
     if !spec.show_cursor || spec.cols == 0 || spec.rows == 0 {
         return;
     }
-    let mut col = snapshot.cursor.col.min(spec.cols - 1);
-    let row = snapshot.cursor.row.min(spec.rows - 1);
-    if col > 0
-        && snapshot
-            .cell(col, row)
-            .is_some_and(|cell| cell.flags.contains(CellFlags::WIDE_CHAR_SPACER))
-    {
-        col -= 1;
-    }
+    let Some((col, row)) = soft::cursor_cell(snapshot, spec.cols, spec.rows) else {
+        return;
+    };
     let wide = snapshot
         .cell(col, row)
         .is_some_and(|cell| cell.flags.contains(CellFlags::WIDE_CHAR));
@@ -618,11 +610,7 @@ fn build_fills(
     let caret = Color32::from_rgba_unmultiplied(red, green, blue, soft::CURSOR_COVERAGE);
     match snapshot.cursor.kind {
         CursorKind::Block => {
-            let radius = soft::CURSOR_RADIUS_PX
-                .min((cx1 - cx0) / 2)
-                .min((cy1 - cy0) / 2)
-                .max(0);
-            builder.push_rounded_rect(cx0, cy0, cx1, cy1, radius, caret, LAYER_FILLS, true);
+            builder.push_caret_rect(cx0, cy0, cx1, cy1, caret, LAYER_FILLS, true);
         }
         CursorKind::Beam => {
             let width = 2.min(cx1 - cx0).max(1);
@@ -651,9 +639,19 @@ fn build_vertices(
     }
     let origin = (spec.padding.max(0.0) * spec.ppp).round() as i32;
     let baseline = (metrics.baseline * spec.ppp).round() as i32;
+    let skip = if spec.show_cursor && snapshot.cursor.kind == CursorKind::Block {
+        soft::cursor_cell(snapshot, spec.cols, spec.rows)
+    } else {
+        None
+    };
 
     for row in 0..spec.rows {
         for col in 0..spec.cols {
+            if skip == Some((col, row)) {
+                // The caret pass inverts this cell; normal ink under it would
+                // show through the inset and the 92% fill.
+                continue;
+            }
             let Some(cell) = snapshot.cell(col, row) else {
                 continue;
             };
@@ -697,36 +695,26 @@ fn build_vertices(
         && snapshot.cursor.kind == CursorKind::Block
         && spec.cols > 0
         && spec.rows > 0
+        && let Some((col, row)) = soft::cursor_cell(snapshot, spec.cols, spec.rows)
+        && let Some(cell) = snapshot.cell(col, row)
+        && !cell.flags.intersects(
+            CellFlags::HIDDEN | CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER,
+        )
+        && cell.ch != ' '
     {
-        let mut col = snapshot.cursor.col.min(spec.cols - 1);
-        let row = snapshot.cursor.row.min(spec.rows - 1);
-        if col > 0
-            && snapshot
-                .cell(col, row)
-                .is_some_and(|cell| cell.flags.contains(CellFlags::WIDE_CHAR_SPACER))
-        {
-            col -= 1;
-        }
-        if let Some(cell) = snapshot.cell(col, row)
-            && !cell.flags.intersects(
-                CellFlags::HIDDEN
-                    | CellFlags::WIDE_CHAR_SPACER
-                    | CellFlags::LEADING_WIDE_CHAR_SPACER,
-            )
-            && cell.ch != ' '
-        {
-            let fg = design::color(spec.theme.bg);
-            let style = glyph_style(cell.flags);
-            let cell_x = origin + col as i32 * cell_width;
-            let cell_y = origin + row as i32 * cell_height;
+        let fg = design::color(spec.theme.bg);
+        let style = glyph_style(cell.flags);
+        // The fill is inset; the inverted glyph stays at the cell origin so a
+        // blink never shifts it by a pixel.
+        let cell_x = origin + col as i32 * cell_width;
+        let cell_y = origin + row as i32 * cell_height;
+        push_glyph(
+            builder, cache, atlas, cell.ch, style, cell_x, cell_y, baseline, fg,
+        );
+        for &mark in snapshot.zero_width(cell) {
             push_glyph(
-                builder, cache, atlas, cell.ch, style, cell_x, cell_y, baseline, fg,
+                builder, cache, atlas, mark, style, cell_x, cell_y, baseline, fg,
             );
-            for &mark in snapshot.zero_width(cell) {
-                push_glyph(
-                    builder, cache, atlas, mark, style, cell_x, cell_y, baseline, fg,
-                );
-            }
         }
     }
 }
@@ -1428,8 +1416,11 @@ mod tests {
             "cursor fill alpha must keep caret coverage"
         );
         assert!(
-            (read(&layers[LAYER_FILLS], 6, 16) - 0xe5 as f32 / 255.0).abs() < 1e-6,
-            "cursor fill RGB must stay at full colour"
+            (read(&layers[LAYER_FILLS], 6, 16)
+                - 0xe5 as f32 / 255.0 * f32::from(soft::CURSOR_COVERAGE) / 255.0)
+                .abs()
+                < 1e-6,
+            "cursor fill RGB must be premultiplied by the caret coverage"
         );
     }
 
@@ -1744,7 +1735,10 @@ mod tests {
             counts[LAYER_FILLS], 30,
             "selection, search, and rounded block cursor fills should be solid quads"
         );
-        assert_eq!(counts[LAYER_MASK], 18);
+        assert_eq!(
+            counts[LAYER_MASK], 12,
+            "the caret cell skips its normal glyph"
+        );
         assert_eq!(counts[LAYER_CURSOR], 0);
         assert_eq!(
             vertices.len(),
@@ -1804,7 +1798,7 @@ mod tests {
         snapshot.cursor.row = 0;
 
         let (vertices, mask, _) = test_vertices(&mut atlas, &snapshot, &spec);
-        assert_eq!(mask, 12);
+        assert_eq!(mask, 6, "only the inverted caret glyph remains");
         let bg = design::color(theme.bg);
         let color = [
             f32::from(bg.r()) / 255.0,
@@ -1821,6 +1815,90 @@ mod tests {
             f32::from_le_bytes(vertices[last + 28..last + 32].try_into().expect("a")),
         ];
         assert_eq!(first_color, color);
+    }
+
+    /// The solid pipeline blends with `One`/`OneMinusSrcAlpha`, so an opaque
+    /// caret's RGB must already be premultiplied by its fill coverage.
+    #[test]
+    fn caret_fill_vertex_is_premultiplied_by_its_coverage() {
+        let mut builder = VertexBuilder::new([32, 32], 185, std::array::from_fn(|_| Vec::new()));
+        let caret = Color32::from_rgba_unmultiplied(0xe5, 0x53, 0x4b, soft::CURSOR_COVERAGE);
+        builder.push_rect(0, 0, 8, 8, caret, LAYER_FILLS, true);
+        let (_, layers) = builder.finish();
+
+        let read = |offset: usize| {
+            let vertex = &layers[LAYER_FILLS][..VERTEX_SIZE];
+            f32::from_le_bytes(vertex[offset..offset + 4].try_into().expect("float"))
+        };
+        let fill = f32::from(soft::CURSOR_COVERAGE) / 255.0;
+        assert!((read(28) - fill).abs() < 1e-6, "caret alpha changed");
+        assert!(
+            (read(16) - 0xe5 as f32 / 255.0 * fill).abs() < 0.01,
+            "caret red must be premultiplied by the fill alpha"
+        );
+        assert!(
+            (read(20) - 0x53 as f32 / 255.0 * fill).abs() < 0.01,
+            "caret green must be premultiplied by the fill alpha"
+        );
+    }
+
+    /// Every GPU caret quad must cover exactly the shared soft/painter bands,
+    /// including the plain-rectangle fallback on cells too small to round.
+    #[test]
+    fn caret_quads_match_shared_bands_for_small_cells() {
+        for ppp in [1.0f32, 1.25, 1.5, 2.0] {
+            for width_px in [2, 4, 6, 8] {
+                let height = (18.0 * ppp).round() as i32;
+                let surface = [64u32, 64u32];
+                let mut builder =
+                    VertexBuilder::new(surface, 255, std::array::from_fn(|_| Vec::new()));
+                let caret =
+                    Color32::from_rgba_unmultiplied(0xe5, 0x53, 0x4b, soft::CURSOR_COVERAGE);
+                builder.push_caret_rect(0, 0, width_px, height, caret, LAYER_FILLS, true);
+                let (_, layers) = builder.finish();
+
+                let emitted: Vec<(i32, i32, i32, i32)> = layers[LAYER_FILLS]
+                    .as_chunks::<VERTEX_SIZE>()
+                    .0
+                    .chunks(6)
+                    .map(|quad| {
+                        let coordinate = |vertex: &[u8], offset: usize, axis: usize| {
+                            let value = f32::from_le_bytes(
+                                vertex[offset..offset + 4].try_into().expect("f"),
+                            );
+                            let fraction = if axis == 0 {
+                                (value + 1.0) / 2.0
+                            } else {
+                                (1.0 - value) / 2.0
+                            };
+                            (fraction * surface[axis] as f32).round() as i32
+                        };
+                        (
+                            coordinate(&quad[0], 0, 0),
+                            coordinate(&quad[0], 4, 1),
+                            coordinate(&quad[2], 0, 0),
+                            coordinate(&quad[2], 4, 1),
+                        )
+                    })
+                    .collect();
+
+                let expected: Vec<(i32, i32, i32, i32)> = soft::caret_bands(0, 0, width_px, height)
+                    .into_iter()
+                    .filter(|(x0, y0, x1, y1)| x1 > x0 && y1 > y0)
+                    .collect();
+                assert_eq!(
+                    emitted, expected,
+                    "ppp {ppp}, {width_px}px cell: GPU caret bands differ"
+                );
+                if width_px == 2 {
+                    assert_eq!(
+                        emitted,
+                        vec![(0, 0, 2, height)],
+                        "tiny cells must stay square and whole"
+                    );
+                }
+            }
+        }
     }
 
     /// True when Windows' color emoji font is installed.
