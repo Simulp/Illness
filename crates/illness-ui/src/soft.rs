@@ -769,10 +769,10 @@ pub(crate) fn caret_bands(x0: i32, y0: i32, x1: i32, y1: i32) -> [(i32, i32, i32
     ]
 }
 
-/// Intermediate surface: straight sRGB plus an ink coverage byte in the alpha
-/// channel. Background pixels start at zero ink and are premultiplied by the
-/// material alpha at the end; text, decorations and the cursor mark their
-/// pixels as ink so they stay fully opaque over the translucent backdrop.
+/// Intermediate surface: straight sRGB plus a coverage byte in the alpha
+/// channel. Background pixels start at zero coverage and are premultiplied by
+/// the material alpha at the end; text, decorations and the cursor carry their
+/// own coverage, so both glyph edges and full ink survive that pass.
 struct Surface {
     width: usize,
     height: usize,
@@ -928,9 +928,13 @@ impl Surface {
                 let inverse = 255 - alpha;
                 let destination = destination_row + pixel_x * 4;
                 for channel in 0..3 {
+                    // Colour glyph tiles arrive premultiplied. The buffer is
+                    // straight sRGB, so un-premultiply first; otherwise the
+                    // material pass would apply this pixel's coverage twice.
                     let source_channel = u32::from(glyph.data[source + channel]);
+                    let straight = (source_channel * 255 / alpha).min(255);
                     let destination_channel = u32::from(self.rgba[destination + channel]);
-                    let blended = source_channel + (destination_channel * inverse + 127) / 255;
+                    let blended = (straight * alpha + destination_channel * inverse + 127) / 255;
                     self.rgba[destination + channel] = blended.min(255) as u8;
                 }
                 self.rgba[destination + 3] = self.rgba[destination + 3].max(alpha as u8);
@@ -1264,6 +1268,52 @@ mod tests {
                 surface.rgba[4 + channel],
                 128,
                 "channel {channel} blended differently"
+            );
+        }
+    }
+
+    /// A colour glyph edge must land on the same straight-colour composite as
+    /// the mask path for the same coverage. Otherwise the material pass would
+    /// apply the pixel's coverage twice and leave a dark fringe under Mica.
+    #[test]
+    fn color_glyph_edge_keeps_straight_colour_under_mica() {
+        // Premultiplied red at edge coverage 200, i.e. straight (255, 0, 0).
+        let color = SoftGlyph {
+            width: 1,
+            height: 1,
+            left: 0,
+            top: 0,
+            data: vec![200, 0, 0, 200],
+            color: true,
+        };
+        let mut surface = Surface::new(1, 1, [0, 0, 0], false);
+        surface.blend_rgba(0, 0, &color);
+        let material = design::material_alpha(Material::Mica);
+        let pixel = surface.finish(material).pixels[0];
+
+        // Straight-colour expectation: the same coverage through the mask path.
+        let mask = SoftGlyph {
+            width: 1,
+            height: 1,
+            left: 0,
+            top: 0,
+            data: vec![200],
+            color: false,
+        };
+        let mut reference = Surface::new(1, 1, [0, 0, 0], false);
+        reference.blend_mask(0, 0, &mask, [255, 0, 0]);
+        let expected = reference.finish(material).pixels[0];
+
+        assert_eq!(pixel.a(), expected.a(), "edge alpha differs");
+        for (got, want) in [
+            (pixel.r(), expected.r()),
+            (pixel.g(), expected.g()),
+            (pixel.b(), expected.b()),
+        ] {
+            assert!(
+                got.abs_diff(want) <= 1,
+                "colour glyph edge {got} is not the straight composite {want}; \
+                 a double-weighted alpha would darken it further"
             );
         }
     }
