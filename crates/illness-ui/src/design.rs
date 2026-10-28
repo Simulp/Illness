@@ -48,6 +48,54 @@ pub fn snapped_mono_font(ui: &egui::Ui, size: f32) -> FontId {
     ui_mono_font(size, ui.ctx().pixels_per_point())
 }
 
+/// A [`egui::TextFormat`] for a single line that pins the row to the font's own
+/// line height.
+///
+/// Without an explicit `line_height` epaint recomputes the row from whatever
+/// faces happened to serve the glyphs, so a row that mixes Latin with a
+/// fallback drifts vertically between frames. Pinning it keeps single-line
+/// chrome (tabs, captions, list rows) on a stable baseline.
+pub fn single_line_format(
+    ui: &egui::Ui,
+    font: egui::FontId,
+    color: egui::Color32,
+) -> egui::TextFormat {
+    let line_height = ui.ctx().fonts_mut(|fonts| fonts.row_height(&font));
+    egui::TextFormat {
+        line_height: Some(line_height),
+        ..egui::TextFormat::simple(font, color)
+    }
+}
+
+/// Distance from the middle of `font`'s line box to the middle of a capital
+/// `"H"` in the same font.
+///
+/// egui centres text in the line box, but faces with asymmetric metrics (a
+/// large descender or line gap) put the cap centre off the box centre, so
+/// vertically centred labels look low. Add this offset to the text position to
+/// centre on cap height instead:
+///
+/// ```ignore
+/// let y = rect.center().y + design::cap_center_offset(ui, &font);
+/// ```
+///
+/// Returns `0.0` when the glyph has no renderable bounds.
+pub fn cap_center_offset(ui: &egui::Ui, font: &egui::FontId) -> f32 {
+    let color = ui.visuals().text_color();
+    let galley = ui
+        .painter()
+        .layout_no_wrap("H".to_owned(), font.clone(), color);
+    let Some(row) = galley.rows.first() else {
+        return 0.0;
+    };
+    let bounds = row.visuals.mesh_bounds;
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return 0.0;
+    }
+    let line_middle = row.pos.y + row.size.y * 0.5;
+    line_middle - bounds.center().y
+}
+
 /// Semibold UI text at `size` logical points.
 ///
 /// Uses the named [`FAMILY_UI_SEMIBOLD`] family, which `fonts::install`
@@ -371,10 +419,18 @@ pub fn install(ctx: &egui::Context, theme: &Theme, material: Material, ppp: f32)
 
     visuals.dark_mode = !theme.is_light();
     visuals.text_options.font_hinting = true;
-    // UI text only: subpixel positioning keeps glyph advances continuous so
-    // spacing stays even. The terminal grid renders through its own glyph
-    // atlas and is unaffected by this option.
-    visuals.text_options.subpixel_binning = true;
+    // Hinting snaps glyph advances to the pixel grid, so subpixel binning has
+    // nothing left to correct: it only costs atlas space and blurs the glyphs.
+    // UI text therefore uses hinted, whole-pixel positioning. The terminal grid
+    // renders through its own glyph atlas and is unaffected by this option.
+    visuals.text_options.subpixel_binning = false;
+    // Text origins need no manual snapping: epaint rounds every text shape's
+    // origin to whole physical pixels via `TessellationOptions::round_text_to_pixels`
+    // (on by default in egui 0.37). Keep that invariant instead of moving shapes.
+    debug_assert!(
+        ctx.tessellation_options(|options| options.round_text_to_pixels),
+        "UI text relies on epaint rounding text origins to physical pixels"
+    );
     visuals.override_text_color = Some(tokens.text);
     visuals.panel_fill = if material == Material::Solid {
         tokens.bg
@@ -612,15 +668,47 @@ mod tests {
     }
 
     #[test]
-    fn install_enables_ui_subpixel_binning() {
+    fn install_disables_ui_subpixel_binning() {
         let ctx = egui::Context::default();
         install(&ctx, Theme::by_name("illness-dark"), Material::Solid, 1.25);
         let options = ctx.global_style().visuals.text_options;
         assert!(
-            options.subpixel_binning,
-            "UI text needs subpixel positioning"
+            !options.subpixel_binning,
+            "hinted UI text must not also be subpixel-binned"
         );
         assert!(options.font_hinting, "UI text keeps hinting");
+        assert!(
+            ctx.tessellation_options(|options| options.round_text_to_pixels),
+            "our style must keep epaint's text-origin rounding enabled"
+        );
+    }
+
+    #[test]
+    fn single_line_format_pins_the_font_row_height() {
+        let ctx = egui::Context::default();
+        let mut probed = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let font = snapped_font(ui, 14.0);
+                let format = single_line_format(ui, font.clone(), Color32::WHITE);
+                let row_height = ui.ctx().fonts_mut(|fonts| fonts.row_height(&font));
+                let cap_offset = cap_center_offset(ui, &font);
+                probed = Some((format.line_height, row_height, cap_offset));
+            });
+        });
+        output.textures_delta.clear();
+        let (line_height, row_height, cap_offset) = probed.expect("ui ran");
+        let line_height = line_height.expect("single-line format sets line_height");
+        assert!(line_height > 0.0);
+        assert!((line_height - row_height).abs() < 1e-3);
+        assert!(
+            cap_offset.is_finite(),
+            "cap offset must be finite, got {cap_offset}"
+        );
+        assert!(
+            cap_offset.abs() < row_height * 0.5,
+            "cap offset {cap_offset} should be smaller than half a row ({row_height})"
+        );
     }
 
     #[test]

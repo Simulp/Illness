@@ -1,7 +1,7 @@
 use egui::{
     Align, Color32, CornerRadius, FontId, Id, Key, LayerId, Layout, Modifiers, Order,
     PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, ViewportCommand,
-    text::{LayoutJob, TextFormat},
+    text::LayoutJob,
 };
 use illness_core::{Material, Profile, Rgb};
 
@@ -355,6 +355,7 @@ pub fn show(
             tokens.text_dim
         };
         paint_ellipsized(
+            &ui,
             &tabs_painter,
             &tab.title,
             Rect::from_min_max(
@@ -548,6 +549,7 @@ pub fn show(
             ),
         );
         paint_ellipsized(
+            &ui,
             &ghost_painter,
             tabs.get(drag.index).map_or("", |tab| tab.title.as_str()),
             Rect::from_min_max(
@@ -1254,6 +1256,7 @@ fn caption_rects(right: f32, top: f32, width: f32, height: f32) -> [Rect; 3] {
 }
 
 fn paint_ellipsized(
+    ui: &Ui,
     painter: &egui::Painter,
     text: &str,
     rect: Rect,
@@ -1265,18 +1268,15 @@ fn paint_ellipsized(
     }
     let mut job = LayoutJob::single_section(
         layout_text(text).to_owned(),
-        TextFormat::simple(font_id, color),
+        design::single_line_format(ui, font_id.clone(), color),
     );
     job.break_on_newline = false;
     job.wrap.max_width = rect.width();
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     let galley = painter.fonts_mut(|fonts| fonts.layout_job(job));
-    painter.galley(
-        Pos2::new(rect.left(), rect.center().y - galley.size().y * 0.5),
-        galley,
-        color,
-    );
+    let y = rect.center().y + design::cap_center_offset(ui, &font_id) - galley.size().y * 0.5;
+    painter.galley(Pos2::new(rect.left(), y), galley, color);
 }
 
 fn paint_edge_fade(painter: &egui::Painter, rect: Rect, color: Color32, from_left: bool) {
@@ -1368,6 +1368,7 @@ fn menu_item(
         Pos2::new(label_right.max(rect.left() + 39.0), rect.bottom()),
     );
     paint_ellipsized(
+        ui,
         &painter,
         label,
         label_rect,
@@ -2447,5 +2448,35 @@ mod tests {
                 egui::FontFamily::Name(crate::fonts::FAMILY_UI_SEMIBOLD.into()),
             )
         );
+    }
+
+    #[test]
+    fn painted_tab_title_uses_the_font_row_height() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 80.0))),
+            ..Default::default()
+        };
+        let font = FontId::proportional(12.5);
+        let mut output = ctx.run_ui(input, |ui| {
+            paint_ellipsized(
+                ui,
+                ui.painter(),
+                "illness tab",
+                Rect::from_min_size(Pos2::new(4.0, 8.0), Vec2::new(160.0, 24.0)),
+                font.clone(),
+                Color32::WHITE,
+            );
+        });
+        let row_height = ctx.fonts_mut(|fonts| fonts.row_height(&font));
+        let painted_height = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.size().y),
+                _ => None,
+            });
+        output.textures_delta.clear();
+        assert_eq!(painted_height, Some(row_height));
     }
 }

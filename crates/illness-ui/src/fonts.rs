@@ -54,6 +54,65 @@ fn semibold_tweak() -> FontTweak {
     }
 }
 
+/// Vertical metrics of one face, normalised to em units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FaceMetrics {
+    ascent: f32,
+    descent: f32,
+    line_gap: f32,
+}
+
+impl FaceMetrics {
+    /// Total distance between two consecutive baselines, in em units.
+    fn height(self) -> f32 {
+        self.ascent + self.descent + self.line_gap
+    }
+}
+
+/// Reads a face's vertical metrics with `swash`, or `None` if unreadable.
+fn read_metrics(data: &[u8], index: u32) -> Option<FaceMetrics> {
+    let font = swash::FontRef::from_index(data, index as usize)?;
+    let metrics = font.metrics(&[]);
+    let em = f32::from(metrics.units_per_em);
+    if em <= 0.0 {
+        return None;
+    }
+    Some(FaceMetrics {
+        ascent: metrics.ascent / em,
+        descent: metrics.descent / em,
+        line_gap: metrics.leading / em,
+    })
+}
+
+/// `y_offset_factor` that puts `face`'s baseline on `primary`'s baseline.
+///
+/// egui places a fallback face's row at
+/// `face.ascent + 0.5 * (primary.height - face.height)`, so a face whose
+/// ascent or line gap differs from the primary rides high or low. The
+/// correction is that placement minus the primary ascent, divided by the em
+/// size (already done by [`FaceMetrics`]) and clamped so one bad face cannot
+/// throw a row off.
+fn baseline_offset_factor(primary: FaceMetrics, face: FaceMetrics) -> f32 {
+    let offset = primary.ascent - face.ascent - 0.5 * (primary.height() - face.height());
+    offset.clamp(-0.5, 0.5)
+}
+
+/// Applies a baseline-alignment tweak to `font` when both metric sets are
+/// readable. Unreadable faces keep egui's default placement.
+fn align_baseline(
+    font: FontData,
+    data: &[u8],
+    index: u32,
+    primary: Option<FaceMetrics>,
+) -> FontData {
+    let (Some(primary), Some(face)) = (primary, read_metrics(data, index)) else {
+        return font;
+    };
+    let mut tweak = font.tweak.clone();
+    tweak.y_offset_factor = baseline_offset_factor(primary, face);
+    font.tweak(tweak)
+}
+
 /// Register bundled UI and terminal fonts.
 ///
 /// The system UI face (Segoe UI Variable Text, then Segoe UI) becomes the
@@ -75,59 +134,89 @@ pub fn install(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
     ctx.all_styles_mut(|style| {
         style.visuals.text_options.font_hinting = true;
-        // UI text is laid out at logical sizes: subpixel positioning keeps the
-        // per-glyph x offsets continuous, so advances are not rounded while the
-        // glyph bitmaps stay on whole pixels. The terminal grid does not use
-        // egui text; it renders through `GlyphAtlas` and keeps its own settings.
-        style.visuals.text_options.subpixel_binning = true;
+        // Hinting snaps advances to the pixel grid, so subpixel binning cannot
+        // correct spacing and only adds atlas entries and blur. UI text is
+        // hinted at whole-pixel positions. The terminal grid does not use egui
+        // text; it renders through `GlyphAtlas` and keeps its own settings.
+        style.visuals.text_options.subpixel_binning = false;
     });
+    // No manual origin snapping is needed: epaint rounds every text shape's
+    // origin to whole physical pixels (`TessellationOptions::round_text_to_pixels`,
+    // default true in egui 0.37). Our style must leave that option alone.
+    debug_assert!(
+        ctx.tessellation_options(|options| options.round_text_to_pixels),
+        "UI text relies on epaint rounding text origins to physical pixels"
+    );
     ctx.data_mut(|data| data.insert_temp(egui::Id::unique(INSTALLED_ID), true));
 }
 
 /// Builds the full font definition set, including the named styled families.
 fn build_font_definitions() -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
-    fonts
-        .font_data
-        .insert(INTER_KEY.to_owned(), Arc::new(FontData::from_static(INTER)));
+    let ui = load_system_ui_font();
+    let primary = primary_metrics(ui.as_ref());
+
+    fonts.font_data.insert(
+        INTER_KEY.to_owned(),
+        Arc::new(align_baseline(
+            FontData::from_static(INTER),
+            INTER,
+            0,
+            primary,
+        )),
+    );
     fonts.font_data.insert(
         CASCADIA_KEY.to_owned(),
         Arc::new(FontData::from_static(CASCADIA_MONO)),
     );
     fonts.font_data.insert(
         INTER_ITALIC_KEY.to_owned(),
-        Arc::new(FontData::from_static(INTER_ITALIC)),
+        Arc::new(align_baseline(
+            FontData::from_static(INTER_ITALIC),
+            INTER_ITALIC,
+            0,
+            primary,
+        )),
     );
     fonts.font_data.insert(
         INTER_BOLD_KEY.to_owned(),
-        Arc::new(FontData::from_static(INTER).tweak(bold_tweak())),
+        Arc::new(align_baseline(
+            FontData::from_static(INTER).tweak(bold_tweak()),
+            INTER,
+            0,
+            primary,
+        )),
     );
     fonts.font_data.insert(
         INTER_SEMIBOLD_KEY.to_owned(),
-        Arc::new(FontData::from_static(INTER).tweak(semibold_tweak())),
+        Arc::new(align_baseline(
+            FontData::from_static(INTER).tweak(semibold_tweak()),
+            INTER,
+            0,
+            primary,
+        )),
     );
 
     // A real bold face wins; a variable face with a `wght` axis is asked for
     // weight 700 directly; otherwise the Inter bold definition stays in place.
-    let ui = load_system_ui_font();
     let ui_bold = ui.as_ref().and_then(|font| match &font.bold {
-        Some(face) => Some(face_font_data(face, None)),
+        Some(face) => Some(face_font_data(face, None, primary)),
         None if has_weight_axis(&font.regular) => {
-            Some(face_font_data(&font.regular, Some(bold_tweak())))
+            Some(face_font_data(&font.regular, Some(bold_tweak()), primary))
         }
         None => None,
     });
     let ui_italic = ui
         .as_ref()
         .and_then(|font| font.italic.as_ref())
-        .map(|face| face_font_data(face, None));
-    let ui_semibold = ui.as_ref().and_then(semibold_face);
+        .map(|face| face_font_data(face, None, primary));
+    let ui_semibold = ui.as_ref().and_then(|font| semibold_face(font, primary));
 
     if let Some(font) = &ui {
         log::info!("using system UI font {}", font.family);
         fonts.font_data.insert(
             UI_REGULAR_KEY.to_owned(),
-            Arc::new(face_font_data(&font.regular, None)),
+            Arc::new(face_font_data(&font.regular, None, primary)),
         );
     }
     if let Some(data) = ui_bold {
@@ -309,22 +398,36 @@ fn load_system_ui_font() -> Option<SystemUiFont> {
 /// A static face has no axis to bend, so synthesising a weight would just
 /// re-use the regular outlines: return `None` and let the bundled Inter
 /// semibold definition (a real 600 instance) stand instead.
-fn semibold_face(font: &SystemUiFont) -> Option<FontData> {
+fn semibold_face(font: &SystemUiFont, primary: Option<FaceMetrics>) -> Option<FontData> {
     if let Some(face) = load_semibold_face(database(), &font.family) {
-        return Some(face_font_data(&face, None));
+        return Some(face_font_data(&face, None, primary));
     }
-    has_weight_axis(&font.regular).then(|| face_font_data(&font.regular, Some(semibold_tweak())))
+    has_weight_axis(&font.regular)
+        .then(|| face_font_data(&font.regular, Some(semibold_tweak()), primary))
+}
+
+/// The primary UI face's metrics, used as the baseline every fallback aligns to.
+fn primary_metrics(ui: Option<&SystemUiFont>) -> Option<FaceMetrics> {
+    match ui {
+        Some(font) => read_metrics(&font.regular.data, font.regular.index),
+        None => read_metrics(INTER, 0),
+    }
 }
 
 /// Wraps system face bytes for egui, keeping the file index and any variation
 /// coordinates so a variable face can stand in for bold.
-fn face_font_data(face: &FontFace, tweak: Option<FontTweak>) -> FontData {
+fn face_font_data(
+    face: &FontFace,
+    tweak: Option<FontTweak>,
+    primary: Option<FaceMetrics>,
+) -> FontData {
     let mut font = FontData::from_owned((*face.data).clone());
     font.index = face.index;
-    match tweak {
+    let font = match tweak {
         Some(tweak) => font.tweak(tweak),
         None => font,
-    }
+    };
+    align_baseline(font, &face.data, face.index, primary)
 }
 
 /// Whether the face exposes a `wght` variation axis.
@@ -646,11 +749,86 @@ mod tests {
         let ctx = egui::Context::default();
         install(&ctx);
         let options = ctx.global_style().visuals.text_options;
-        assert!(options.font_hinting);
+        assert!(options.font_hinting, "UI text keeps hinting");
         assert!(
-            options.subpixel_binning,
-            "UI text uses subpixel positioning; the terminal grid has its own atlas"
+            !options.subpixel_binning,
+            "hinting already grid-fits advances; binning only blurs UI text"
         );
+        assert!(
+            ctx.tessellation_options(|options| options.round_text_to_pixels),
+            "text origins are rounded by epaint; our style must not flip this"
+        );
+    }
+
+    #[test]
+    fn identical_metrics_need_no_baseline_offset() {
+        let metrics = FaceMetrics {
+            ascent: 0.8,
+            descent: 0.2,
+            line_gap: 0.1,
+        };
+        assert_eq!(baseline_offset_factor(metrics, metrics), 0.0);
+    }
+
+    #[test]
+    fn fallback_with_a_large_line_gap_shifts_onto_the_primary_baseline() {
+        // A fallback whose ascent and line gap dwarf the primary's is placed
+        // with its baseline below the Latin baseline; the negative factor
+        // lifts it back onto the primary baseline.
+        let primary = FaceMetrics {
+            ascent: 0.8,
+            descent: 0.2,
+            line_gap: 0.0,
+        };
+        let face = FaceMetrics {
+            ascent: 2.2,
+            descent: 0.2,
+            line_gap: 1.0,
+        };
+        let offset = baseline_offset_factor(primary, face);
+        assert!(
+            offset < 0.0,
+            "a fallback with a large line gap must shift up, got {offset}"
+        );
+    }
+
+    #[test]
+    fn baseline_offset_is_clamped() {
+        let primary = FaceMetrics {
+            ascent: 0.8,
+            descent: 0.2,
+            line_gap: 0.0,
+        };
+        let huge = FaceMetrics {
+            ascent: 4.0,
+            descent: 4.0,
+            line_gap: 4.0,
+        };
+        assert_eq!(baseline_offset_factor(primary, huge), 0.5);
+        assert_eq!(baseline_offset_factor(huge, primary), -0.5);
+    }
+
+    #[test]
+    fn registered_faces_carry_a_bounded_baseline_offset() {
+        let fonts = build_font_definitions();
+        let primary = primary_metrics(load_system_ui_font().as_ref());
+        for key in [
+            INTER_KEY,
+            INTER_ITALIC_KEY,
+            INTER_BOLD_KEY,
+            INTER_SEMIBOLD_KEY,
+        ] {
+            let font = &fonts.font_data[key];
+            assert!(font.tweak.y_offset_factor.is_finite(), "{key}");
+            assert!(
+                font.tweak.y_offset_factor.abs() <= 0.5,
+                "{key} offset {} escaped the clamp",
+                font.tweak.y_offset_factor
+            );
+        }
+        if let Some(primary) = primary {
+            assert!(primary.height() > 0.0, "primary metrics must be positive");
+        }
     }
 
     #[test]
@@ -680,7 +858,7 @@ mod tests {
         // of a system UI family (a static face has no `wght` axis to reweight).
         let has_system_semibold = load_system_ui_font()
             .as_ref()
-            .and_then(semibold_face)
+            .and_then(|font| semibold_face(font, None))
             .is_some();
         let expected = semibold_primary(has_system_semibold);
         assert_eq!(family.first().map(String::as_str), Some(expected));
@@ -743,7 +921,7 @@ mod tests {
             italic: None,
         };
         assert!(
-            semibold_face(&font).is_none(),
+            semibold_face(&font, None).is_none(),
             "a static face must fall back to bundled Inter at wght 600"
         );
     }

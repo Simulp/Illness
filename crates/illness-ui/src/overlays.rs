@@ -776,15 +776,49 @@ fn entry_progress(ctx: &Context, state: &OverlayState) -> (f32, f32) {
     (eased, (1.0 - eased) * 8.0)
 }
 
+/// Lay out one line of UI text with the font's row height pinned.
+fn single_line_galley(
+    ui: &Ui,
+    painter: &egui::Painter,
+    text: impl Into<String>,
+    font: &FontId,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::single_section(
+        text.into(),
+        design::single_line_format(ui, font.clone(), color),
+    );
+    job.break_on_newline = false;
+    painter.fonts_mut(|fonts| fonts.layout_job(job))
+}
+
+/// Paint one line of UI text left-aligned at `left`, centred on `center_y` at
+/// cap height rather than at the middle of the line box.
+fn paint_single_line(
+    ui: &Ui,
+    painter: &egui::Painter,
+    left: f32,
+    center_y: f32,
+    text: impl Into<String>,
+    font: FontId,
+    color: Color32,
+) {
+    let galley = single_line_galley(ui, painter, text, &font, color);
+    let y = center_y + design::cap_center_offset(ui, &font) - galley.size().y * 0.5;
+    painter.galley(Pos2::new(left, y), galley, color);
+}
+
 fn palette_footer_hint(ui: &mut Ui, tokens: &Tokens, key: &str, label: &str) {
     let font = design::snapped_font(ui, 10.5);
     let label_font = design::snapped_font(ui, 11.0);
-    let key_galley = ui
-        .painter()
-        .layout_no_wrap(key.to_owned(), font.clone(), tokens.text_dim);
-    let label_galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), label_font, tokens.text_dim);
+    let key_galley = single_line_galley(ui, ui.painter(), key.to_owned(), &font, tokens.text_dim);
+    let label_galley = single_line_galley(
+        ui,
+        ui.painter(),
+        label.to_owned(),
+        &label_font,
+        tokens.text_dim,
+    );
     let badge_size = key_galley.size() + Vec2::new(10.0, 4.0);
     let total = Vec2::new(
         badge_size.x + 6.0 + label_galley.size().x,
@@ -804,14 +838,19 @@ fn palette_footer_hint(ui: &mut Ui, tokens: &Tokens, key: &str, label: &str) {
         StrokeKind::Inside,
     );
     ui.painter().galley(
-        badge_rect.center() - key_galley.size() * 0.5,
+        Pos2::new(
+            badge_rect.center().x - key_galley.size().x * 0.5,
+            badge_rect.center().y + design::cap_center_offset(ui, &font)
+                - key_galley.size().y * 0.5,
+        ),
         key_galley,
         tokens.text_dim,
     );
     ui.painter().galley(
         Pos2::new(
             badge_rect.right() + 6.0,
-            rect.center().y - label_galley.size().y * 0.5,
+            rect.center().y + design::cap_center_offset(ui, &label_font)
+                - label_galley.size().y * 0.5,
         ),
         label_galley,
         tokens.text_dim,
@@ -886,9 +925,11 @@ fn menu_row(
     );
 
     // Centered label
-    content.text(
-        Pos2::new(rect.left() + 46.0, rect.center().y),
-        Align2::LEFT_CENTER,
+    paint_single_line(
+        ui,
+        &content,
+        rect.left() + 46.0,
+        rect.center().y,
         label,
         design::snapped_font(ui, tokens.font_body),
         tokens.text,
@@ -899,7 +940,7 @@ fn menu_row(
     if !hint.is_empty() {
         let hint = elide_path(hint, 44);
         let font = design::snapped_font(ui, 10.5);
-        let galley = content.layout_no_wrap(hint, font.clone(), tokens.text_dim);
+        let galley = single_line_galley(ui, &content, hint, &font, tokens.text_dim);
         let badge_size = galley.size() + Vec2::new(10.0, 4.0);
         let badge_rect = Rect::from_center_size(
             Pos2::new(rect.right() - badge_size.x * 0.5 - 10.0, rect.center().y),
@@ -914,7 +955,11 @@ fn menu_row(
             StrokeKind::Inside,
         );
         content.galley(
-            badge_rect.center() - galley.size() * 0.5,
+            Pos2::new(
+                badge_rect.center().x - galley.size().x * 0.5,
+                badge_rect.center().y + design::cap_center_offset(ui, &font)
+                    - galley.size().y * 0.5,
+            ),
             galley,
             tokens.text_dim,
         );
@@ -2796,27 +2841,33 @@ fn setting_card<R>(
     let text_right = (rect.right() - controls_width - 8.0).max(text_left);
 
     if let Some(desc) = description {
-        let title_pos = Pos2::new(text_left, rect.center().y - 10.0);
-        let desc_pos = Pos2::new(text_left, rect.center().y + 10.0);
+        let title_y = rect.center().y - 10.0;
+        let desc_y = rect.center().y + 10.0;
 
-        ui.painter().text(
-            title_pos,
-            Align2::LEFT_CENTER,
+        paint_single_line(
+            ui,
+            ui.painter(),
+            text_left,
+            title_y,
             title,
             semibold_font(ui, tokens.font_body),
             tokens.text,
         );
-        ui.painter().text(
-            desc_pos,
-            Align2::LEFT_CENTER,
+        paint_single_line(
+            ui,
+            ui.painter(),
+            text_left,
+            desc_y,
             desc,
             design::snapped_font(ui, tokens.font_small),
             tokens.text_dim,
         );
     } else {
-        ui.painter().text(
-            Pos2::new(text_left, rect.center().y),
-            Align2::LEFT_CENTER,
+        paint_single_line(
+            ui,
+            ui.painter(),
+            text_left,
+            rect.center().y,
             title,
             semibold_font(ui, tokens.font_body),
             tokens.text,
@@ -3071,16 +3122,21 @@ fn segmented_cursor_widget(
                 .rect_filled(opt_rect.shrink(2.0), tokens.radius_sm - 1.0, tokens.hover);
         }
 
-        ui.painter().text(
-            opt_rect.center(),
-            Align2::CENTER_CENTER,
-            *label,
-            design::snapped_font(ui, tokens.font_small),
-            if selected {
-                tokens.text
-            } else {
-                tokens.text_dim
-            },
+        let label_font = design::snapped_font(ui, tokens.font_small);
+        let label_color = if selected {
+            tokens.text
+        } else {
+            tokens.text_dim
+        };
+        let galley = single_line_galley(ui, ui.painter(), *label, &label_font, label_color);
+        ui.painter().galley(
+            Pos2::new(
+                opt_rect.center().x - galley.size().x * 0.5,
+                opt_rect.center().y + design::cap_center_offset(ui, &label_font)
+                    - galley.size().y * 0.5,
+            ),
+            galley,
+            label_color,
         );
 
         if resp.clicked() && *current != *kind {
@@ -3955,5 +4011,36 @@ mod tests {
                 "program field must start on the profile name's column at {ppp} ppp"
             );
         }
+    }
+
+    #[test]
+    fn painted_single_line_label_uses_the_font_row_height() {
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320.0, 80.0))),
+            ..Default::default()
+        };
+        let font = FontId::proportional(12.5);
+        let mut output = ctx.run_ui(input, |ui| {
+            paint_single_line(
+                ui,
+                ui.painter(),
+                4.0,
+                20.0,
+                "New Tab",
+                font.clone(),
+                Color32::WHITE,
+            );
+        });
+        let row_height = ctx.fonts_mut(|fonts| fonts.row_height(&font));
+        let painted_height = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.size().y),
+                _ => None,
+            });
+        output.textures_delta.clear();
+        assert_eq!(painted_height, Some(row_height));
     }
 }
