@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -208,6 +208,16 @@ pub struct Session {
     /// DEC mode 2031, shared with the PTY query scanner. When set, the child wants
     /// `CSI ? 997 n` reports after every light/dark change.
     color_scheme_reporting: Arc<AtomicBool>,
+    /// Monotonic count of off→on transitions of DEC mode 2031, shared with the PTY
+    /// query scanner. A disable and re-enable inside one frame still gets a report.
+    color_scheme_generation: Arc<AtomicU32>,
+    /// Alternate-screen state observed by the previous [`Session::term_modes`] call.
+    last_alt_screen: AtomicBool,
+    /// Set when the alternate screen was left while kitty flags were still latched.
+    kitty_masked: AtomicBool,
+    /// Raw kitty flags at the moment they were masked; a different value means the child
+    /// pushed flags again and the encoder should see them.
+    kitty_at_mask: AtomicU8,
     /// Native PID of the shell process attached to the PTY.
     child_pid: Option<u32>,
 }
@@ -258,6 +268,7 @@ impl Session {
         let pty = QueryAnsweringPty::new(pty, cell_px);
         let pty_cell_px = pty.cell_px_handle();
         let color_scheme_reporting = pty.color_scheme_reporting_handle();
+        let color_scheme_generation = pty.color_scheme_generation_handle();
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)
             .context("failed to start terminal event loop")?;
         let sender = event_loop.channel();
@@ -274,6 +285,10 @@ impl Session {
             hyperlinks: Mutex::new(HashMap::new()),
             pty_cell_px,
             color_scheme_reporting,
+            color_scheme_generation,
+            last_alt_screen: AtomicBool::new(false),
+            kitty_masked: AtomicBool::new(false),
+            kitty_at_mask: AtomicU8::new(0),
             child_pid,
         })
     }
@@ -411,15 +426,32 @@ impl Session {
     /// application-cursor keys this frame would otherwise be encoded against the
     /// old state for one frame.
     ///
-    /// Once the child has exited, the kitty keyboard flags are reported as zero. A TUI
-    /// killed on the alternate screen never pops its mode stack, so a shell prompt in the
-    /// same `Term` would otherwise receive CSI-u for Ctrl+C and the user could not
-    /// interrupt it. The `Term` keeps the raw flags; only this encoder-facing view masks
-    /// them, so every `encode_input` caller benefits.
+    /// Once the child has exited, or once it leaves the alternate screen without popping
+    /// its kitty mode stack, the kitty keyboard flags are reported as zero. A TUI killed
+    /// with taskkill keeps the shell alive but leaves flags latched in `Term`; without
+    /// this mask the prompt receives CSI-u for Ctrl+C and the user cannot interrupt it.
+    /// The `Term` keeps the raw flags; only this encoder-facing view masks them until the
+    /// child pushes flags again, so every `encode_input` caller benefits.
     pub fn term_modes(&self) -> TermModes {
         let term = self.term.lock();
         let mut modes = modes_from(*term.mode());
-        if self.is_exited() {
+
+        let previous_alt = self
+            .last_alt_screen
+            .swap(modes.alternate_screen, Ordering::AcqRel);
+        if previous_alt && !modes.alternate_screen {
+            // Leaving the alternate screen means a TUI can no longer own the keyboard.
+            self.kitty_at_mask
+                .store(modes.kitty_keyboard, Ordering::Release);
+            self.kitty_masked.store(true, Ordering::Release);
+        } else if self.kitty_masked.load(Ordering::Acquire)
+            && modes.kitty_keyboard != self.kitty_at_mask.load(Ordering::Acquire)
+        {
+            // The child pushed new flags, so it is driving the keyboard again.
+            self.kitty_masked.store(false, Ordering::Release);
+        }
+
+        if self.is_exited() || self.kitty_masked.load(Ordering::Acquire) {
             modes.kitty_keyboard = 0;
         }
         modes
@@ -530,6 +562,15 @@ impl Session {
         self.color_scheme_reporting.load(Ordering::Acquire)
     }
 
+    /// Monotonic count of off→on transitions of DEC mode 2031.
+    ///
+    /// A child can disable and re-enable reporting inside one frame; keying a report cache on
+    /// this generation as well as the light/dark value still sends `CSI ? 997 n` to the new
+    /// reporter.
+    pub fn color_scheme_generation(&self) -> u32 {
+        self.color_scheme_generation.load(Ordering::Acquire)
+    }
+
     /// Tell the child the current colour scheme: `CSI ? 997;1 n` for dark, `;2 n` for light.
     ///
     /// Writes through [`Session::write`], i.e. the event loop's `Msg::Input` path, so it shares
@@ -610,6 +651,10 @@ impl Session {
             hyperlinks: Mutex::new(HashMap::new()),
             pty_cell_px: Arc::new(AtomicU32::new(pack_cell_px((8, 16)))),
             color_scheme_reporting: Arc::new(AtomicBool::new(false)),
+            color_scheme_generation: Arc::new(AtomicU32::new(0)),
+            last_alt_screen: AtomicBool::new(false),
+            kitty_masked: AtomicBool::new(false),
+            kitty_at_mask: AtomicU8::new(0),
             child_pid: None,
         }
     }
@@ -1210,6 +1255,50 @@ mod tests {
     }
 
     #[test]
+    fn kitty_flags_clear_when_leaving_the_alternate_screen() {
+        let session = session(20, 5);
+        session.feed_for_test(b"\x1b[?1049h\x1b[>5u");
+        assert!(session.term_modes().alternate_screen);
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+
+        // The TUI died without popping its mode stack; the prompt must get raw bytes.
+        session.feed_for_test(b"\x1b[?1049l");
+        assert!(!session.term_modes().alternate_screen);
+        assert_eq!(session.term_modes().kitty_keyboard, 0);
+        assert_eq!(
+            encode_key(
+                KeyInput::new(
+                    Key::Char('c'),
+                    Mods {
+                        ctrl: true,
+                        ..Mods::default()
+                    },
+                    None,
+                ),
+                KeyModes {
+                    kitty_keyboard: session.term_modes().kitty_keyboard,
+                    ..KeyModes::default()
+                },
+            ),
+            vec![0x03]
+        );
+
+        // A child that pushes flags again takes the keyboard back.
+        session.feed_for_test(b"\x1b[>3u");
+        assert_eq!(session.term_modes().kitty_keyboard, 3);
+    }
+
+    #[test]
+    fn primary_screen_kitty_flags_survive_without_a_transition() {
+        let session = session(20, 5);
+        session.feed_for_test(b"\x1b[>5u");
+        assert!(!session.term_modes().alternate_screen);
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+        // Repeated reads on the primary screen never mask what the child set.
+        assert_eq!(session.term_modes().kitty_keyboard, 5);
+    }
+
+    #[test]
     fn kitty_keyboard_is_silent_when_disabled() {
         let mut config = term_config(SCROLLBACK_LINES, CursorKind::Block);
         config.kitty_keyboard = false;
@@ -1309,12 +1398,21 @@ mod tests {
         // Reporting is off, so no notification is produced.
         assert!(!session.set_color_scheme(true));
 
-        // Reporting is on, but this test session has no event-loop sender, so nothing is sent.
+        // Reporting is on, but this test session has no event loop sender, so nothing is sent.
         session
             .color_scheme_reporting
             .store(true, Ordering::Release);
         assert!(!session.set_color_scheme(true));
         assert!(!session.set_color_scheme(false));
+    }
+
+    #[test]
+    fn color_scheme_generation_reads_the_shared_counter() {
+        let session = session(20, 5);
+        assert_eq!(session.color_scheme_generation(), 0);
+        // The PTY scanner owns the writer; the session only exposes its value.
+        session.color_scheme_generation.store(4, Ordering::Release);
+        assert_eq!(session.color_scheme_generation(), 4);
     }
 
     #[test]

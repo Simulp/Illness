@@ -274,9 +274,10 @@ struct Tab {
     accent: Rgb,
     /// Whether the PTY currently believes this tab has focus (DECSET 1004).
     focus_reported: bool,
-    /// Last light/dark value written for DEC mode 2031, if the child asked for
-    /// reports. `None` means the child has not been told the current scheme.
-    reported_scheme: Option<bool>,
+    /// Last `(generation, dark)` pair written for DEC mode 2031, if the child asked
+    /// for reports. `None` means the child has not been told the current scheme.
+    /// The generation makes a disable plus re-enable inside one frame visible.
+    reported_scheme: Option<(u32, bool)>,
     /// Spawn time and whether the user has interacted with this tab. A shell
     /// that exits before use is a failed profile, not a normal exit.
     spawned_at: Instant,
@@ -2970,7 +2971,10 @@ impl IllnessApp {
     /// Runs once per frame: a session that attached this frame gets the scheme
     /// once, a theme switch reaches every tab, and `reported_scheme` makes the
     /// repeat a no-op. A tab whose child has not enabled DEC mode 2031 keeps
-    /// `reported_scheme` cleared, so enabling it later still gets a report.
+    /// `reported_scheme` cleared, so enabling it later still gets a report. The
+    /// cache key includes the mode's generation, so a disable plus re-enable in
+    /// one frame also reports. Exited and recovery tabs are skipped: their PTY
+    /// cannot take the report, and retrying every frame only spams warnings.
     fn sync_color_scheme(&mut self) {
         let dark = scheme_is_dark(self.theme.bg);
         for entry in &mut self.tabs {
@@ -2981,15 +2985,19 @@ impl IllnessApp {
                 tab.reported_scheme = None;
                 continue;
             };
-            if !session.color_scheme_reporting() {
+            if tab.recovery || session.is_exited() || !session.color_scheme_reporting() {
+                // Clearing also lets a restarted tab report again.
                 tab.reported_scheme = None;
                 continue;
             }
+            let generation = session.color_scheme_generation();
             // Record the report only when the bytes actually reached the PTY: a child
             // that enabled DEC 2031 between the check above and this write must still
             // receive the report on a later frame.
-            if tab.reported_scheme != Some(dark) && session.set_color_scheme(dark) {
-                tab.reported_scheme = Some(dark);
+            if scheme_report_due(tab.reported_scheme, generation, dark)
+                && session.set_color_scheme(dark)
+            {
+                tab.reported_scheme = Some((generation, dark));
             }
         }
     }
@@ -5067,6 +5075,15 @@ fn color_response(index: usize, theme: &Theme) -> String {
 /// what most TUIs assume.
 fn scheme_is_dark(rgb: Rgb) -> bool {
     (u32::from(rgb.r) * 299 + u32::from(rgb.g) * 587 + u32::from(rgb.b) * 114) / 1000 <= 128
+}
+
+/// Whether a light/dark report still has to be written to a child.
+///
+/// The cache key is `(generation, dark)`: a theme flip changes `dark`, and a
+/// disable plus re-enable of DEC mode 2031 changes `generation`. So a re-enabled
+/// reporter gets its first `CSI ? 997 n` even when the scheme is unchanged.
+fn scheme_report_due(reported: Option<(u32, bool)>, generation: u32, dark: bool) -> bool {
+    reported != Some((generation, dark))
 }
 
 fn removal_closes_window(remaining: usize) -> bool {
@@ -8201,5 +8218,23 @@ mod tests {
                 theme.bg.hex()
             );
         }
+    }
+
+    #[test]
+    fn scheme_report_is_due_twice_across_a_generation_bump() {
+        // First report for a fresh reporter.
+        assert!(scheme_report_due(None, 0, true));
+        let reported = Some((0, true));
+        // Nothing changed: the next frame is a no-op.
+        assert!(!scheme_report_due(reported, 0, true));
+        // The child disabled and re-enabled DEC 2031 inside one frame, so the
+        // generation moved while the scheme did not. The new reporter needs a report.
+        assert!(scheme_report_due(reported, 1, true));
+        let reported = Some((1, true));
+        assert!(!scheme_report_due(reported, 1, true));
+        // A theme flip still reports without a generation change.
+        assert!(scheme_report_due(reported, 1, false));
+        // A bump plus a theme flip still reports.
+        assert!(scheme_report_due(Some((1, false)), 2, true));
     }
 }

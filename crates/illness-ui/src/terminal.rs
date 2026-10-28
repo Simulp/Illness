@@ -20,6 +20,9 @@ use crate::glyph::{CellMetrics, GlyphAtlas, GlyphStyle};
 use crate::gpu::GpuText;
 use crate::soft::{self, SurfaceSpec};
 
+/// Kitty keyboard protocol flag 8: report every key, including typed text, as CSI-u.
+const KITTY_REPORT_ALL_KEYS: u8 = 8;
+
 /// Unique texture names, since every tab owns its own cached surface.
 static NEXT_SOFT_TEXTURE: AtomicU64 = AtomicU64::new(0);
 
@@ -2297,19 +2300,22 @@ impl TerminalView {
                     if modifiers.ctrl && !modifiers.alt {
                         continue;
                     }
-                    if modifiers.alt && !modifiers.ctrl {
-                        for ch in text.chars() {
-                            bytes.extend_from_slice(&encode_key(
-                                KeyInput::new(Key::Char(ch), key_mods(&modifiers), None),
-                                modes,
-                            ));
-                        }
+                    // Flag 8 must see ordinary characters as CSI-u too. A plain keypress
+                    // arrives as `Key` + `Text`, and the raw text path would bypass it.
+                    if modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0
+                        || (modifiers.alt && !modifiers.ctrl)
+                    {
+                        encode_text_chars(&mut bytes, text, key_mods(&modifiers), modes);
                     } else {
                         bytes.extend_from_slice(text.as_bytes());
                     }
                 }
                 Event::Ime(ImeEvent::Commit(text)) => {
-                    bytes.extend_from_slice(text.as_bytes());
+                    if modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0 {
+                        encode_text_chars(&mut bytes, text, key_mods(&modifiers), modes);
+                    } else {
+                        bytes.extend_from_slice(text.as_bytes());
+                    }
                 }
                 Event::Paste(text) => {
                     bytes.extend_from_slice(&encode_paste(text, modes.bracketed_paste));
@@ -3148,6 +3154,13 @@ fn key_mods(modifiers: &Modifiers) -> Mods {
         ctrl: modifiers.ctrl,
         alt: modifiers.alt,
         shift: modifiers.shift,
+    }
+}
+
+/// Encode committed text one character at a time, for paths that must use key reports.
+fn encode_text_chars(bytes: &mut Vec<u8>, text: &str, mods: Mods, modes: KeyModes) {
+    for ch in text.chars() {
+        bytes.extend_from_slice(&encode_key(KeyInput::new(Key::Char(ch), mods, None), modes));
     }
 }
 
@@ -4663,6 +4676,23 @@ mod tests {
                 Event::Text("@".to_string())
             ]),
             Some(b"@".to_vec())
+        );
+    }
+
+    #[test]
+    fn kitty_flag_eight_reports_typed_text_as_csi_u() {
+        let modes = TermModes {
+            kitty_keyboard: 8,
+            ..TermModes::default()
+        };
+        assert_eq!(
+            TerminalView::default().encode_input(
+                &[Event::Text("a".to_string())],
+                Modifiers::default(),
+                modes,
+                true,
+            ),
+            Some(b"\x1b[97;1u".to_vec())
         );
     }
 
