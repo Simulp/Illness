@@ -488,6 +488,14 @@ impl VertexBuilder {
     /// Emits a caret rectangle whose corners are rounded by the shared
     /// [`soft::caret_bands`] split, so the GPU and software paths cover the
     /// same pixels. A cell too small to round becomes a plain rectangle.
+    ///
+    /// The two paths differ only in how the last few percent of the fill
+    /// composites. Here the quad keeps the caret coverage as its alpha and
+    /// blends it over the soft texture, so the uncovered remainder is whatever
+    /// that texture holds (material tint or selection). The software path bakes
+    /// the same mix into an opaque pixel. Both land 92% toward the cursor
+    /// colour, and neither needs extra blend state: the shared premultiplied
+    /// pipeline handles both.
     #[allow(clippy::too_many_arguments)]
     fn push_caret_rect(
         &mut self,

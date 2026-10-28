@@ -250,9 +250,12 @@ impl Hasher for FastHasher {
 /// material, DPI, and the physical buffer size.
 ///
 /// When `fills` is `false`, selection/search/cursor pixels are drawn by the
-/// GPU quad pass and therefore excluded. When `text` is also `false`, glyph
-/// characters cannot change this surface, so typing does not force a
-/// re-composite of the background layer.
+/// GPU quad pass and therefore excluded: the soft surface paints no caret, so
+/// its blink and position cannot change this layer. (The glyph skip in
+/// [`paint_text`] is likewise moot, since production disables `text` together
+/// with `fills`.) When `text` is also `false`, glyph characters cannot change
+/// this surface, so typing does not force a re-composite of the background
+/// layer.
 pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
     let mut hasher = FastHasher::new();
 
@@ -268,6 +271,7 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
     spec.fills.hash(&mut hasher);
 
     if spec.fills {
+        spec.show_cursor.hash(&mut hasher);
         match spec.search {
             Some(search) => {
                 true.hash(&mut hasher);
@@ -336,15 +340,7 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
             span.start.hash(&mut hasher);
             span.end.hash(&mut hasher);
         }
-    }
 
-    // A visible block caret changes this surface even when the GPU draws the
-    // fills: the text pass below skips that cell's glyph ink. Hashing it
-    // unconditionally keeps a cached surface from retaining the old skip.
-    let hashes_cursor =
-        spec.fills || (spec.show_cursor && snapshot.cursor.kind == CursorKind::Block);
-    if hashes_cursor {
-        spec.show_cursor.hash(&mut hasher);
         snapshot.cursor.col.hash(&mut hasher);
         snapshot.cursor.row.hash(&mut hasher);
         cursor_tag(snapshot.cursor.kind).hash(&mut hasher);
@@ -693,7 +689,10 @@ fn paint_cursor(
 pub(crate) const CURSOR_INSET_PX: i32 = 1;
 /// Maximum physical-pixel corner rounding for the block caret.
 pub(crate) const CURSOR_RADIUS_PX: i32 = 2;
-/// Coverage of the block caret fill, so the window tint shows through.
+/// Mix weight of the block caret fill toward the cursor colour.
+///
+/// The caret is softened by this colour mix alone; its pixels are ordinary
+/// opaque ink on both render paths.
 pub(crate) const CURSOR_COVERAGE: u8 = 235;
 
 /// Inset a caret rectangle by one physical pixel on every side.
@@ -813,9 +812,11 @@ impl Surface {
         }
     }
 
-    /// Fills an inset caret rectangle with rounded corners, blending `color`
-    /// at `coverage` over the cell beneath and raising the ink channel by the
-    /// same coverage.
+    /// Fills an inset caret rectangle with rounded corners, mixing `color` at
+    /// `coverage` over the cell beneath and marking the result as ordinary ink.
+    ///
+    /// The caret is softened by colour mixing only: its pixels are as opaque as
+    /// text, so the material tint never shows through the fill itself.
     fn fill_caret(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 3], coverage: u8) {
         for (bx0, by0, bx1, by1) in caret_bands(x0, y0, x1, y1) {
             let Some((bx0, by0, bx1, by1)) = self.bounds(bx0, by0, bx1, by1) else {
@@ -831,11 +832,8 @@ impl Surface {
                         let destination = u32::from(row[index + channel]) * inverse;
                         row[index + channel] = ((source + destination + 127) / 255).min(255) as u8;
                     }
-                    // The caret is ink, but only as opaque as its own coverage:
-                    // 92% fill over 8% material tint, matching the GPU alpha.
-                    let ink = u32::from(row[index + 3]);
-                    let blended = (u32::from(coverage) * 255 + ink * inverse + 127) / 255;
-                    row[index + 3] = blended.min(255) as u8;
+                    // Ordinary ink: the mix above is the whole softening.
+                    row[index + 3] = 255;
                 }
             }
         }
@@ -940,12 +938,12 @@ impl Surface {
             return ColorImage::from_rgba_premultiplied(size, &self.rgba);
         }
         for pixel in self.rgba.as_chunks_mut::<4>().0 {
-            // A pixel's opacity is its own ink coverage: 255 for binary text
-            // and decoration ink, and the caret's 235 coverage for its fill.
-            // Untouched background keeps the material alpha. Premultiplying by
-            // that same value keeps colour and alpha consistent, so the caret
-            // stays 92% under Mica/Acrylic exactly like the GPU fill.
-            let out_alpha = alpha.max(pixel[3]);
+            // Ink is binary in practice: any nonzero coverage byte means opaque
+            // text, decoration, or cursor. Select the output alpha branchlessly
+            // so the whole pass stays vectorizable. Antialiased glyph edges
+            // therefore stay opaque too, and never leak the wallpaper.
+            let ink_mask = 0u8.wrapping_sub(u8::from(pixel[3] != 0));
+            let out_alpha = alpha | ((255 - alpha) & ink_mask);
             pixel[0] = premultiply(pixel[0], out_alpha);
             pixel[1] = premultiply(pixel[1], out_alpha);
             pixel[2] = premultiply(pixel[2], out_alpha);
@@ -1024,11 +1022,15 @@ mod tests {
         );
         assert!(
             image.pixels.iter().any(|pixel| pixel.a() == 255),
-            "full-coverage glyph ink stays opaque so text does not dim"
+            "glyph ink stays opaque so text does not dim"
         );
         assert!(
-            image.pixels.iter().all(|pixel| pixel.a() >= alpha),
-            "no pixel may fall below the material alpha"
+            image
+                .pixels
+                .iter()
+                .all(|pixel| pixel.a() == alpha || pixel.a() == 255),
+            "only background and ink alpha values are allowed; even antialiased \
+             glyph edges stay binary so the wallpaper never leaks through"
         );
 
         let colors: HashSet<(u8, u8, u8)> = image
@@ -1459,15 +1461,15 @@ mod tests {
         }
     }
 
-    /// Moving the block caret must invalidate the cached surface even when the
-    /// GPU draws the fills, because the text pass skips a different cell.
+    /// When the soft surface owns the fills, it paints the caret itself, so a
+    /// caret move or blink must invalidate the cached surface.
     #[test]
-    fn block_caret_invalidates_soft_text_with_gpu_fills() {
+    fn soft_painted_caret_invalidates_the_cached_surface() {
         let theme = Theme::by_name("Illness Dark");
         let tokens = Tokens::from_theme(theme);
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(36.0, 36.0));
         let mut spec = themed_spec(rect, theme, &tokens);
-        spec.fills = false;
+        spec.fills = true;
         spec.show_cursor = true;
 
         let mut snapshot = Snapshot::empty(4, 2);
@@ -1480,37 +1482,43 @@ mod tests {
         snapshot.cursor.col = 2;
         snapshot.cursor.row = 0;
         let moved = fingerprint(&snapshot, &spec);
-        assert_ne!(
-            first, moved,
-            "the caret cell must invalidate the soft text pass"
-        );
+        assert_ne!(first, moved, "the caret cell must invalidate the surface");
 
-        // A beam caret draws no ink here, so it stays out of the fingerprint.
-        snapshot.cursor.kind = CursorKind::Beam;
-        let beam = fingerprint(&snapshot, &spec);
         spec.show_cursor = false;
-        assert_eq!(beam, fingerprint(&snapshot, &spec));
+        assert_ne!(
+            moved,
+            fingerprint(&snapshot, &spec),
+            "hiding the caret must invalidate the surface"
+        );
     }
 
-    /// The soft caret's ink channel must carry its fill coverage, the same
-    /// alpha the GPU caret quad writes.
+    /// The soft caret is ordinary opaque ink: its softening is the colour mix,
+    /// never a translucent alpha.
     #[test]
-    fn soft_caret_ink_matches_gpu_alpha() {
+    fn soft_caret_is_opaque_colour_mix() {
         let mut surface = Surface::new(8, 8, [0, 0, 0], false);
         surface.fill_caret(0, 0, 8, 8, [10, 20, 30], CURSOR_COVERAGE);
         let interior = (4 * surface.width + 4) * 4;
         assert_eq!(
             surface.rgba[interior + 3],
-            CURSOR_COVERAGE,
-            "soft caret ink must match the GPU fill alpha"
+            255,
+            "the caret must mark ordinary ink, not partial coverage"
         );
+        let mix = |src: u8, dst: u8| {
+            (u32::from(src) * u32::from(CURSOR_COVERAGE)
+                + u32::from(dst) * (255 - u32::from(CURSOR_COVERAGE))
+                + 127)
+                / 255
+        };
+        assert_eq!(surface.rgba[interior] as u32, mix(10, 0));
+        assert_eq!(surface.rgba[interior + 1] as u32, mix(20, 0));
+        assert_eq!(surface.rgba[interior + 2] as u32, mix(30, 0));
     }
 
-    /// The finished image must keep the caret's 235 coverage instead of
-    /// promoting it to opaque, so Mica/Acrylic tint shows through exactly as it
-    /// does under the GPU fill.
+    /// The material pass promotes any ink to opaque, so the caret is exactly as
+    /// opaque as text under Mica/Acrylic.
     #[test]
-    fn soft_caret_alpha_survives_the_material_pass() {
+    fn soft_caret_stays_opaque_through_the_material_pass() {
         let mut surface = Surface::new(8, 8, [0, 0, 0], false);
         surface.fill_caret(0, 0, 8, 8, [10, 20, 30], CURSOR_COVERAGE);
         let index = (4 * surface.width + 4) * 4;
@@ -1523,13 +1531,13 @@ mod tests {
         let interior = image.pixels[4 * image.size[0] + 4];
         assert_eq!(
             interior.a(),
-            CURSOR_COVERAGE,
-            "the material pass promoted the caret to opaque"
+            255,
+            "the caret must not keep a translucent alpha"
         );
         assert_eq!(
             [interior.r(), interior.g(), interior.b()],
-            mixed.map(|channel| premultiply(channel, CURSOR_COVERAGE)),
-            "caret colour must be premultiplied by the same coverage"
+            mixed,
+            "the colour mix is the caret's only softening"
         );
         let alpha = design::material_alpha(Material::Mica);
         assert_eq!(

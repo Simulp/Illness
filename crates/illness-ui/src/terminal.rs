@@ -5072,8 +5072,9 @@ mod tests {
 
     /// Normal ink under the caret would leave a ring around the inset fill.
     #[test]
-    fn painter_text_pass_skips_block_caret_cell() {
-        let (ctx, mut atlas, theme, snapshot) = caret_fixture();
+    fn painter_text_pass_skips_block_caret_glyph_only() {
+        let (ctx, mut atlas, theme, mut snapshot) = caret_fixture();
+        snapshot.cells[5].flags = CellFlags::UNDERLINE;
         let metrics = atlas.metrics();
         let origin = pos2(6.0, 4.0);
         let ppp = 1.0;
@@ -5086,7 +5087,7 @@ mod tests {
         assert_eq!(
             painted.len(),
             1,
-            "the cell renders normally without a caret"
+            "the cell's glyph renders normally without a caret"
         );
 
         let skipped = painted_meshes(&ctx, |painter| {
@@ -5105,7 +5106,34 @@ mod tests {
         });
         assert!(
             skipped.is_empty(),
-            "the text pass must not paint the block caret's cell"
+            "the caret cell's glyph ink must not be painted"
+        );
+
+        // Decorations are not glyph ink: the underline still reaches the cell.
+        let rects = painted_rects(&ctx, |painter| {
+            paint_cells(
+                painter,
+                &mut atlas,
+                &snapshot,
+                theme,
+                origin,
+                &metrics,
+                4,
+                2,
+                ppp,
+                Some((1, 1)),
+            );
+        });
+        assert_eq!(
+            rects.len(),
+            1,
+            "the underline under the block caret must still draw"
+        );
+        assert!(
+            (rects[0].bottom() - (origin.y + metrics.height * 2.0)).abs() < 1.0
+                && rects[0].min.x >= origin.x + metrics.width
+                && rects[0].max.x <= origin.x + metrics.width * 2.0,
+            "the surviving rect must be the caret cell's underline"
         );
     }
 
