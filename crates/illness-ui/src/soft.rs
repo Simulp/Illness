@@ -268,7 +268,6 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
     spec.fills.hash(&mut hasher);
 
     if spec.fills {
-        spec.show_cursor.hash(&mut hasher);
         match spec.search {
             Some(search) => {
                 true.hash(&mut hasher);
@@ -337,7 +336,15 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
             span.start.hash(&mut hasher);
             span.end.hash(&mut hasher);
         }
+    }
 
+    // A visible block caret changes this surface even when the GPU draws the
+    // fills: the text pass below skips that cell's glyph ink. Hashing it
+    // unconditionally keeps a cached surface from retaining the old skip.
+    let hashes_cursor =
+        spec.fills || (spec.show_cursor && snapshot.cursor.kind == CursorKind::Block);
+    if hashes_cursor {
+        spec.show_cursor.hash(&mut hasher);
         snapshot.cursor.col.hash(&mut hasher);
         snapshot.cursor.row.hash(&mut hasher);
         cursor_tag(snapshot.cursor.kind).hash(&mut hasher);
@@ -503,11 +510,11 @@ fn paint_text(
     let skip = block_caret_cell(snapshot, spec);
     for row in 0..spec.rows {
         for col in 0..spec.cols {
-            if skip == Some((col, row)) {
-                // The caret pass inverts this cell; normal ink under it would
-                // show through the inset and the 92% fill.
-                continue;
-            }
+            // The caret pass inverts this cell's glyph ink; normal ink under it
+            // would show through the inset and the 92% fill. Decorations are
+            // never skipped: when the GPU owns text and fills, this layer is
+            // the only one that draws underlines and strikeouts.
+            let skip_glyph = skip == Some((col, row));
             let Some(cell) = snapshot.cell(col, row) else {
                 continue;
             };
@@ -539,7 +546,8 @@ fn paint_text(
             };
             let y1 = y0 + cell_height;
 
-            if cell.ch != ' '
+            if !skip_glyph
+                && cell.ch != ' '
                 && spec.text
                 && let Some(glyph) = atlas.soft_glyph(cell.ch, glyph_style(flags))
                 && glyph.width > 0
@@ -556,7 +564,8 @@ fn paint_text(
 
             // Combining marks share the base cell's origin and never advance.
             for &mark in snapshot.zero_width(cell) {
-                if spec.text
+                if !skip_glyph
+                    && spec.text
                     && let Some(glyph) = atlas.soft_glyph(mark, glyph_style(flags))
                     && glyph.width > 0
                     && glyph.height > 0
@@ -931,11 +940,12 @@ impl Surface {
             return ColorImage::from_rgba_premultiplied(size, &self.rgba);
         }
         for pixel in self.rgba.as_chunks_mut::<4>().0 {
-            // Ink is binary in practice: any nonzero coverage byte means opaque
-            // text, decoration, or cursor. Select the output alpha branchlessly
-            // so the whole pass stays vectorizable.
-            let ink_mask = 0u8.wrapping_sub(u8::from(pixel[3] != 0));
-            let out_alpha = alpha | ((255 - alpha) & ink_mask);
+            // A pixel's opacity is its own ink coverage: 255 for binary text
+            // and decoration ink, and the caret's 235 coverage for its fill.
+            // Untouched background keeps the material alpha. Premultiplying by
+            // that same value keeps colour and alpha consistent, so the caret
+            // stays 92% under Mica/Acrylic exactly like the GPU fill.
+            let out_alpha = alpha.max(pixel[3]);
             pixel[0] = premultiply(pixel[0], out_alpha);
             pixel[1] = premultiply(pixel[1], out_alpha);
             pixel[2] = premultiply(pixel[2], out_alpha);
@@ -1014,14 +1024,11 @@ mod tests {
         );
         assert!(
             image.pixels.iter().any(|pixel| pixel.a() == 255),
-            "glyph ink stays opaque so text does not dim"
+            "full-coverage glyph ink stays opaque so text does not dim"
         );
         assert!(
-            image
-                .pixels
-                .iter()
-                .all(|pixel| pixel.a() == alpha || pixel.a() == 255),
-            "only background and ink alpha values are allowed"
+            image.pixels.iter().all(|pixel| pixel.a() >= alpha),
+            "no pixel may fall below the material alpha"
         );
 
         let colors: HashSet<(u8, u8, u8)> = image
@@ -1376,10 +1383,11 @@ mod tests {
         );
     }
 
-    /// The normal text pass must leave the caret cell blank, or its foregound
-    /// ink shows through the inset and the 92% fill.
+    /// The normal text pass must skip the caret cell's glyph ink, but only the
+    /// glyph: with the GPU fill pass owning the caret, the underline this layer
+    /// draws still has to reach the surface.
     #[test]
-    fn soft_text_pass_skips_block_caret_cell() {
+    fn soft_text_pass_skips_block_caret_glyphs_only() {
         let ctx = egui::Context::default();
         let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
         let theme = Theme::by_name("Illness Dark");
@@ -1394,46 +1402,94 @@ mod tests {
         let mut spec = themed_spec(rect, theme, &tokens);
         spec.material = Material::Solid;
         spec.show_cursor = true;
+        // The GPU owns the fills, as it does whenever the quad pass is live.
+        spec.fills = false;
 
         let mut snapshot = Snapshot::empty(4, 2);
         snapshot.cells[5].ch = 'A';
+        snapshot.cells[5].flags = CellFlags::UNDERLINE;
         snapshot.cursor.visible = true;
         snapshot.cursor.kind = CursorKind::Block;
         snapshot.cursor.col = 1;
         snapshot.cursor.row = 1;
 
-        let image = render_surface(&mut atlas, &snapshot, &spec).expect("software surface");
-        let fg = design::color(theme.fg);
-        let mut foreground = 0;
-        for y in cell_height..2 * cell_height {
-            for x in cell_width..2 * cell_width {
-                let pixel = image.pixels[y * image.size[0] + x];
-                if (pixel.r(), pixel.g(), pixel.b()) == (fg.r(), fg.g(), fg.b()) {
-                    foreground += 1;
-                }
-            }
-        }
-        assert_eq!(
-            foreground, 0,
-            "normal foreground ink survived under the caret"
+        let caret_on = render_surface(&mut atlas, &snapshot, &spec).expect("caret surface");
+        spec.show_cursor = false;
+        let caret_off = render_surface(&mut atlas, &snapshot, &spec).expect("plain surface");
+        assert_ne!(
+            caret_on.pixels, caret_off.pixels,
+            "a block caret must change the soft text pass with GPU fills"
         );
 
-        // The same cell without the caret does paint foreground ink.
-        spec.show_cursor = false;
-        let plain = render_surface(&mut atlas, &snapshot, &spec).expect("plain surface");
-        let mut plain_foreground = 0;
-        for y in cell_height..2 * cell_height {
-            for x in cell_width..2 * cell_width {
-                let pixel = plain.pixels[y * plain.size[0] + x];
-                if (pixel.r(), pixel.g(), pixel.b()) == (fg.r(), fg.g(), fg.b()) {
-                    plain_foreground += 1;
+        let fg = design::color(theme.fg);
+        // Glyph ink only: the underline lives in the cell's last pixel row.
+        let glyph_ink = |image: &ColorImage| {
+            let mut count = 0;
+            for y in cell_height..2 * cell_height - 1 {
+                for x in cell_width..2 * cell_width {
+                    let pixel = image.pixels[y * image.size[0] + x];
+                    if (pixel.r(), pixel.g(), pixel.b()) == (fg.r(), fg.g(), fg.b()) {
+                        count += 1;
+                    }
                 }
             }
-        }
+            count
+        };
+        // Without the caret, the same cell paints glyph ink. With it, the ink
+        // is gone while the underline below stays.
         assert!(
-            plain_foreground > 0,
+            glyph_ink(&caret_off) > 0,
             "fixture glyph produced no foreground ink to skip"
         );
+        assert_eq!(
+            glyph_ink(&caret_on),
+            0,
+            "normal glyph ink survived under the caret"
+        );
+
+        // The underline is not glyph ink, so it must survive the skip.
+        let underline_y = 2 * cell_height - 1;
+        for x in cell_width..2 * cell_width {
+            let pixel = caret_on.pixels[underline_y * caret_on.size[0] + x];
+            assert_eq!(
+                (pixel.r(), pixel.g(), pixel.b()),
+                (fg.r(), fg.g(), fg.b()),
+                "the caret cell lost its underline"
+            );
+        }
+    }
+
+    /// Moving the block caret must invalidate the cached surface even when the
+    /// GPU draws the fills, because the text pass skips a different cell.
+    #[test]
+    fn block_caret_invalidates_soft_text_with_gpu_fills() {
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(36.0, 36.0));
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.fills = false;
+        spec.show_cursor = true;
+
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cursor.visible = true;
+        snapshot.cursor.kind = CursorKind::Block;
+        snapshot.cursor.col = 1;
+        snapshot.cursor.row = 1;
+        let first = fingerprint(&snapshot, &spec);
+
+        snapshot.cursor.col = 2;
+        snapshot.cursor.row = 0;
+        let moved = fingerprint(&snapshot, &spec);
+        assert_ne!(
+            first, moved,
+            "the caret cell must invalidate the soft text pass"
+        );
+
+        // A beam caret draws no ink here, so it stays out of the fingerprint.
+        snapshot.cursor.kind = CursorKind::Beam;
+        let beam = fingerprint(&snapshot, &spec);
+        spec.show_cursor = false;
+        assert_eq!(beam, fingerprint(&snapshot, &spec));
     }
 
     /// The soft caret's ink channel must carry its fill coverage, the same
@@ -1447,6 +1503,39 @@ mod tests {
             surface.rgba[interior + 3],
             CURSOR_COVERAGE,
             "soft caret ink must match the GPU fill alpha"
+        );
+    }
+
+    /// The finished image must keep the caret's 235 coverage instead of
+    /// promoting it to opaque, so Mica/Acrylic tint shows through exactly as it
+    /// does under the GPU fill.
+    #[test]
+    fn soft_caret_alpha_survives_the_material_pass() {
+        let mut surface = Surface::new(8, 8, [0, 0, 0], false);
+        surface.fill_caret(0, 0, 8, 8, [10, 20, 30], CURSOR_COVERAGE);
+        let index = (4 * surface.width + 4) * 4;
+        let mixed: [u8; 3] = [
+            surface.rgba[index],
+            surface.rgba[index + 1],
+            surface.rgba[index + 2],
+        ];
+        let image = surface.finish(design::material_alpha(Material::Mica));
+        let interior = image.pixels[4 * image.size[0] + 4];
+        assert_eq!(
+            interior.a(),
+            CURSOR_COVERAGE,
+            "the material pass promoted the caret to opaque"
+        );
+        assert_eq!(
+            [interior.r(), interior.g(), interior.b()],
+            mixed.map(|channel| premultiply(channel, CURSOR_COVERAGE)),
+            "caret colour must be premultiplied by the same coverage"
+        );
+        let alpha = design::material_alpha(Material::Mica);
+        assert_eq!(
+            image.pixels[0].a(),
+            alpha,
+            "background keeps material alpha"
         );
     }
 

@@ -2587,11 +2587,9 @@ fn paint_cells(
 ) {
     for row in 0..rows {
         for col in 0..cols {
-            if skip == Some((col, row)) {
-                // The caret pass inverts this cell; normal ink under it would
-                // show through the inset and the 92% fill.
-                continue;
-            }
+            // Only the caret cell's glyph ink is replaced by the inverted
+            // glyph; its underline and strikeout stay, matching the soft pass.
+            let skip_glyph = skip == Some((col, row));
             let Some(cell) = snapshot.cell(col, row) else {
                 continue;
             };
@@ -2618,10 +2616,13 @@ fn paint_cells(
             if flags.contains(CellFlags::WIDE_CHAR) {
                 rect.set_width(metrics.width * 2.0);
             }
-            if let Some(glyph) = atlas.glyph(cell.ch, style) {
+            if !skip_glyph && let Some(glyph) = atlas.glyph(cell.ch, style) {
                 atlas.paint_glyph(painter, rect.min, &glyph, fg);
             }
             for &mark in snapshot.zero_width(cell) {
+                if skip_glyph {
+                    continue;
+                }
                 if let Some(glyph) = atlas.glyph(mark, style) {
                     atlas.paint_glyph(painter, rect.min, &glyph, fg);
                 }
@@ -2651,13 +2652,15 @@ fn paint_cursor(
     let Some((col, row)) = soft::cursor_cell(snapshot, cols, rows) else {
         return;
     };
-    let mut rect = cell_rect(origin, metrics, row, col);
-    if let Some(cell) = snapshot.cell(col, row)
-        && cell.flags.contains(CellFlags::WIDE_CHAR)
+    // Two rectangles: the unsnapped cell keeps the glyph at the same origin as
+    // `paint_cells`, while the snapped cell feeds the inset pixel-exact fill.
+    let mut cell = cell_rect(origin, metrics, row, col);
+    if let Some(cell_state) = snapshot.cell(col, row)
+        && cell_state.flags.contains(CellFlags::WIDE_CHAR)
     {
-        rect.set_width(metrics.width * 2.0);
+        cell.set_width(metrics.width * 2.0);
     }
-    rect = snap_rect(rect, ppp);
+    let rect = snap_rect(cell, ppp);
     let fill = cursor_fill_rect(rect, ppp);
     let color = design::color(theme.cursor);
     let caret = Color32::from_rgba_unmultiplied(
@@ -2668,22 +2671,28 @@ fn paint_cursor(
     );
     match snapshot.cursor.kind {
         CursorKind::Block => {
-            painter.rect_filled(fill, cursor_corner_radius(fill, ppp), caret);
-            if let Some(cell) = snapshot.cell(col, row) {
-                let flags = cell.flags;
+            // Square bands from the shared split: identical pixels to the soft
+            // and GPU paths, which also fill them as plain rectangles.
+            for band in cursor_fill_bands(rect, ppp) {
+                if band.width() > 0.0 && band.height() > 0.0 {
+                    painter.rect_filled(band, 0.0, caret);
+                }
+            }
+            if let Some(cell_state) = snapshot.cell(col, row) {
+                let flags = cell_state.flags;
                 if !flags.intersects(
                     CellFlags::HIDDEN
                         | CellFlags::WIDE_CHAR_SPACER
                         | CellFlags::LEADING_WIDE_CHAR_SPACER,
-                ) && cell.ch != ' '
-                    && let Some(glyph) = atlas.glyph(cell.ch, glyph_style(flags))
+                ) && cell_state.ch != ' '
+                    && let Some(glyph) = atlas.glyph(cell_state.ch, glyph_style(flags))
                 {
-                    // The inverted glyph keeps the snapped cell origin: only
-                    // the fill is inset, so a blink never nudges the glyph.
-                    atlas.paint_glyph(painter, rect.min, &glyph, design::color(theme.bg));
-                    for &mark in snapshot.zero_width(cell) {
+                    // The inverted glyph keeps the unsnapped cell origin, so
+                    // `paint_glyph` snaps it exactly like `paint_cells` does.
+                    atlas.paint_glyph(painter, cell.min, &glyph, design::color(theme.bg));
+                    for &mark in snapshot.zero_width(cell_state) {
                         if let Some(glyph) = atlas.glyph(mark, glyph_style(flags)) {
-                            atlas.paint_glyph(painter, rect.min, &glyph, design::color(theme.bg));
+                            atlas.paint_glyph(painter, cell.min, &glyph, design::color(theme.bg));
                         }
                     }
                 }
@@ -2721,35 +2730,49 @@ const CURSOR_FILL_ALPHA: f32 = 0.92;
 /// pixel per side, a narrower one keeps its full extent, and the result never
 /// collapses below one pixel or leaves the cell.
 fn cursor_fill_rect(cell: Rect, ppp: f32) -> Rect {
+    let (x0, y0, x1, y1) = physical_cell_bounds(cell, ppp);
+    let (fx0, fy0, fx1, fy1) = soft::cursor_bounds(x0, y0, x1, y1);
+    logical_from_physical(fx0, fy0, fx1, fy1, ppp)
+}
+
+/// The block caret's coverage bands in logical points.
+///
+/// Derived from the same physical rectangle and the same [`soft::caret_bands`]
+/// split the software and GPU paths fill, so the painter covers identical
+/// pixels instead of replacing square corners with egui's quarter circles.
+fn cursor_fill_bands(cell: Rect, ppp: f32) -> [Rect; 3] {
+    let (x0, y0, x1, y1) = physical_cell_bounds(cell, ppp);
+    let (cx0, cy0, cx1, cy1) = soft::cursor_bounds(x0, y0, x1, y1);
+    soft::caret_bands(cx0, cy0, cx1, cy1)
+        .map(|(bx0, by0, bx1, by1)| logical_from_physical(bx0, by0, bx1, by1, ppp))
+}
+
+/// Physical-pixel bounds of a logical rectangle, using the same rounding as
+/// [`snap_rect`].
+fn physical_cell_bounds(cell: Rect, ppp: f32) -> (i32, i32, i32, i32) {
     let ppp = if ppp > 0.0 && ppp.is_finite() {
         ppp
     } else {
         1.0
     };
-    let x0 = (cell.left() * ppp).round() as i32;
-    let y0 = (cell.top() * ppp).round() as i32;
-    let x1 = (cell.right() * ppp).round() as i32;
-    let y1 = (cell.bottom() * ppp).round() as i32;
-    let (fx0, fy0, fx1, fy1) = soft::cursor_bounds(x0, y0, x1, y1);
-    Rect::from_min_max(
-        pos2(fx0 as f32 / ppp, fy0 as f32 / ppp),
-        pos2(fx1 as f32 / ppp, fy1 as f32 / ppp),
+    (
+        (cell.left() * ppp).round() as i32,
+        (cell.top() * ppp).round() as i32,
+        (cell.right() * ppp).round() as i32,
+        (cell.bottom() * ppp).round() as i32,
     )
 }
 
-/// Corner radius for the block caret, in logical points.
-///
-/// Derived from the same physical-pixel rectangle the soft and GPU passes
-/// round, so a small cell falls back to square corners everywhere.
-fn cursor_corner_radius(fill: Rect, ppp: f32) -> f32 {
+fn logical_from_physical(x0: i32, y0: i32, x1: i32, y1: i32, ppp: f32) -> Rect {
     let ppp = if ppp > 0.0 && ppp.is_finite() {
         ppp
     } else {
         1.0
     };
-    let width = (fill.width() * ppp).round() as i32;
-    let height = (fill.height() * ppp).round() as i32;
-    soft::caret_radius(0, 0, width, height) as f32 / ppp
+    Rect::from_min_max(
+        pos2(x0 as f32 / ppp, y0 as f32 / ppp),
+        pos2(x1 as f32 / ppp, y1 as f32 / ppp),
+    )
 }
 
 pub(crate) fn cell_colors(cell: &SnapshotCell, theme: &Theme) -> (Color32, Color32) {
@@ -3296,11 +3319,23 @@ mod tests {
                     (fx0, fy0, fx1, fy1),
                     "ppp {ppp}, {width_px}px cell: painter caret geometry differs"
                 );
-                let radius = (cursor_corner_radius(fill, ppp) * ppp).round() as i32;
+                let bands = cursor_fill_bands(snap_rect(cell, ppp), ppp);
+                let expected: Vec<(i32, i32, i32, i32)> =
+                    soft::caret_bands(fx0, fy0, fx1, fy1).to_vec();
+                let painted: Vec<(i32, i32, i32, i32)> = bands
+                    .iter()
+                    .map(|band| {
+                        (
+                            (band.left() * ppp).round() as i32 - origin_x,
+                            (band.top() * ppp).round() as i32 - origin_y,
+                            (band.right() * ppp).round() as i32 - origin_x,
+                            (band.bottom() * ppp).round() as i32 - origin_y,
+                        )
+                    })
+                    .collect();
                 assert_eq!(
-                    radius,
-                    soft::caret_radius(fx0, fy0, fx1, fy1),
-                    "ppp {ppp}, {width_px}px cell: painter radius differs"
+                    painted, expected,
+                    "ppp {ppp}, {width_px}px cell: painter caret bands differ"
                 );
                 assert!(cell.contains_rect(fill), "ppp {ppp}: caret leaves the cell");
             }
@@ -5072,5 +5107,105 @@ mod tests {
             skipped.is_empty(),
             "the text pass must not paint the block caret's cell"
         );
+    }
+
+    /// Runs one painted pass and returns the plain rectangles it emitted.
+    fn painted_rects(ctx: &egui::Context, paint: impl FnOnce(&egui::Painter)) -> Vec<egui::Rect> {
+        let mut paint = Some(paint);
+        let mut output = ctx.run_pass(egui::RawInput::default(), |ctx| {
+            let Some(paint) = paint.take() else {
+                return;
+            };
+            let layer =
+                egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("caret-rects"));
+            let painter = ctx.layer_painter(layer);
+            paint(&painter);
+        });
+        output.textures_delta.clear();
+        output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect.rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The block caret must be painted as the shared square bands, not as one
+    /// antialiased rounded rect with quarter-circle corners.
+    #[test]
+    fn painter_block_caret_fills_shared_square_bands() {
+        let (ctx, mut atlas, theme, snapshot) = caret_fixture();
+        let metrics = atlas.metrics();
+        let origin = pos2(6.0, 4.0);
+        let ppp = 1.0;
+        let rect = snap_rect(cell_rect(origin, &metrics, 1, 1), ppp);
+        let mut expected: Vec<Rect> = cursor_fill_bands(rect, ppp)
+            .into_iter()
+            .filter(|band| band.width() > 0.0 && band.height() > 0.0)
+            .collect();
+        assert!(!expected.is_empty());
+        expected.sort_by(|a, b| (a.min.y, a.min.x).partial_cmp(&(b.min.y, b.min.x)).unwrap());
+
+        let mut painted = painted_rects(&ctx, |painter| {
+            paint_cursor(
+                painter, &mut atlas, &snapshot, theme, origin, &metrics, 4, 2, ppp,
+            );
+        });
+        painted.sort_by(|a, b| (a.min.y, a.min.x).partial_cmp(&(b.min.y, b.min.x)).unwrap());
+        assert_eq!(
+            painted.len(),
+            expected.len(),
+            "painter emitted {} caret quads, soft/GPU emit {}",
+            painted.len(),
+            expected.len()
+        );
+        for (painted, expected) in painted.iter().zip(&expected) {
+            assert_eq!(painted.min, expected.min);
+            assert_eq!(painted.max, expected.max);
+        }
+    }
+
+    /// At a fractional cell origin the inverted glyph must snap from the cell
+    /// origin `paint_cells` uses, not from the inset fill rect.
+    #[test]
+    fn painter_caret_glyph_keeps_unsnapped_cell_origin() {
+        for ppp in [1.25f32, 1.5] {
+            let (ctx, mut atlas, theme, snapshot) = caret_fixture();
+            ctx.set_pixels_per_point(ppp);
+            let metrics = atlas.metrics();
+            let glyph = atlas.glyph('A', GlyphStyle::Regular).expect("rasterized A");
+            let snap = |value: f32| (value * ppp).round() / ppp;
+            let mut checked = 0;
+            for step in 0..50 {
+                let origin = pos2(4.0 + step as f32 * 0.1, 3.0 + step as f32 * 0.13);
+                let cell = cell_rect(origin, &metrics, 1, 1);
+                let fill = cursor_fill_rect(snap_rect(cell, ppp), ppp);
+                let expected = snap(cell.min.x + glyph.offset.x);
+                let shifted = snap(fill.min.x + glyph.offset.x);
+                if (expected - shifted).abs() < 1e-3 {
+                    continue;
+                }
+                let meshes = painted_meshes(&ctx, |painter| {
+                    paint_cursor(
+                        painter, &mut atlas, &snapshot, theme, origin, &metrics, 4, 2, ppp,
+                    );
+                });
+                assert_eq!(meshes.len(), 1, "one inverted glyph quad");
+                let painted = meshes[0].vertices[0].pos.x;
+                assert!(
+                    (painted - expected).abs() < 1e-3,
+                    "ppp {ppp}: inverted glyph at {painted}, expected {expected} \
+                     (inset fill would put it at {shifted})"
+                );
+                checked += 1;
+                break;
+            }
+            assert!(
+                checked > 0,
+                "ppp {ppp}: no fractional origin separated the cell from the fill"
+            );
+        }
     }
 }
