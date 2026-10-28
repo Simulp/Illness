@@ -29,8 +29,9 @@ const ESC: u8 = 0x1b;
 /// CAN and SUB abort any control string, exactly like the real parser.
 const CAN: u8 = 0x18;
 const SUB: u8 = 0x1a;
-/// Upper bound on bracketed-paste content before the scanner gives up. A stray
-/// `CSI 200 ~` in output must not swallow every later query for the tab's life.
+/// Upper bound on bracketed-paste bytes the scanner keeps counting. Past it the run
+/// stays paste until the real end marker (or CAN/SUB), so an over-budget payload can
+/// never fall back to ground and re-enable query answering or DEC 2031 detection.
 const PASTE_BYTE_BUDGET: usize = 1024 * 1024;
 /// Parameter bytes kept for one CSI sequence.
 const CSI_PARAMS_CAPACITY: usize = 32;
@@ -169,8 +170,8 @@ impl QueryScanner {
 
     /// Return to the ground state, dropping any partial sequence and DEC mode 2031.
     ///
-    /// [`crate::Session::reset_terminal`] calls this together with an RIS write, so a
-    /// scanner that was mid-sequence or inside a pasted block starts over cleanly.
+    /// [`crate::Session::reset_terminal`] calls this, so a scanner that was
+    /// mid-sequence or inside a pasted block starts over cleanly.
     pub(crate) fn reset(&mut self) {
         self.state = State::Ground;
         self.csi.reset();
@@ -312,11 +313,14 @@ impl QueryScanner {
     /// marker is recognised. `CSI 16 t`, XTVERSION, and DEC mode 2031 all stay
     /// suppressed until ground state is reached again.
     fn paste_byte(&mut self, byte: u8) -> State {
+        // The budget bounds only the byte counter. Past it the run stays paste until
+        // the real end marker or CAN/SUB, so an over-budget payload can never fall
+        // back to ground and re-enable query answering or DEC 2031 detection.
         self.paste_len = self.paste_len.saturating_add(1);
-        if self.paste_len > PASTE_BYTE_BUDGET {
-            // A stray start marker must not swallow output for the tab's lifetime.
+        if self.paste_len == PASTE_BYTE_BUDGET.saturating_add(1) {
+            // Stop carrying a marker candidate across the boundary; the next ESC
+            // starts a fresh one, and the run is still paste.
             self.paste_seq_len = 0;
-            return State::Ground;
         }
 
         // No candidate sequence in progress: only ESC can start one.
@@ -391,12 +395,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Reader-visible wrapper state, shared with [`crate::Session`] so a reset can clear
-/// the scanner and drop replies a wedged child never accepted.
+/// the scanner and close a reply the child accepted only partly.
 pub(crate) struct QueryShared {
     scanner: QueryScanner,
     /// Replies accepted by the scanner but not written in full yet. Kept here so a
     /// short write never truncates an unterminated DCS in the child's stdin.
     pending: Vec<u8>,
+    /// Whether at least part of `pending` already reached the child. Only then does a
+    /// reset have to close an abandoned sequence; bytes the child never read clear
+    /// silently.
+    partial_written: bool,
 }
 
 impl QueryShared {
@@ -407,6 +415,7 @@ impl QueryShared {
         Self {
             scanner: QueryScanner::new(color_scheme_reporting, color_scheme_generation),
             pending: Vec::new(),
+            partial_written: false,
         }
     }
 
@@ -414,9 +423,26 @@ impl QueryShared {
     ///
     /// A reply that was only partly written is abandoned mid-sequence, so its
     /// remainder is replaced by the string terminator instead of being truncated.
+    /// Bytes the child never accepted are cleared without a terminator.
     pub(crate) fn reset(&mut self) {
         self.scanner.reset();
-        abort_pending(&mut self.pending);
+        abort_pending(&mut self.pending, self.partial_written);
+        self.partial_written = false;
+    }
+
+    /// Write whatever the child accepts from `pending`, updating the partial-write flag.
+    fn flush(&mut self, writer: &mut impl Write) {
+        flush_replies(writer, &mut self.pending, &mut self.partial_written);
+    }
+
+    /// Append scanner replies and write what the child accepts right now.
+    fn queue(&mut self, writer: &mut impl Write, replies: &[u8]) {
+        queue_replies(
+            writer,
+            &mut self.pending,
+            replies,
+            &mut self.partial_written,
+        );
     }
 
     /// Test hook: feed the scanner without a PTY.
@@ -445,7 +471,12 @@ impl QueryShared {
 /// keeps the unwritten remainder in `pending`, bounded by [`PENDING_REPLY_CAPACITY`],
 /// and the next [`QueryReader::read`] flushes it before reading. Dropping the tail
 /// would leave an unterminated DCS in the child's stdin.
-fn queue_replies(writer: &mut impl Write, pending: &mut Vec<u8>, replies: &[u8]) {
+fn queue_replies(
+    writer: &mut impl Write,
+    pending: &mut Vec<u8>,
+    replies: &[u8],
+    partial_written: &mut bool,
+) {
     if replies.is_empty() {
         return;
     }
@@ -458,26 +489,34 @@ fn queue_replies(writer: &mut impl Write, pending: &mut Vec<u8>, replies: &[u8])
         return;
     }
     pending.extend_from_slice(replies);
-    flush_replies(writer, pending);
+    flush_replies(writer, pending, partial_written);
 }
 
 /// Closes a reply that was abandoned after a partial write, so the child's parser
 /// is not left waiting inside an unterminated DCS, APC, or CSI.
 const STRING_TERMINATOR: &[u8] = b"\x1b\\";
 
-/// Replace an abandoned reply tail with the string terminator.
+/// Replace an abandoned reply tail with the string terminator when the child already
+/// received part of it.
 ///
-/// An empty buffer stays empty: nothing was mid-sequence, so there is nothing to close.
-fn abort_pending(pending: &mut Vec<u8>) {
+/// A buffer that was never written clears silently: nothing is mid-sequence in the
+/// child's parser, so a terminator would be stray input.
+fn abort_pending(pending: &mut Vec<u8>, partial_written: bool) {
     if pending.is_empty() {
         return;
     }
     pending.clear();
-    pending.extend_from_slice(STRING_TERMINATOR);
+    if partial_written {
+        pending.extend_from_slice(STRING_TERMINATOR);
+    }
 }
 
 /// Write as much of `pending` as the child accepts, retaining the remainder.
-fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>) {
+///
+/// `partial_written` is set as soon as a write accepts only part of the buffer and
+/// cleared once nothing is left, so a later abort knows whether the child is
+/// mid-sequence.
+fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>, partial_written: &mut bool) {
     let mut retried = false;
     while !pending.is_empty() {
         match writer.write(pending) {
@@ -489,16 +528,21 @@ fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>) {
                 return;
             }
             Ok(written) => {
-                pending.drain(..written.min(pending.len()));
+                let written = written.min(pending.len());
+                pending.drain(..written);
                 if !pending.is_empty() {
                     // Short write: keep the rest for the next read or write instead
                     // of blocking here or truncating the tail of a reply.
+                    if written > 0 {
+                        *partial_written = true;
+                    }
                     log::debug!(
                         "short terminal query reply write; keeping {} bytes",
                         pending.len()
                     );
                     return;
                 }
+                *partial_written = false;
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {
                 if retried {
@@ -513,7 +557,8 @@ fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>) {
             }
             Err(error) => {
                 log::debug!("failed to answer terminal query: {error}");
-                abort_pending(pending);
+                abort_pending(pending, *partial_written);
+                *partial_written = false;
                 return;
             }
         }
@@ -535,7 +580,7 @@ impl<P: EventedPty> Read for QueryReader<P> {
         // Replies a short write left behind go out before anything new is read.
         {
             let mut state = lock(&self.state);
-            flush_replies(pty.writer(), &mut state.pending);
+            state.flush(pty.writer());
         }
 
         let read = pty.reader().read(buf)?;
@@ -544,7 +589,7 @@ impl<P: EventedPty> Read for QueryReader<P> {
             let mut replies = Vec::new();
             let mut state = lock(&self.state);
             state.scanner.feed(&buf[..read], cell_px, &mut replies);
-            queue_replies(pty.writer(), &mut state.pending, &replies);
+            state.queue(pty.writer(), &replies);
         }
 
         Ok(read)
@@ -565,7 +610,7 @@ impl<P: EventedPty> Write for QueryWriter<P> {
         // Replies always precede input.
         {
             let mut state = lock(&self.state);
-            flush_replies(pty.writer(), &mut state.pending);
+            state.flush(pty.writer());
         }
         pty.writer().write(buf)
     }
@@ -574,7 +619,7 @@ impl<P: EventedPty> Write for QueryWriter<P> {
         let mut pty = lock(&self.pty);
         {
             let mut state = lock(&self.state);
-            flush_replies(pty.writer(), &mut state.pending);
+            state.flush(pty.writer());
         }
         pty.writer().flush()
     }
@@ -621,7 +666,7 @@ impl<P: EventedPty> QueryAnsweringPty<P> {
     }
 
     /// Handle shared with [`crate::Session`] so `reset_terminal` can clear the
-    /// scanner and drop replies the child never accepted.
+    /// scanner and close a reply the child accepted only partly.
     pub(crate) fn query_state_handle(&self) -> Arc<Mutex<QueryShared>> {
         self.state.clone()
     }
@@ -980,17 +1025,60 @@ mod tests {
     }
 
     #[test]
-    fn stray_paste_marker_expires_after_the_byte_budget() {
+    fn stray_paste_marker_suppresses_output_past_the_byte_budget() {
         let (mut scanner, _reporting) = new_scanner();
         assert!(feed(&mut scanner, b"\x1b[200~", (8, 16)).is_empty());
         assert!(
             feed(&mut scanner, &vec![b'x'; PASTE_BYTE_BUDGET], (8, 16)).is_empty(),
             "content inside the budget is paste"
         );
-        // One byte past the budget aborts, so later output is scanned again.
-        let mut out = feed(&mut scanner, b"x", (8, 16));
-        out.extend(feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)));
-        assert_eq!(out, b"\x1b[6;16;8t");
+        // Past the budget the run is still paste: a query here must stay silent.
+        assert!(feed(&mut scanner, b"x\x1b[16t", (8, 16)).is_empty());
+        // Only the real end marker (or CAN/SUB) returns to ground.
+        assert!(feed(&mut scanner, b"\x1b[201~", (8, 16)).is_empty());
+        assert_eq!(
+            feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)),
+            b"\x1b[6;16;8t"
+        );
+    }
+
+    #[test]
+    fn over_budget_paste_never_answers_or_enables_2031() {
+        let (mut scanner, reporting, generation) = new_scanner_with_generation();
+        assert!(feed(&mut scanner, b"\x1b[200~", (8, 16)).is_empty());
+
+        // 1.2 MiB of payload with a cell-size query and a 2031 enable near the end.
+        let mut run = vec![b'x'; PASTE_BYTE_BUDGET + 200 * 1024];
+        run.extend_from_slice(b"\x1b[16t\x1b[?2031h");
+        assert!(feed(&mut scanner, &run, (8, 16)).is_empty());
+
+        assert!(!reporting.load(Ordering::Acquire), "paste enabled 2031");
+        assert_eq!(generation.load(Ordering::Acquire), 0);
+        assert!(
+            feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)).is_empty(),
+            "an over-budget paste re-enabled query answering"
+        );
+
+        // The real end marker still returns the scanner to ground.
+        assert!(feed(&mut scanner, b"\x1b[201~", (8, 16)).is_empty());
+        assert_eq!(
+            feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)),
+            b"\x1b[6;16;8t"
+        );
+    }
+
+    #[test]
+    fn over_budget_paste_ends_at_can_or_sub() {
+        for abort in [CAN, SUB] {
+            let (mut scanner, _reporting) = new_scanner();
+            assert!(feed(&mut scanner, b"\x1b[200~", (8, 16)).is_empty());
+            assert!(feed(&mut scanner, &vec![b'x'; PASTE_BYTE_BUDGET + 1024], (8, 16)).is_empty());
+            assert!(feed(&mut scanner, &[abort], (8, 16)).is_empty());
+            assert_eq!(
+                feed(&mut scanner, CELL_SIZE_QUERY, (8, 16)),
+                b"\x1b[6;16;8t"
+            );
+        }
     }
 
     #[test]
@@ -1101,16 +1189,19 @@ mod tests {
             ..MockWriter::default()
         };
         let mut pending = Vec::new();
-        queue_replies(&mut writer, &mut pending, b"reply");
+        let mut partial = false;
+        queue_replies(&mut writer, &mut pending, b"reply", &mut partial);
         assert_eq!(writer.written, b"re");
         assert_eq!(pending, b"ply");
         assert_eq!(writer.calls, 1);
+        assert!(partial, "a short write reached the child");
 
         // The next read flushes the remainder instead of writing a new reply first.
         writer.accept = None;
-        flush_replies(&mut writer, &mut pending);
+        flush_replies(&mut writer, &mut pending, &mut partial);
         assert_eq!(writer.written, b"reply");
         assert!(pending.is_empty());
+        assert!(!partial, "a complete reply needs no abort");
         assert_eq!(writer.calls, 2);
     }
 
@@ -1121,7 +1212,8 @@ mod tests {
             ..MockWriter::default()
         };
         let mut pending = Vec::new();
-        queue_replies(&mut writer, &mut pending, b"reply");
+        let mut partial = false;
+        queue_replies(&mut writer, &mut pending, b"reply", &mut partial);
         assert_eq!(writer.written, b"reply");
         assert!(pending.is_empty());
         assert_eq!(writer.calls, 2);
@@ -1134,12 +1226,14 @@ mod tests {
             ..MockWriter::default()
         };
         let mut pending = Vec::new();
-        queue_replies(&mut writer, &mut pending, b"reply");
+        let mut partial = false;
+        queue_replies(&mut writer, &mut pending, b"reply", &mut partial);
         assert!(writer.written.is_empty());
         assert_eq!(pending, b"reply");
+        assert!(!partial, "nothing was written, so nothing is mid-sequence");
         assert_eq!(writer.calls, 2);
 
-        flush_replies(&mut writer, &mut pending);
+        flush_replies(&mut writer, &mut pending, &mut partial);
         assert_eq!(writer.written, b"reply");
         assert!(pending.is_empty());
     }
@@ -1151,14 +1245,16 @@ mod tests {
             ..MockWriter::default()
         };
         let mut pending = Vec::new();
-        queue_replies(&mut writer, &mut pending, b"reply");
+        let mut partial = false;
+        queue_replies(&mut writer, &mut pending, b"reply", &mut partial);
         assert!(writer.written.is_empty(), "no truncated prefix was emitted");
         assert_eq!(pending, b"reply");
+        assert!(!partial, "an unread reply was never written");
 
         // Overflowing the bound drops the new reply, never the retained bytes.
         let chunk = vec![b'x'; 4096];
         for _ in 0..(PENDING_REPLY_CAPACITY / chunk.len() + 4) {
-            queue_replies(&mut writer, &mut pending, &chunk);
+            queue_replies(&mut writer, &mut pending, &chunk, &mut partial);
         }
         assert!(pending.len() <= PENDING_REPLY_CAPACITY);
         assert!(pending.starts_with(b"reply"));
@@ -1167,7 +1263,7 @@ mod tests {
         // Once the child drains, the retained bytes arrive whole.
         let retained = pending.clone();
         writer.accept = None;
-        flush_replies(&mut writer, &mut pending);
+        flush_replies(&mut writer, &mut pending, &mut partial);
         assert!(pending.is_empty());
         assert_eq!(writer.written, retained);
     }
@@ -1180,6 +1276,7 @@ mod tests {
         assert!(!state.scanner_in_ground(), "scanner is inside a paste run");
 
         state.pending.extend_from_slice(b"\x1bP>|Illness");
+        state.partial_written = true;
         assert!(!state.pending_for_test().is_empty());
 
         state.reset();
@@ -1188,6 +1285,22 @@ mod tests {
         assert!(!reporting.load(Ordering::Acquire));
         // The truncated DCS is closed rather than left unterminated in the child.
         assert_eq!(state.pending_for_test(), STRING_TERMINATOR);
+        assert!(!state.partial_written);
+    }
+
+    #[test]
+    fn reset_clears_an_unwritten_reply_without_a_terminator() {
+        let (mut state, _reporting, _generation) = new_shared();
+        // Queued by the scanner but never accepted by the child.
+        state.pending.extend_from_slice(b"\x1bP>|Illness");
+        assert!(!state.partial_written);
+
+        state.reset();
+
+        assert!(
+            state.pending_for_test().is_empty(),
+            "a reply the child never read must clear silently"
+        );
     }
 
     #[test]
@@ -1201,8 +1314,22 @@ mod tests {
     fn io_error_aborts_a_partial_reply_instead_of_truncating_it() {
         let mut writer = FailingWriter;
         let mut pending = b"\x1bP>|Illness".to_vec();
-        flush_replies(&mut writer, &mut pending);
+        let mut partial = true;
+        flush_replies(&mut writer, &mut pending, &mut partial);
         assert_eq!(pending, STRING_TERMINATOR);
+        assert!(!partial);
+    }
+
+    #[test]
+    fn io_error_on_an_unwritten_reply_clears_it_silently() {
+        let mut writer = FailingWriter;
+        let mut pending = b"\x1bP>|Illness".to_vec();
+        let mut partial = false;
+        flush_replies(&mut writer, &mut pending, &mut partial);
+        assert!(
+            pending.is_empty(),
+            "no terminator for bytes the child never saw"
+        );
     }
 
     #[test]
