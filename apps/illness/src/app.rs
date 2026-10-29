@@ -2431,11 +2431,16 @@ impl IllnessApp {
                     tab.exit_status
                 );
             } else {
+                log::info!(
+                    "removing exited tab {index} ({}): {elapsed:?} since spawn, exit: {:?}, user acted: {}",
+                    tab.profile_name,
+                    tab.exit_status,
+                    tab.user_acted
+                );
                 exited.push(index);
             }
         }
         for index in exited.into_iter().rev() {
-            log::debug!("removing exited tab {index}");
             self.remove_tab(index);
         }
     }
@@ -2928,7 +2933,10 @@ impl IllnessApp {
                     }
                     // `is_exited` is set before the event is sent; the tab is
                     // handled in `sync_tabs`, so only the status is recorded.
-                    SessionEvent::ChildExit(status) => tab.exit_status = Some(status),
+                    SessionEvent::ChildExit(status) => {
+                        log::info!("terminal session reported child exit with status {status}");
+                        tab.exit_status = Some(status);
+                    }
                     SessionEvent::Exit => {}
                     SessionEvent::CursorBlinkingChange
                     | SessionEvent::MouseCursorDirty
@@ -5263,17 +5271,17 @@ fn show_recovery_card(
 /// Whether an exited shell should be kept with a recovery card instead of
 /// being removed.
 ///
-/// Recovery is limited to the startup window: an unattended shell that exits
-/// ten minutes later is normal, not a broken profile. Inside the window only a
-/// confirmed clean exit (`Some(0)`) after real input closes the tab. A missing
-/// status (`None`) is always recovery because the child-exit event may not have
-/// reached the UI yet, and treating that race as a normal exit hid failures.
+/// An abnormal exit always keeps the tab for recovery, however old it is: a missing
+/// status (`None`) is a race because the child-exit event may not have reached the UI
+/// yet, and a non-zero status is a crash. Treating either as a normal exit silently
+/// removed a long-lived tab.
+///
+/// Only a confirmed clean exit (`Some(0)`) uses the age/input heuristic: inside the
+/// startup window it is recovery unless the user actually typed, and after the window
+/// an unattended shell that exits is normal, not a broken profile.
 fn needs_recovery(elapsed: Duration, user_acted: bool, exit_status: Option<i32>) -> bool {
-    if elapsed > STARTUP_RECOVERY_WINDOW {
-        return false;
-    }
     match exit_status {
-        Some(0) => !user_acted,
+        Some(0) => elapsed <= STARTUP_RECOVERY_WINDOW && !user_acted,
         Some(_) | None => true,
     }
 }
@@ -7316,9 +7324,19 @@ mod tests {
         assert!(needs_recovery(Duration::from_millis(200), true, None));
         // A non-zero status inside the window is still a failure.
         assert!(needs_recovery(Duration::from_millis(200), true, Some(1)));
-        // After the startup window an unattended normal exit is expected.
+        // After the startup window an unattended clean exit is expected.
         assert!(!needs_recovery(Duration::from_secs(600), false, Some(0)));
         assert!(!needs_recovery(
+            STARTUP_RECOVERY_WINDOW + Duration::from_millis(1),
+            false,
+            Some(0)
+        ));
+        // An abnormal exit is never a normal exit, however old the tab is.
+        assert!(needs_recovery(Duration::from_secs(600), true, Some(1)));
+        assert!(needs_recovery(Duration::from_secs(600), false, Some(1)));
+        assert!(needs_recovery(Duration::from_secs(600), true, None));
+        assert!(needs_recovery(Duration::from_secs(600), false, None));
+        assert!(needs_recovery(
             STARTUP_RECOVERY_WINDOW + Duration::from_millis(1),
             false,
             None

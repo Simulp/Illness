@@ -12,6 +12,7 @@
 use std::io::{self, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{OnResize, WindowSize};
 use alacritty_terminal::tty::{ChildEvent, EventedPty, EventedReadWrite};
@@ -42,6 +43,9 @@ const CSI_PARAMS_CAPACITY: usize = 32;
 const PASTE_SEQ_CAPACITY: usize = CSI_PARAMS_CAPACITY + 4;
 /// Upper bound on replies retained for a child that is not draining stdin.
 const PENDING_REPLY_CAPACITY: usize = 64 * 1024;
+/// A reply that sat unwritten this long is stale. Delivering it when the user finally
+/// types would push an `ESC`-prefixed sequence into a TUI that never asked for it then.
+const PENDING_REPLY_STALE_AFTER: Duration = Duration::from_secs(2);
 
 /// Pack a cell size into one atomic slot so the reader and `Session::resize` share it.
 pub(crate) fn pack_cell_px(cell_px: (u16, u16)) -> u32 {
@@ -399,6 +403,10 @@ pub(crate) struct QueryShared {
     /// Replies accepted by the scanner but not written in full yet. Kept here so a
     /// short write never truncates an unterminated DCS in the child's stdin.
     pending: Vec<u8>,
+    /// When the oldest unwritten byte in [`Self::pending`] was queued. `None` while
+    /// nothing is pending. Used to drop replies that went stale during a long idle
+    /// instead of delivering them just as the user starts typing.
+    pending_since: Option<Instant>,
     /// Whether at least part of `pending` already reached the child. Only then does a
     /// reset have to close an abandoned sequence; bytes the child never read clear
     /// silently.
@@ -419,6 +427,7 @@ impl QueryShared {
         Self {
             scanner: QueryScanner::new(color_scheme_reporting, color_scheme_generation),
             pending: Vec::new(),
+            pending_since: None,
             partial_written: false,
             abort_owed: false,
             abort_written: 0,
@@ -438,6 +447,7 @@ impl QueryShared {
             self.abort_owed = true;
         }
         self.pending.clear();
+        self.pending_since = None;
         self.partial_written = false;
     }
 
@@ -446,7 +456,37 @@ impl QueryShared {
         if self.abort_owed && !self.write_abort(writer) {
             return;
         }
+        self.drop_stale_pending();
         flush_replies(writer, &mut self.pending, &mut self.partial_written);
+        if self.pending.is_empty() {
+            self.pending_since = None;
+        }
+    }
+
+    /// Drop a reply that has been waiting longer than [`PENDING_REPLY_STALE_AFTER`].
+    ///
+    /// A reply short-filled behind a child that stopped reading can sit for a long
+    /// idle. Flushing it ahead of the next keystroke would deliver an `ESC`-prefixed
+    /// sequence to a TUI that never asked for it at that moment. If part of it already
+    /// reached the child, a string terminator stays owed so the child's parser is not
+    /// left inside an unterminated sequence.
+    fn drop_stale_pending(&mut self) {
+        let Some(since) = self.pending_since else {
+            return;
+        };
+        if since.elapsed() < PENDING_REPLY_STALE_AFTER {
+            return;
+        }
+        log::debug!(
+            "dropping stale terminal query reply, {} bytes",
+            self.pending.len()
+        );
+        if self.partial_written {
+            self.abort_owed = true;
+        }
+        self.pending.clear();
+        self.pending_since = None;
+        self.partial_written = false;
     }
 
     /// Append scanner replies and write what the child accepts right now.
@@ -461,6 +501,9 @@ impl QueryShared {
                 self.pending.len()
             );
             return;
+        }
+        if self.pending.is_empty() {
+            self.pending_since = Some(Instant::now());
         }
         self.pending.extend_from_slice(replies);
         self.flush(writer);
@@ -515,6 +558,14 @@ impl QueryShared {
     #[cfg(test)]
     pub(crate) fn abort_owed_for_test(&self) -> bool {
         self.abort_owed
+    }
+
+    /// Test hook: pretend the oldest pending reply was queued `age` ago.
+    #[cfg(test)]
+    pub(crate) fn backdate_pending_for_test(&mut self, age: Duration) {
+        if self.pending_since.is_some() {
+            self.pending_since = Instant::now().checked_sub(age).or(self.pending_since);
+        }
     }
 }
 
@@ -664,7 +715,8 @@ impl<P: EventedPty> Write for QueryWriter<P> {
         let mut pty = lock(&self.pty);
         // A child that waits for the rest of a reply without writing again would
         // otherwise never get it, and a keystroke would jump ahead of the tail.
-        // Replies always precede input.
+        // Fresh replies always precede input; a reply that went stale during an
+        // idle is dropped by `flush` instead of arriving with the keystroke.
         {
             let mut state = lock(&self.state);
             state.flush(pty.writer());
@@ -1324,6 +1376,63 @@ mod tests {
         flush_replies(&mut writer, &mut pending, &mut partial);
         assert!(pending.is_empty());
         assert_eq!(writer.written, retained);
+    }
+
+    #[test]
+    fn fresh_pending_reply_still_flushes_before_input() {
+        let (mut state, _reporting, _generation) = new_shared();
+        let mut writer = MockWriter {
+            accept: Some(0),
+            ..MockWriter::default()
+        };
+        state.queue(&mut writer, b"\x1b[6;16;8t");
+        assert!(writer.written.is_empty(), "nothing was accepted yet");
+
+        // Written well inside the stale window: it goes out ahead of the input that
+        // triggered the flush, exactly as before.
+        state.backdate_pending_for_test(Duration::from_millis(500));
+        writer.accept = None;
+        state.flush(&mut writer);
+        assert_eq!(writer.written, b"\x1b[6;16;8t");
+        assert!(state.pending_for_test().is_empty());
+    }
+
+    #[test]
+    fn stale_pending_reply_is_dropped_instead_of_flushed() {
+        let (mut state, _reporting, _generation) = new_shared();
+        let mut writer = MockWriter {
+            accept: Some(0),
+            ..MockWriter::default()
+        };
+        state.queue(&mut writer, b"\x1b[6;16;8t");
+        state.queue(&mut writer, XTVERSION_REPLY.as_bytes());
+        state.backdate_pending_for_test(PENDING_REPLY_STALE_AFTER + Duration::from_secs(600));
+
+        // The child drained in the meantime, but the reply aged out during the idle.
+        writer.accept = None;
+        state.flush(&mut writer);
+        assert!(writer.written.is_empty(), "a stale reply reached the child");
+        assert!(state.pending_for_test().is_empty());
+        assert!(!state.abort_owed_for_test());
+
+        // The write path still delivers replies queued from now on.
+        state.queue(&mut writer, b"fresh");
+        assert_eq!(writer.written, b"fresh");
+    }
+
+    #[test]
+    fn bounded_pending_buffer_is_unchanged_by_staleness_tracking() {
+        let (mut state, _reporting, _generation) = new_shared();
+        let mut writer = MockWriter {
+            accept: Some(0),
+            ..MockWriter::default()
+        };
+        let chunk = vec![b'x'; 4096];
+        for _ in 0..(PENDING_REPLY_CAPACITY / chunk.len() + 4) {
+            state.queue(&mut writer, &chunk);
+        }
+        assert!(state.pending_for_test().len() <= PENDING_REPLY_CAPACITY);
+        assert!(writer.written.is_empty());
     }
 
     #[test]
