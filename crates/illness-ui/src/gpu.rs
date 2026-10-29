@@ -1,10 +1,13 @@
 //! GPU glyph and fill compositor for the terminal grid.
 //!
 //! The CPU [`crate::soft`] pass keeps base/cell backgrounds and
-//! underline/strike decorations. Selection, search, and cursor fills are solid
-//! quads drawn here, before glyph quads, so they never invalidate the CPU
-//! surface. Glyph quads sample a dedicated atlas of grayscale coverage and
-//! color (premultiplied RGBA) glyphs.
+//! underline/strike decorations. Selection and search fills are solid quads
+//! drawn here before the glyph quads. The block-caret fill is a solid quad
+//! drawn after the glyph group so the caret cell's normal ink is covered, with
+//! the inverted caret glyph on top of it; beam and underline carets are drawn
+//! last. All of them avoid invalidating the CPU surface. Glyph quads sample a
+//! dedicated atlas of grayscale coverage and color (premultiplied RGBA)
+//! glyphs.
 //!
 //! Mask glyphs are one coverage byte per pixel and use ordinary premultiplied
 //! alpha blending: `fg * coverage` over the destination, with coverage folded
@@ -14,10 +17,12 @@
 //! Both use nearest sampling and physical-pixel quad positions, so atlas
 //! texels map 1:1 to screen pixels.
 //!
-//! Vertex data is cached by a content fingerprint and uploaded into a
-//! three-slot grow-only buffer ring; unchanged frames rebuild and upload
-//! nothing. wgpu resources are created lazily in `prepare` on the render
-//! thread. If the atlas overflows or shared state is poisoned,
+//! Vertex data is cached by two content fingerprints (glyph content and
+//! cursor/fill overlays) and uploaded into per-group three-slot grow-only
+//! buffer rings. A blink or caret move therefore rebuilds and uploads only the
+//! small overlay stream, never the full grid's glyph quads. Unchanged groups
+//! rebuild and upload nothing. wgpu resources are created lazily in `prepare`
+//! on the render thread. If the atlas overflows or shared state is poisoned,
 //! [`GpuText::build_frame`] returns `None` and the caller keeps CPU text for
 //! the whole frame.
 
@@ -47,15 +52,40 @@ const MIN_VERTEX_BYTES: u64 = 4096;
 /// Number of vertex buffers; one is uploaded while earlier ones may still be
 /// read by submitted frames.
 const SLOT_COUNT: usize = 3;
-/// Solid quads (selection, search, block cursor) are drawn before glyphs.
-const LAYER_FILLS: usize = 0;
-/// Grayscale mask glyphs.
-const LAYER_MASK: usize = 1;
+/// Grayscale mask glyphs. The glyph group owns the first two layers so its
+/// bytes stay at fixed offsets in the glyph vertex buffer.
+const LAYER_MASK: usize = 0;
 /// Color glyphs (emoji).
-const LAYER_COLOR: usize = 2;
-/// Beam and underline cursor fills are drawn over glyphs.
-const LAYER_CURSOR: usize = 3;
-const LAYER_COUNT: usize = 4;
+const LAYER_COLOR: usize = 1;
+/// Selection and search quads. Overlay group, drawn under the glyphs.
+const LAYER_FILLS: usize = 2;
+/// The block caret's fill. Overlay group, drawn over the glyph group so the
+/// caret cell's normal ink is covered before the inverted glyph lands.
+const LAYER_CARET_FILL: usize = 3;
+/// The inverted block-caret glyph, drawn over the caret fill but rebuilt with
+/// the cursor.
+const LAYER_CARET_MASK: usize = 4;
+/// Beam and underline cursor fills are drawn over glyphs. Overlay group.
+const LAYER_CURSOR: usize = 5;
+const LAYER_COUNT: usize = 6;
+
+/// Vertex layers that only change with grid content.
+const GLYPH_LAYERS: std::ops::Range<usize> = LAYER_MASK..LAYER_COLOR + 1;
+/// Vertex layers that change with fills or the cursor.
+const OVERLAY_LAYERS: std::ops::Range<usize> = LAYER_FILLS..LAYER_COUNT;
+
+/// Layers in paint order, bottom to top. Selection and search stay under the
+/// glyphs; the block-caret fill comes next so the caret cell's normal ink is
+/// covered, then the inverted caret glyph, then beam/underline. Overlay layers
+/// appear in ascending index order, which is how `paint` finds their vertices.
+const STACK_ORDER: [usize; LAYER_COUNT] = [
+    LAYER_FILLS,
+    LAYER_MASK,
+    LAYER_COLOR,
+    LAYER_CARET_FILL,
+    LAYER_CARET_MASK,
+    LAYER_CURSOR,
+];
 
 const SHADER: &str = r#"
 struct VertexInput {
@@ -279,69 +309,141 @@ impl GlyphCache {
     }
 }
 
-/// Reusable vertex scratch layers plus the assembled stream for one frame.
-///
-/// `layers` keeps its capacity across rebuilds and the assembled `vertices`
-/// grows to the high-water mark, so a changed frame does not allocate a new
-/// buffer.
-struct VertexStream {
-    fingerprint: Option<u64>,
+/// Content key and atlas generation for one independently rebuilt group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupKey {
+    fingerprint: u64,
     generation: u64,
+}
+
+/// Which vertex groups a rebuild covers.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Rebuilt {
+    glyph: bool,
+    overlay: bool,
+}
+
+impl Rebuilt {
+    fn any(self) -> bool {
+        self.glyph || self.overlay
+    }
+}
+
+/// Reusable vertex scratch layers plus the two assembled streams for one
+/// frame.
+///
+/// `layers` keeps its capacity across rebuilds and the assembled buffers grow
+/// to the high-water mark, so a changed group does not allocate a new buffer.
+/// The glyph group ([`GLYPH_LAYERS`]) and the overlay group
+/// ([`OVERLAY_LAYERS`]) are keyed separately: a blink or caret move rebuilds
+/// and uploads only the overlay stream.
+struct VertexStream {
+    glyph_key: Option<GroupKey>,
+    overlay_key: Option<GroupKey>,
     layers: [Vec<u8>; LAYER_COUNT],
-    vertices: Vec<u8>,
+    glyph: Vec<u8>,
+    overlay: Vec<u8>,
     counts: [u32; LAYER_COUNT],
-    slot: usize,
+    glyph_slot: usize,
+    overlay_slot: usize,
+    glyph_rebuilds: u64,
+    overlay_rebuilds: u64,
 }
 
 impl Default for VertexStream {
     fn default() -> Self {
         Self {
-            fingerprint: None,
-            generation: 0,
+            glyph_key: None,
+            overlay_key: None,
             layers: std::array::from_fn(|_| Vec::new()),
-            vertices: Vec::new(),
+            glyph: Vec::new(),
+            overlay: Vec::new(),
             counts: [0; LAYER_COUNT],
-            slot: 0,
+            glyph_slot: 0,
+            overlay_slot: 0,
+            glyph_rebuilds: 0,
+            overlay_rebuilds: 0,
         }
     }
 }
 
 impl VertexStream {
-    /// Rebuilds only when the content fingerprint or atlas generation changed.
-    /// Returns `true` when new vertices must be uploaded.
+    /// Rebuilds only the groups whose key or atlas generation changed. A
+    /// glyph rebuild always rebuilds the overlay too, since both come from
+    /// the same cell pass. Returns which groups now need uploading.
+    #[allow(clippy::too_many_arguments)]
     fn update(
         &mut self,
-        fingerprint: u64,
+        glyph_fingerprint: u64,
+        overlay_fingerprint: u64,
         generation: u64,
         surface_size: [u32; 2],
         material_alpha: u8,
-        build: impl FnOnce(&mut VertexBuilder),
-    ) -> bool {
-        if self.fingerprint == Some(fingerprint) && self.generation == generation {
-            return false;
+        build: impl FnOnce(&mut VertexBuilder, Rebuilt),
+    ) -> Rebuilt {
+        let glyph_key = GroupKey {
+            fingerprint: glyph_fingerprint,
+            generation,
+        };
+        let overlay_key = GroupKey {
+            fingerprint: overlay_fingerprint,
+            generation,
+        };
+        let glyph_changed = self.glyph_key != Some(glyph_key);
+        let rebuilt = Rebuilt {
+            glyph: glyph_changed,
+            overlay: glyph_changed || self.overlay_key != Some(overlay_key),
+        };
+        if !rebuilt.any() {
+            return rebuilt;
         }
 
-        let layers = std::array::from_fn(|index| std::mem::take(&mut self.layers[index]));
-        let mut builder = VertexBuilder::new(surface_size, material_alpha, layers);
-        build(&mut builder);
+        let layers = std::mem::take(&mut self.layers);
+        let mut builder = VertexBuilder::for_groups(surface_size, material_alpha, layers, rebuilt);
+        build(&mut builder, rebuilt);
         let (counts, layers) = builder.finish();
-
-        self.vertices.clear();
-        for layer in &layers {
-            self.vertices.extend_from_slice(layer);
-        }
         self.layers = layers;
         self.counts = counts;
-        self.fingerprint = Some(fingerprint);
-        self.generation = generation;
-        self.slot = (self.slot + 1) % SLOT_COUNT;
-        true
+
+        if rebuilt.glyph {
+            self.glyph.clear();
+            for index in GLYPH_LAYERS {
+                self.glyph.extend_from_slice(&self.layers[index]);
+            }
+            self.glyph_key = Some(glyph_key);
+            self.glyph_slot = (self.glyph_slot + 1) % SLOT_COUNT;
+            self.glyph_rebuilds += 1;
+        }
+        if rebuilt.overlay {
+            self.overlay.clear();
+            for index in OVERLAY_LAYERS {
+                self.overlay.extend_from_slice(&self.layers[index]);
+            }
+            self.overlay_key = Some(overlay_key);
+            self.overlay_slot = (self.overlay_slot + 1) % SLOT_COUNT;
+            self.overlay_rebuilds += 1;
+        }
+        rebuilt
+    }
+
+    /// Number of times the glyph group was rebuilt. Test observability.
+    #[cfg(test)]
+    fn glyph_rebuilds(&self) -> u64 {
+        self.glyph_rebuilds
+    }
+
+    /// Number of times the overlay group was rebuilt. Test observability.
+    #[cfg(test)]
+    fn overlay_rebuilds(&self) -> u64 {
+        self.overlay_rebuilds
     }
 
     /// Forgets the cached stream without releasing its capacity.
     fn invalidate(&mut self) {
-        self.fingerprint = None;
-        self.vertices.clear();
+        self.glyph_key = None;
+        self.overlay_key = None;
+        self.glyph.clear();
+        self.overlay.clear();
         self.counts = [0; LAYER_COUNT];
     }
 }
@@ -356,9 +458,37 @@ struct VertexBuilder {
 }
 
 impl VertexBuilder {
-    fn new(surface_size: [u32; 2], material_alpha: u8, mut layers: [Vec<u8>; LAYER_COUNT]) -> Self {
-        for layer in &mut layers {
-            layer.clear();
+    /// Clears every layer. Tests use this to build a whole frame at once.
+    #[cfg(test)]
+    fn new(surface_size: [u32; 2], material_alpha: u8, layers: [Vec<u8>; LAYER_COUNT]) -> Self {
+        Self::for_groups(
+            surface_size,
+            material_alpha,
+            layers,
+            Rebuilt {
+                glyph: true,
+                overlay: true,
+            },
+        )
+    }
+
+    /// Clears only the layers of the groups being rebuilt, so an
+    /// overlay-only rebuild keeps the glyph layers intact.
+    fn for_groups(
+        surface_size: [u32; 2],
+        material_alpha: u8,
+        mut layers: [Vec<u8>; LAYER_COUNT],
+        rebuild: Rebuilt,
+    ) -> Self {
+        if rebuild.glyph {
+            for index in GLYPH_LAYERS {
+                layers[index].clear();
+            }
+        }
+        if rebuild.overlay {
+            for index in OVERLAY_LAYERS {
+                layers[index].clear();
+            }
         }
         Self {
             surface_size,
@@ -369,6 +499,13 @@ impl VertexBuilder {
 
     /// Emits two triangles for one glyph bitmap at physical pixel `x`,`y`.
     fn push_quad(&mut self, slot: GlyphSlot, x: i32, y: i32, fg: Color32) {
+        let layer = if slot.color { LAYER_COLOR } else { LAYER_MASK };
+        self.push_quad_to(slot, x, y, fg, layer);
+    }
+
+    /// Emits one glyph bitmap into an explicit layer. Callers must pick a
+    /// mask layer for mask glyphs; color glyphs keep white vertex colour.
+    fn push_quad_to(&mut self, slot: GlyphSlot, x: i32, y: i32, fg: Color32, layer: usize) {
         let width = self.surface_size[0] as i32;
         let height = self.surface_size[1] as i32;
         if width <= 0 || height <= 0 || slot.width == 0 || slot.height == 0 {
@@ -400,7 +537,6 @@ impl VertexBuilder {
                 1.0,
             ]
         };
-        let layer = if slot.color { LAYER_COLOR } else { LAYER_MASK };
         let target = &mut self.layers[layer];
         let corners = [
             ([ndc_x0, ndc_y0], [u0, v0]),
@@ -618,7 +754,7 @@ fn build_fills(
     let caret = Color32::from_rgba_unmultiplied(red, green, blue, soft::CURSOR_COVERAGE);
     match snapshot.cursor.kind {
         CursorKind::Block => {
-            builder.push_caret_rect(cx0, cy0, cx1, cy1, caret, LAYER_FILLS, true);
+            builder.push_caret_rect(cx0, cy0, cx1, cy1, caret, LAYER_CARET_FILL, true);
         }
         CursorKind::Beam => {
             let width = 2.min(cx1 - cx0).max(1);
@@ -631,7 +767,8 @@ fn build_fills(
     }
 }
 
-/// Builds every glyph quad for the visible grid.
+/// Builds every glyph quad for the visible grid. Cursor-independent: the
+/// block caret's inverted glyph lives in the overlay group.
 fn build_vertices(
     builder: &mut VertexBuilder,
     cache: &mut GlyphCache,
@@ -647,19 +784,9 @@ fn build_vertices(
     }
     let origin = (spec.padding.max(0.0) * spec.ppp).round() as i32;
     let baseline = (metrics.baseline * spec.ppp).round() as i32;
-    let skip = if spec.show_cursor && snapshot.cursor.kind == CursorKind::Block {
-        soft::cursor_cell(snapshot, spec.cols, spec.rows)
-    } else {
-        None
-    };
 
     for row in 0..spec.rows {
         for col in 0..spec.cols {
-            if skip == Some((col, row)) {
-                // The caret pass inverts this cell; normal ink under it would
-                // show through the inset and the 92% fill.
-                continue;
-            }
             let Some(cell) = snapshot.cell(col, row) else {
                 continue;
             };
@@ -697,31 +824,69 @@ fn build_vertices(
             }
         }
     }
+}
 
-    // A block cursor inverts its glyph; the CPU/GPU fill pass draws the block.
-    if spec.show_cursor
-        && snapshot.cursor.kind == CursorKind::Block
-        && spec.cols > 0
-        && spec.rows > 0
-        && let Some((col, row)) = soft::cursor_cell(snapshot, spec.cols, spec.rows)
-        && let Some(cell) = snapshot.cell(col, row)
-        && !cell.flags.intersects(
-            CellFlags::HIDDEN | CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER,
-        )
-        && cell.ch != ' '
+/// Emits the block caret's inverted glyph into the overlay group. It is drawn
+/// after the glyph group so it covers the caret cell's normal ink, and it
+/// rebuilds with the cursor instead of the grid.
+fn build_caret_glyph(
+    builder: &mut VertexBuilder,
+    cache: &mut GlyphCache,
+    atlas: &mut GlyphAtlas,
+    snapshot: &Snapshot,
+    spec: &SurfaceSpec<'_>,
+) {
+    if !spec.show_cursor
+        || snapshot.cursor.kind != CursorKind::Block
+        || spec.cols == 0
+        || spec.rows == 0
     {
-        let fg = design::color(spec.theme.bg);
-        let style = glyph_style(cell.flags);
-        // The fill is inset; the inverted glyph stays at the cell origin so a
-        // blink never shifts it by a pixel.
-        let cell_x = origin + col as i32 * cell_width;
-        let cell_y = origin + row as i32 * cell_height;
-        push_glyph(
-            builder, cache, atlas, cell.ch, style, cell_x, cell_y, baseline, fg,
+        return;
+    }
+    let metrics = atlas.metrics();
+    let Some((col, row)) = soft::cursor_cell(snapshot, spec.cols, spec.rows) else {
+        return;
+    };
+    let Some(cell) = snapshot.cell(col, row) else {
+        return;
+    };
+    if cell.flags.intersects(
+        CellFlags::HIDDEN | CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER,
+    ) || cell.ch == ' '
+    {
+        return;
+    }
+
+    let origin = (spec.padding.max(0.0) * spec.ppp).round() as i32;
+    let baseline = (metrics.baseline * spec.ppp).round() as i32;
+    // The fill is inset; the inverted glyph stays at the cell origin so a
+    // blink never shifts it by a pixel.
+    let cell_x = origin + col as i32 * metrics.width_px as i32;
+    let cell_y = origin + row as i32 * metrics.height_px as i32;
+    let fg = design::color(spec.theme.bg);
+    let style = glyph_style(cell.flags);
+
+    if let Some(slot) = cache.slot(atlas, cell.ch, style)
+        && !slot.color
+    {
+        builder.push_quad_to(
+            slot,
+            cell_x + slot.left,
+            cell_y + baseline - slot.top,
+            fg,
+            LAYER_CARET_MASK,
         );
-        for &mark in snapshot.zero_width(cell) {
-            push_glyph(
-                builder, cache, atlas, mark, style, cell_x, cell_y, baseline, fg,
+    }
+    for &mark in snapshot.zero_width(cell) {
+        if let Some(slot) = cache.slot(atlas, mark, style)
+            && !slot.color
+        {
+            builder.push_quad_to(
+                slot,
+                cell_x + slot.left,
+                cell_y + baseline - slot.top,
+                fg,
+                LAYER_CARET_MASK,
             );
         }
     }
@@ -737,11 +902,65 @@ pub struct GpuText {
 struct State {
     cache: GlyphCache,
     stream: VertexStream,
-    buffers: Vec<Option<VertexBuffer>>,
-    /// Slot, fingerprint, and generation currently present in that slot's
-    /// buffer. Frames that egui never rendered must not look uploaded.
-    uploaded: Option<(usize, u64, u64)>,
+    buffers: VertexBuffers,
+    /// Slot and key currently present in each group's buffer. Frames that egui
+    /// never rendered must not look uploaded.
+    uploaded: Uploaded,
     resources: Option<Resources>,
+}
+
+/// Grow-only ring slots, one per independently uploaded group.
+#[derive(Default)]
+struct VertexBuffers {
+    glyph: Vec<Option<VertexBuffer>>,
+    overlay: Vec<Option<VertexBuffer>>,
+}
+
+/// One group's ring slot and the frame key it holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GroupUpload {
+    slot: usize,
+    key: GroupKey,
+}
+
+/// What each group's buffer ring currently holds. Groups are tracked apart so
+/// a deferred upload never hides a ready one.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Uploaded {
+    glyph: Option<GroupUpload>,
+    overlay: Option<GroupUpload>,
+}
+
+/// What `prepare` does with one group on this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UploadPlan {
+    /// The ring slot already holds this frame's vertices.
+    Skip,
+    /// The CPU stream still matches the frame; copy it into the ring slot.
+    Upload,
+    /// The stream moved on; leave the GPU buffer and upload state untouched.
+    Defer,
+}
+
+/// Decides whether one group needs uploading. The CPU stream must still match
+/// the frame's key and size, otherwise the copy would draw another frame's
+/// vertices.
+fn upload_plan(
+    previous: Option<GroupUpload>,
+    slot: usize,
+    key: GroupKey,
+    stream_key: Option<GroupKey>,
+    stream_len: u64,
+    frame_len: u64,
+) -> UploadPlan {
+    if previous == Some(GroupUpload { slot, key }) {
+        return UploadPlan::Skip;
+    }
+    if stream_key == Some(key) && stream_len == frame_len {
+        UploadPlan::Upload
+    } else {
+        UploadPlan::Defer
+    }
 }
 
 impl GpuText {
@@ -752,8 +971,8 @@ impl GpuText {
             state: Mutex::new(State {
                 cache: GlyphCache::new(),
                 stream: VertexStream::default(),
-                buffers: Vec::new(),
-                uploaded: None,
+                buffers: VertexBuffers::default(),
+                uploaded: Uploaded::default(),
                 resources: None,
             }),
             failed: AtomicBool::new(false),
@@ -765,7 +984,7 @@ impl GpuText {
         if let Ok(mut state) = self.state.lock() {
             state.cache.reset();
             state.stream.invalidate();
-            state.uploaded = None;
+            state.uploaded = Uploaded::default();
         }
     }
 
@@ -805,10 +1024,7 @@ impl GpuText {
             return None;
         }
 
-        let mut gpu_spec = *spec;
-        gpu_spec.text = false;
-        gpu_spec.fills = true;
-        let fingerprint = soft::fingerprint(snapshot, &gpu_spec);
+        let (glyph_fingerprint, overlay_fingerprint) = soft::group_fingerprints(snapshot, spec);
         let generation = state.cache.generation;
         let material_alpha = design::material_alpha(spec.material);
 
@@ -816,21 +1032,29 @@ impl GpuText {
         let rebuilt = {
             let State { cache, stream, .. } = &mut *state;
             stream.update(
-                fingerprint,
+                glyph_fingerprint,
+                overlay_fingerprint,
                 generation,
                 surface_size,
                 material_alpha,
-                |builder| {
-                    build_fills(builder, snapshot, spec, metrics);
-                    build_vertices(builder, cache, atlas, snapshot, spec);
+                |builder, rebuild| {
+                    if rebuild.glyph {
+                        build_vertices(builder, cache, atlas, snapshot, spec);
+                    }
+                    if rebuild.overlay {
+                        build_fills(builder, snapshot, spec, metrics);
+                        build_caret_glyph(builder, cache, atlas, snapshot, spec);
+                    }
                 },
             )
         };
-        if rebuilt && log::log_enabled!(log::Level::Debug) {
+        if rebuilt.any() && log::log_enabled!(log::Level::Debug) {
             log::debug!(
-                "gpu frame rebuild {} vertices, {} bytes in {:?}",
-                state.stream.vertices.len() / VERTEX_SIZE,
-                state.stream.vertices.len(),
+                "gpu frame rebuild glyphs={} ({}) overlay={} ({}) in {:?}",
+                rebuilt.glyph,
+                state.stream.glyph.len(),
+                rebuilt.overlay,
+                state.stream.overlay.len(),
                 started.elapsed()
             );
         }
@@ -844,11 +1068,14 @@ impl GpuText {
 
         Some(GpuFrame {
             shared: Arc::clone(self),
-            slot: state.stream.slot,
-            fingerprint,
+            glyph_slot: state.stream.glyph_slot,
+            glyph_fingerprint,
+            glyph_bytes: state.stream.glyph.len() as u64,
+            overlay_slot: state.stream.overlay_slot,
+            overlay_fingerprint,
+            overlay_bytes: state.stream.overlay.len() as u64,
             generation,
             counts: state.stream.counts,
-            bytes: state.stream.vertices.len() as u64,
         })
     }
 }
@@ -861,11 +1088,14 @@ struct VertexBuffer {
 /// One frame's quads. The paint callback owns it until egui renders.
 pub struct GpuFrame {
     shared: Arc<GpuText>,
-    slot: usize,
-    fingerprint: u64,
+    glyph_slot: usize,
+    glyph_fingerprint: u64,
+    glyph_bytes: u64,
+    overlay_slot: usize,
+    overlay_fingerprint: u64,
+    overlay_bytes: u64,
     generation: u64,
     counts: [u32; LAYER_COUNT],
-    bytes: u64,
 }
 
 impl GpuFrame {
@@ -919,22 +1149,71 @@ impl CallbackTrait for GpuFrame {
             }
         }
 
-        let key = (self.slot, self.fingerprint, self.generation);
-        if state.uploaded != Some(key) {
-            let matches = {
-                let State {
-                    stream, buffers, ..
-                } = &mut *state;
-                let matches = stream.fingerprint == Some(self.fingerprint)
-                    && stream.vertices.len() as u64 == self.bytes;
-                if matches {
-                    upload_vertices(device, queue, buffers, self.slot, &stream.vertices);
-                }
-                matches
-            };
-            if matches {
-                state.uploaded = Some(key);
+        let glyph_key = GroupKey {
+            fingerprint: self.glyph_fingerprint,
+            generation: self.generation,
+        };
+        let overlay_key = GroupKey {
+            fingerprint: self.overlay_fingerprint,
+            generation: self.generation,
+        };
+        let (glyph_plan, overlay_plan) = {
+            let stream = &state.stream;
+            (
+                upload_plan(
+                    state.uploaded.glyph,
+                    self.glyph_slot,
+                    glyph_key,
+                    stream.glyph_key,
+                    stream.glyph.len() as u64,
+                    self.glyph_bytes,
+                ),
+                upload_plan(
+                    state.uploaded.overlay,
+                    self.overlay_slot,
+                    overlay_key,
+                    stream.overlay_key,
+                    stream.overlay.len() as u64,
+                    self.overlay_bytes,
+                ),
+            )
+        };
+        // Each group uploads on its own: a deferred overlay must not block a
+        // ready glyph upload, and each keeps its own `uploaded` slot.
+        {
+            let State {
+                stream, buffers, ..
+            } = &mut *state;
+            if glyph_plan == UploadPlan::Upload {
+                upload_vertices(
+                    device,
+                    queue,
+                    &mut buffers.glyph,
+                    self.glyph_slot,
+                    &stream.glyph,
+                );
             }
+            if overlay_plan == UploadPlan::Upload {
+                upload_vertices(
+                    device,
+                    queue,
+                    &mut buffers.overlay,
+                    self.overlay_slot,
+                    &stream.overlay,
+                );
+            }
+        }
+        if glyph_plan == UploadPlan::Upload {
+            state.uploaded.glyph = Some(GroupUpload {
+                slot: self.glyph_slot,
+                key: glyph_key,
+            });
+        }
+        if overlay_plan == UploadPlan::Upload {
+            state.uploaded.overlay = Some(GroupUpload {
+                slot: self.overlay_slot,
+                key: overlay_key,
+            });
         }
         Vec::new()
     }
@@ -957,9 +1236,44 @@ impl CallbackTrait for GpuFrame {
         if state.cache.generation != self.generation || resources.generation != self.generation {
             return;
         }
-        let Some(slot) = state.buffers.get(self.slot).and_then(Option::as_ref) else {
-            return;
+        let glyph_key = GroupKey {
+            fingerprint: self.glyph_fingerprint,
+            generation: self.generation,
         };
+        let overlay_key = GroupKey {
+            fingerprint: self.overlay_fingerprint,
+            generation: self.generation,
+        };
+        // A group whose stream slot moved on is not on the GPU; skip it rather
+        // than drawing whatever a previous frame left in that ring slot.
+        let glyph_ready = state.uploaded.glyph
+            == Some(GroupUpload {
+                slot: self.glyph_slot,
+                key: glyph_key,
+            });
+        let overlay_ready = state.uploaded.overlay
+            == Some(GroupUpload {
+                slot: self.overlay_slot,
+                key: overlay_key,
+            });
+        let glyph_buffer = glyph_ready
+            .then(|| {
+                state
+                    .buffers
+                    .glyph
+                    .get(self.glyph_slot)
+                    .and_then(Option::as_ref)
+            })
+            .flatten();
+        let overlay_buffer = overlay_ready
+            .then(|| {
+                state
+                    .buffers
+                    .overlay
+                    .get(self.overlay_slot)
+                    .and_then(Option::as_ref)
+            })
+            .flatten();
 
         // egui already set the viewport to the callback rect. Restrict the
         // draw to the widget's clip rect; the next egui primitive resets both.
@@ -974,28 +1288,42 @@ impl CallbackTrait for GpuFrame {
         }
         render_pass.set_scissor_rect(left, top, right - left, bottom - top);
         render_pass.set_bind_group(0, &resources.bind_group, &[]);
-        render_pass.set_vertex_buffer(0, slot.buffer.slice(..));
 
-        let mut first = 0;
-        let [fills, mask, color, cursor] = self.counts;
-        if fills > 0 {
-            render_pass.set_pipeline(&resources.solid_pipeline);
-            render_pass.draw(first..first + fills, 0..1);
-            first += fills;
-        }
-        if mask > 0 {
-            render_pass.set_pipeline(&resources.mask_pipeline);
-            render_pass.draw(first..first + mask, 0..1);
-            first += mask;
-        }
-        if color > 0 {
-            render_pass.set_pipeline(&resources.color_pipeline);
-            render_pass.draw(first..first + color, 0..1);
-            first += color;
-        }
-        if cursor > 0 {
-            render_pass.set_pipeline(&resources.solid_pipeline);
-            render_pass.draw(first..first + cursor, 0..1);
+        // Draw order decides stacking, not buffer order. The overlay stream
+        // holds its layers in ascending layer index, which is exactly their
+        // position in `STACK_ORDER`.
+        let mut overlay_offset = 0;
+        let mut glyph_offset = 0;
+        for &layer in &STACK_ORDER {
+            let count = self.counts[layer];
+            let (buffer, start) = if OVERLAY_LAYERS.contains(&layer) {
+                let start = overlay_offset;
+                overlay_offset += count;
+                (overlay_buffer.as_ref(), start)
+            } else {
+                let start = glyph_offset;
+                glyph_offset += count;
+                (glyph_buffer.as_ref(), start)
+            };
+            let Some(buffer) = buffer else {
+                continue;
+            };
+            if count == 0 {
+                continue;
+            }
+            render_pass.set_vertex_buffer(0, buffer.buffer.slice(..));
+            match layer {
+                LAYER_MASK | LAYER_CARET_MASK => {
+                    render_pass.set_pipeline(&resources.mask_pipeline);
+                }
+                LAYER_COLOR => {
+                    render_pass.set_pipeline(&resources.color_pipeline);
+                }
+                _ => {
+                    render_pass.set_pipeline(&resources.solid_pipeline);
+                }
+            }
+            render_pass.draw(start..start + count, 0..1);
         }
     }
 }
@@ -1316,6 +1644,9 @@ fn test_layers(
         build_fills(&mut builder, snapshot, spec, metrics);
     }
     build_vertices(&mut builder, &mut cache, atlas, snapshot, spec);
+    if fills {
+        build_caret_glyph(&mut builder, &mut cache, atlas, snapshot, spec);
+    }
     let (counts, layers) = builder.finish();
     let mut vertices = Vec::new();
     for layer in &layers {
@@ -1569,34 +1900,272 @@ mod tests {
         );
     }
 
+    /// Drives [`VertexStream`] exactly like `GpuText::build_frame`, without a
+    /// wgpu device, so the two group keys can be tested.
+    struct GroupHarness {
+        stream: VertexStream,
+        cache: GlyphCache,
+    }
+
+    impl GroupHarness {
+        fn new() -> Self {
+            Self {
+                stream: VertexStream::default(),
+                cache: GlyphCache::new(),
+            }
+        }
+
+        fn step(
+            &mut self,
+            atlas: &mut GlyphAtlas,
+            snapshot: &Snapshot,
+            spec: &SurfaceSpec<'_>,
+        ) -> Rebuilt {
+            self.cache.begin_frame(atlas.metrics(), spec.ppp);
+            let generation = self.cache.generation;
+            let surface_size = soft::surface_size(spec.rect, spec.ppp).expect("surface size");
+            let surface_size = [surface_size[0] as u32, surface_size[1] as u32];
+            let metrics = atlas.metrics();
+            let (glyph_fingerprint, overlay_fingerprint) = soft::group_fingerprints(snapshot, spec);
+            let Self { stream, cache } = self;
+            stream.update(
+                glyph_fingerprint,
+                overlay_fingerprint,
+                generation,
+                surface_size,
+                255,
+                |builder, rebuild| {
+                    if rebuild.glyph {
+                        build_vertices(builder, cache, atlas, snapshot, spec);
+                    }
+                    if rebuild.overlay {
+                        build_fills(builder, snapshot, spec, metrics);
+                        build_caret_glyph(builder, cache, atlas, snapshot, spec);
+                    }
+                },
+            )
+        }
+    }
+
+    fn harness_snapshot() -> Snapshot {
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cells[0].ch = 'A';
+        snapshot.cells[2].ch = 'b';
+        snapshot.cursor.visible = true;
+        snapshot.cursor.kind = CursorKind::Block;
+        snapshot.cursor.col = 0;
+        snapshot.cursor.row = 0;
+        snapshot
+    }
+
+    fn harness_atlas() -> (egui::Context, GlyphAtlas) {
+        let ctx = egui::Context::default();
+        let atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        (ctx, atlas)
+    }
+
+    fn harness_spec<'a>(
+        atlas: &GlyphAtlas,
+        theme: &'a Theme,
+        tokens: &'a Tokens,
+    ) -> SurfaceSpec<'a> {
+        let metrics = atlas.metrics();
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(
+                (metrics.width_px * 4) as f32,
+                (metrics.height_px * 2) as f32,
+            ),
+        );
+        let mut spec = spec(rect, theme, tokens);
+        spec.show_cursor = true;
+        spec
+    }
+
+    #[test]
+    fn blink_rebuilds_only_the_overlay_group() {
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let mut spec = harness_spec(&atlas, theme, &tokens);
+        let snapshot = harness_snapshot();
+        let mut harness = GroupHarness::new();
+
+        let first = harness.step(&mut atlas, &snapshot, &spec);
+        assert!(first.glyph && first.overlay);
+        let glyph_bytes = harness.stream.glyph.clone();
+        let glyph_slot = harness.stream.glyph_slot;
+        let glyph_count = harness.stream.glyph_rebuilds();
+        assert!(
+            harness.stream.counts[LAYER_CARET_MASK] > 0,
+            "block caret must emit an inverted glyph"
+        );
+
+        // Blink off: only the caret disappears.
+        spec.show_cursor = false;
+        let rebuilt = harness.step(&mut atlas, &snapshot, &spec);
+        assert!(!rebuilt.glyph, "a blink must not rebuild the glyph group");
+        assert!(rebuilt.overlay, "a blink must rebuild the overlay group");
+        assert_eq!(harness.stream.glyph_rebuilds(), glyph_count);
+        assert_eq!(harness.stream.overlay_rebuilds(), 2);
+        assert_eq!(harness.stream.glyph, glyph_bytes, "glyph bytes changed");
+        assert_eq!(harness.stream.glyph_slot, glyph_slot, "glyph ring rotated");
+        assert_eq!(harness.stream.counts[LAYER_CARET_MASK], 0);
+    }
+
+    #[test]
+    fn typing_rebuilds_the_glyph_group() {
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let spec = harness_spec(&atlas, theme, &tokens);
+        let mut snapshot = harness_snapshot();
+        let mut harness = GroupHarness::new();
+
+        harness.step(&mut atlas, &snapshot, &spec);
+        let glyph_count = harness.stream.glyph_rebuilds();
+
+        snapshot.cells[2].ch = 'c';
+        let rebuilt = harness.step(&mut atlas, &snapshot, &spec);
+        assert!(rebuilt.glyph, "typing must rebuild the glyph group");
+        assert_eq!(harness.stream.glyph_rebuilds(), glyph_count + 1);
+    }
+
+    #[test]
+    fn moving_the_caret_rebuilds_only_the_overlay_group() {
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let spec = harness_spec(&atlas, theme, &tokens);
+        let mut snapshot = harness_snapshot();
+        let mut harness = GroupHarness::new();
+
+        harness.step(&mut atlas, &snapshot, &spec);
+        let glyph_bytes = harness.stream.glyph.clone();
+        let glyph_count = harness.stream.glyph_rebuilds();
+        let overlay_count = harness.stream.overlay_rebuilds();
+
+        snapshot.cursor.col = 1;
+        let rebuilt = harness.step(&mut atlas, &snapshot, &spec);
+        assert!(!rebuilt.glyph, "moving the caret must not rebuild glyphs");
+        assert!(rebuilt.overlay);
+        assert_eq!(harness.stream.glyph_rebuilds(), glyph_count);
+        assert_eq!(harness.stream.overlay_rebuilds(), overlay_count + 1);
+        assert_eq!(harness.stream.glyph, glyph_bytes);
+    }
+
+    #[test]
+    fn atlas_generation_change_rebuilds_the_glyph_group() {
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let spec = harness_spec(&atlas, theme, &tokens);
+        let snapshot = harness_snapshot();
+        let mut harness = GroupHarness::new();
+
+        harness.step(&mut atlas, &snapshot, &spec);
+        let glyph_count = harness.stream.glyph_rebuilds();
+        let overlay_count = harness.stream.overlay_rebuilds();
+
+        harness.cache.generation += 1;
+        let rebuilt = harness.step(&mut atlas, &snapshot, &spec);
+        assert!(rebuilt.glyph, "new atlas slots must rebuild glyphs");
+        assert_eq!(harness.stream.glyph_rebuilds(), glyph_count + 1);
+        assert_eq!(harness.stream.overlay_rebuilds(), overlay_count + 1);
+    }
+
+    #[test]
+    fn beam_and_hidden_caret_only_touch_the_overlay_group() {
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let mut spec = harness_spec(&atlas, theme, &tokens);
+        let mut snapshot = harness_snapshot();
+        snapshot.cursor.kind = CursorKind::Beam;
+        let mut harness = GroupHarness::new();
+
+        harness.step(&mut atlas, &snapshot, &spec);
+        let glyph_count = harness.stream.glyph_rebuilds();
+        assert_eq!(harness.stream.counts[LAYER_CURSOR], 6);
+        assert_eq!(harness.stream.counts[LAYER_CARET_MASK], 0);
+
+        snapshot.cursor.kind = CursorKind::Underline;
+        assert!(!harness.step(&mut atlas, &snapshot, &spec).glyph);
+        assert_eq!(harness.stream.glyph_rebuilds(), glyph_count);
+
+        spec.show_cursor = false;
+        assert!(!harness.step(&mut atlas, &snapshot, &spec).glyph);
+        assert_eq!(harness.stream.counts[LAYER_CURSOR], 0);
+        assert_eq!(harness.stream.glyph_rebuilds(), glyph_count);
+    }
+
     #[test]
     fn vertex_stream_reuses_unchanged_frames() {
         let mut stream = VertexStream::default();
-        let mut builds = 0;
-        let rebuilt = stream.update(7, 1, [64, 64], 255, |builder| {
-            builds += 1;
-            builder.push_rect(0, 0, 8, 8, Color32::WHITE, LAYER_FILLS, false);
+        let mut glyph_builds = 0;
+        let mut overlay_builds = 0;
+        let rebuilt = stream.update(7, 7, 1, [64, 64], 255, |builder, rebuild| {
+            glyph_builds += u32::from(rebuild.glyph);
+            overlay_builds += u32::from(rebuild.overlay);
+            if rebuild.glyph {
+                builder.push_rect(0, 0, 8, 8, Color32::WHITE, LAYER_MASK, false);
+            }
+            if rebuild.overlay {
+                builder.push_rect(0, 0, 8, 8, Color32::WHITE, LAYER_FILLS, false);
+            }
         });
-        assert!(rebuilt);
-        assert_eq!(builds, 1);
-        let first_len = stream.vertices.len();
-        let first_slot = stream.slot;
+        assert!(rebuilt.glyph && rebuilt.overlay);
+        assert_eq!((glyph_builds, overlay_builds), (1, 1));
+        let first_glyph_len = stream.glyph.len();
+        let first_glyph = stream.glyph.clone();
+        let first_glyph_slot = stream.glyph_slot;
 
-        let rebuilt = stream.update(7, 1, [64, 64], 255, |_| builds += 1);
-        assert!(!rebuilt, "same fingerprint must reuse the vertex stream");
-        assert_eq!(builds, 1);
-        assert_eq!(stream.vertices.len(), first_len);
-        assert_eq!(stream.slot, first_slot);
+        let rebuilt = stream.update(7, 7, 1, [64, 64], 255, |_, _| {
+            glyph_builds += 1;
+            overlay_builds += 1;
+        });
+        assert!(!rebuilt.any(), "same fingerprints must reuse the stream");
+        assert_eq!((glyph_builds, overlay_builds), (1, 1));
+        assert_eq!(stream.glyph.len(), first_glyph_len);
+        assert_eq!(stream.glyph_slot, first_glyph_slot);
 
-        let rebuilt = stream.update(8, 1, [64, 64], 255, |_| builds += 1);
-        assert!(rebuilt);
-        assert_eq!(builds, 2);
-        assert_ne!(stream.slot, first_slot, "rebuilds rotate the buffer ring");
+        // A cursor-only change rebuilds the overlay alone.
+        let rebuilt = stream.update(7, 8, 1, [64, 64], 255, |builder, rebuild| {
+            glyph_builds += u32::from(rebuild.glyph);
+            overlay_builds += u32::from(rebuild.overlay);
+            if rebuild.overlay {
+                builder.push_rect(0, 0, 16, 8, Color32::WHITE, LAYER_FILLS, false);
+            }
+        });
+        assert!(
+            rebuilt.overlay && !rebuilt.glyph,
+            "blink must not rebuild glyphs"
+        );
+        assert_eq!((glyph_builds, overlay_builds), (1, 2));
+        assert_eq!(stream.glyph, first_glyph, "glyph bytes must be untouched");
+        assert_eq!(stream.glyph_slot, first_glyph_slot);
 
-        // An atlas generation change invalidates the stream even when the
+        let rebuilt = stream.update(9, 8, 1, [64, 64], 255, |_, _| {
+            glyph_builds += 1;
+            overlay_builds += 1;
+        });
+        assert!(rebuilt.glyph && rebuilt.overlay);
+        assert_eq!((glyph_builds, overlay_builds), (2, 3));
+        assert_ne!(
+            stream.glyph_slot, first_glyph_slot,
+            "rebuilds rotate the buffer ring"
+        );
+
+        // An atlas generation change invalidates both groups even when the
         // snapshot is identical.
-        assert!(stream.update(8, 2, [64, 64], 255, |_| builds += 1));
-        assert_eq!(builds, 3);
+        assert!(
+            stream
+                .update(9, 8, 2, [64, 64], 255, |_, rebuild| {
+                    glyph_builds += u32::from(rebuild.glyph);
+                })
+                .glyph
+        );
+        assert_eq!(glyph_builds, 3);
     }
 
     #[test]
@@ -1740,12 +2309,20 @@ mod tests {
 
         let (vertices, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
         assert_eq!(
-            counts[LAYER_FILLS], 30,
-            "selection, search, and rounded block cursor fills should be solid quads"
+            counts[LAYER_FILLS], 12,
+            "selection and search fills stay under the glyphs"
+        );
+        assert_eq!(
+            counts[LAYER_CARET_FILL], 18,
+            "the rounded block caret fill is its own overlay layer"
         );
         assert_eq!(
             counts[LAYER_MASK], 12,
-            "the caret cell skips its normal glyph"
+            "both grid glyphs stay in the cursor-independent glyph group"
+        );
+        assert_eq!(
+            counts[LAYER_CARET_MASK], 6,
+            "the inverted caret glyph is its own overlay quad"
         );
         assert_eq!(counts[LAYER_CURSOR], 0);
         assert_eq!(
@@ -1805,8 +2382,15 @@ mod tests {
         snapshot.cursor.col = 0;
         snapshot.cursor.row = 0;
 
-        let (vertices, mask, _) = test_vertices(&mut atlas, &snapshot, &spec);
-        assert_eq!(mask, 6, "only the inverted caret glyph remains");
+        let (vertices, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
+        assert_eq!(
+            counts[LAYER_MASK], 6,
+            "the cell glyph stays in the glyph group"
+        );
+        assert_eq!(
+            counts[LAYER_CARET_MASK], 6,
+            "the inverted caret glyph is one overlay quad"
+        );
         let bg = design::color(theme.bg);
         let color = [
             f32::from(bg.r()) / 255.0,
@@ -1907,6 +2491,229 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Stacking is decided by `STACK_ORDER`, not by layer index or buffer
+    /// order: selection and search stay under the glyphs, the block-caret fill
+    /// covers the caret cell's ink, and the inverted glyph lands on top of it.
+    #[test]
+    fn caret_fill_stacks_above_the_glyphs_and_below_the_inverted_glyph() {
+        let position = |layer: usize| {
+            STACK_ORDER
+                .iter()
+                .position(|&stacked| stacked == layer)
+                .expect("every layer is in the stack order")
+        };
+        assert_eq!(STACK_ORDER.len(), LAYER_COUNT);
+        assert!(position(LAYER_FILLS) < position(LAYER_MASK));
+        assert!(position(LAYER_FILLS) < position(LAYER_COLOR));
+        assert!(position(LAYER_MASK) < position(LAYER_CARET_FILL));
+        assert!(position(LAYER_COLOR) < position(LAYER_CARET_FILL));
+        assert!(position(LAYER_CARET_FILL) < position(LAYER_CARET_MASK));
+        assert!(position(LAYER_CARET_MASK) < position(LAYER_CURSOR));
+        // The overlay stream holds its layers in ascending index order, which
+        // is what `paint` relies on to find each layer's vertices.
+        let overlay: Vec<usize> = STACK_ORDER
+            .iter()
+            .copied()
+            .filter(|layer| OVERLAY_LAYERS.contains(layer))
+            .collect();
+        assert_eq!(overlay, OVERLAY_LAYERS.collect::<Vec<_>>());
+    }
+
+    /// The caret cell keeps its normal ink in the cursor-independent glyph
+    /// group, but that ink is covered by the caret fill drawn afterwards. A
+    /// selection over the same cell stays in the under-glyph fill layer.
+    #[test]
+    fn block_caret_fill_covers_the_caret_cell_ink() {
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let spec = harness_spec(&atlas, theme, &tokens);
+        let mut snapshot = harness_snapshot();
+        snapshot.selection = vec![illness_term::SelectionSpan {
+            start: (0, 0),
+            end: (0, 1),
+        }];
+
+        let (_, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
+        assert_eq!(counts[LAYER_MASK], 12, "the caret cell keeps its glyph");
+        assert_eq!(
+            counts[LAYER_FILLS], 6,
+            "the selection must stay under the glyphs"
+        );
+        assert_eq!(
+            counts[LAYER_CARET_FILL], 18,
+            "the block caret fill is emitted above the glyphs"
+        );
+        assert_eq!(counts[LAYER_CARET_MASK], 6);
+
+        // A wide character widens the fill but never moves it out of its layer.
+        snapshot.cells[0].flags = snapshot.cells[0].flags | CellFlags::WIDE_CHAR;
+        let (_, wide) = test_layers(&mut atlas, &snapshot, &spec, true);
+        assert_eq!(wide[LAYER_CARET_FILL], 18);
+        assert_eq!(wide[LAYER_CARET_MASK], 6);
+    }
+
+    /// Beam and underline carets must not cover the glyph group.
+    #[test]
+    fn beam_and_underline_carets_emit_nothing_above_the_glyphs() {
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let spec = harness_spec(&atlas, theme, &tokens);
+        let mut snapshot = harness_snapshot();
+
+        for kind in [CursorKind::Beam, CursorKind::Underline] {
+            snapshot.cursor.kind = kind;
+            let (_, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
+            assert_eq!(counts[LAYER_MASK], 12, "{kind:?} hid the glyphs");
+            assert_eq!(counts[LAYER_CARET_FILL], 0, "{kind:?} drew a block fill");
+            assert_eq!(
+                counts[LAYER_CARET_MASK], 0,
+                "{kind:?} drew an inverted glyph"
+            );
+            assert_eq!(counts[LAYER_CURSOR], 6, "{kind:?} cursor quad missing");
+        }
+    }
+
+    /// Models the shader's blend at a glyph edge. Drawing the caret fill before
+    /// the glyphs leaves a residual fringe of `coverage * (1 - coverage)`;
+    /// drawing it afterwards leaves only the fill's own remainder.
+    #[test]
+    fn block_caret_fill_leaves_no_coverage_weighted_fringe() {
+        let fill = f32::from(soft::CURSOR_COVERAGE) / 255.0;
+        let (bg, fg, cursor) = (0.0f32, 1.0f32, 0.5f32);
+        let coverage = 0.5f32;
+        // The picture with no normal ink under the caret.
+        let ideal = (1.0 - coverage) * (fill * cursor + (1.0 - fill) * bg);
+
+        let filled = fill * cursor + (1.0 - fill) * (coverage * fg + (1.0 - coverage) * bg);
+        let above = (1.0 - coverage) * filled + coverage * bg;
+
+        let under_filled = fill * cursor + (1.0 - fill) * bg;
+        let under_glyph = coverage * fg + (1.0 - coverage) * under_filled;
+        let below = (1.0 - coverage) * under_glyph + coverage * bg;
+
+        let fringe_above = (above - ideal).abs();
+        let fringe_below = (below - ideal).abs();
+        assert!(
+            fringe_above * 5.0 < fringe_below,
+            "fill above the glyphs leaves {fringe_above} of fringe, fill below {fringe_below}"
+        );
+    }
+
+    /// A cursor-colour or accent change only repaints the overlay quads.
+    #[test]
+    fn cursor_and_accent_colours_do_not_rebuild_glyphs() {
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let snapshot = harness_snapshot();
+        let mut spec = harness_spec(&atlas, theme, &tokens);
+        let mut harness = GroupHarness::new();
+
+        harness.step(&mut atlas, &snapshot, &spec);
+        let glyph_count = harness.stream.glyph_rebuilds();
+        let overlay_count = harness.stream.overlay_rebuilds();
+        let glyph_bytes = harness.stream.glyph.clone();
+
+        let mut recoloured = *theme;
+        recoloured.cursor = illness_core::Rgb::new(0xff, 0x00, 0x00);
+        recoloured.accent = illness_core::Rgb::new(0x00, 0xff, 0x00);
+        spec.theme = &recoloured;
+
+        let rebuilt = harness.step(&mut atlas, &snapshot, &spec);
+        assert!(!rebuilt.glyph, "a cursor colour must not rebuild glyphs");
+        assert!(rebuilt.overlay, "a cursor colour must repaint the caret");
+        assert_eq!(harness.stream.glyph_rebuilds(), glyph_count);
+        assert_eq!(harness.stream.overlay_rebuilds(), overlay_count + 1);
+        assert_eq!(harness.stream.glyph, glyph_bytes);
+    }
+
+    /// One deferred group must not block the other group's upload, and each
+    /// group tracks its own ring slot.
+    #[test]
+    fn a_deferred_group_does_not_block_the_other_upload() {
+        let key = |fingerprint| GroupKey {
+            fingerprint,
+            generation: 1,
+        };
+        let glyph = key(7);
+        let overlay = key(8);
+
+        assert_eq!(
+            upload_plan(None, 0, glyph, Some(glyph), 96, 96),
+            UploadPlan::Upload,
+            "a ready glyph group uploads"
+        );
+        assert_eq!(
+            upload_plan(None, 0, overlay, Some(key(9)), 96, 96),
+            UploadPlan::Defer,
+            "a stream that moved on cannot feed this frame"
+        );
+        assert_eq!(
+            upload_plan(None, 0, overlay, Some(overlay), 48, 96),
+            UploadPlan::Defer,
+            "a size change defers the copy"
+        );
+        assert_eq!(
+            upload_plan(
+                Some(GroupUpload {
+                    slot: 0,
+                    key: glyph
+                }),
+                0,
+                glyph,
+                Some(glyph),
+                96,
+                96
+            ),
+            UploadPlan::Skip
+        );
+        assert_eq!(
+            upload_plan(
+                Some(GroupUpload {
+                    slot: 0,
+                    key: glyph
+                }),
+                1,
+                glyph,
+                Some(glyph),
+                96,
+                96
+            ),
+            UploadPlan::Upload,
+            "a rotated ring slot needs the copy again"
+        );
+
+        // Per-group state: the deferred overlay leaves the glyph slot intact.
+        let mut uploaded = Uploaded::default();
+        let glyph_plan = upload_plan(uploaded.glyph, 2, glyph, Some(glyph), 96, 96);
+        let overlay_plan = upload_plan(uploaded.overlay, 1, overlay, Some(key(9)), 96, 96);
+        if glyph_plan == UploadPlan::Upload {
+            uploaded.glyph = Some(GroupUpload {
+                slot: 2,
+                key: glyph,
+            });
+        }
+        if overlay_plan == UploadPlan::Upload {
+            uploaded.overlay = Some(GroupUpload {
+                slot: 1,
+                key: overlay,
+            });
+        }
+        assert_eq!(
+            uploaded.glyph,
+            Some(GroupUpload {
+                slot: 2,
+                key: glyph
+            })
+        );
+        assert_eq!(
+            uploaded.overlay, None,
+            "the deferred overlay is not uploaded"
+        );
     }
 
     /// True when Windows' color emoji font is installed.

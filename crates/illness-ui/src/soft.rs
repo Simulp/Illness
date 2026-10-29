@@ -358,6 +358,117 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
     hasher.finish()
 }
 
+/// Two change keys for the GPU vertex groups, produced in one cell pass.
+///
+/// The glyph key covers everything that changes a glyph quad: the frame
+/// geometry, theme metrics, each cell's character, combining marks, resolved
+/// foreground, and the flags that pick a face or decoration. It deliberately
+/// excludes every cursor field, so blinking or moving the caret cannot
+/// invalidate the glyph stream.
+///
+/// The overlay key covers the solid quads and the inverted block-caret glyph:
+/// selection spans, search matches, the cursor cell/kind/colour, and the
+/// wide-char flag that decides the caret width. Cell characters are folded in
+/// because search highlights follow the text.
+pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> (u64, u64) {
+    let mut glyph = FastHasher::new();
+    let mut overlay = FastHasher::new();
+    hash_frame_header(&mut glyph, spec);
+    hash_frame_header(&mut overlay, spec);
+
+    // Overlay-only state. Selection and search tints, plus the cursor and
+    // accent colours, only ever reach solid quads or the inverted caret glyph,
+    // so they stay out of the glyph key.
+    hash_rgb(&mut overlay, spec.theme.cursor);
+    hash_rgb(&mut overlay, spec.theme.accent);
+    spec.show_cursor.hash(&mut overlay);
+    match spec.search {
+        Some(search) => {
+            true.hash(&mut overlay);
+            search.query.hash(&mut overlay);
+            search.case_sensitive.hash(&mut overlay);
+        }
+        None => false.hash(&mut overlay),
+    }
+    hash_color32(&mut overlay, spec.tokens.selection);
+    hash_color32(&mut overlay, spec.tokens.accent);
+
+    let glyph_flags = CellFlags::ALL_UNDERLINES
+        | CellFlags::STRIKEOUT
+        | CellFlags::HIDDEN
+        | CellFlags::WIDE_CHAR_SPACER
+        | CellFlags::LEADING_WIDE_CHAR_SPACER
+        | CellFlags::BOLD
+        | CellFlags::ITALIC;
+
+    snapshot.cells.len().hash(&mut glyph);
+    for cell in &snapshot.cells {
+        cell.ch.hash(&mut glyph);
+        cell.combining_len.hash(&mut glyph);
+        for ch in snapshot.zero_width(cell) {
+            ch.hash(&mut glyph);
+        }
+        let (fg, _) = cell_colors(cell, spec.theme);
+        let fg = if cell.flags.contains(CellFlags::DIM) {
+            dim(fg)
+        } else {
+            fg
+        };
+        hash_color32(&mut glyph, fg);
+        let flags = CellFlags::from_bits_truncate(cell.flags.bits() & glyph_flags.bits());
+        flags.bits().hash(&mut glyph);
+
+        // Search highlights are derived from the rendered row text.
+        cell.ch.hash(&mut overlay);
+        flags.bits().hash(&mut overlay);
+    }
+
+    // Selection and caret quads are always emitted by the GPU quad pass, so
+    // they are always part of the overlay key; `spec.fills` only tells the soft
+    // surface whether it owns them.
+    snapshot.selection.len().hash(&mut overlay);
+    for span in &snapshot.selection {
+        span.start.hash(&mut overlay);
+        span.end.hash(&mut overlay);
+    }
+
+    if spec.show_cursor {
+        snapshot.cursor.col.hash(&mut overlay);
+        snapshot.cursor.row.hash(&mut overlay);
+        cursor_tag(snapshot.cursor.kind).hash(&mut overlay);
+        snapshot.cursor.blinking.hash(&mut overlay);
+        snapshot.cursor.visible.hash(&mut overlay);
+        // The block caret widens over a wide character.
+        if let Some((col, row)) = cursor_cell(snapshot, spec.cols, spec.rows)
+            && let Some(cell) = snapshot.cell(col, row)
+        {
+            cell.flags.contains(CellFlags::WIDE_CHAR).hash(&mut overlay);
+        }
+    }
+
+    (glyph.finish(), overlay.finish())
+}
+
+/// Frame geometry, metrics, material, and the theme colours shared by both GPU
+/// vertex groups. The cursor and accent colours live in the overlay hasher:
+/// glyph quads only ever use the background, foreground, and ANSI palette.
+fn hash_frame_header<H: Hasher>(hasher: &mut H, spec: &SurfaceSpec<'_>) {
+    surface_size(spec.rect, spec.ppp).hash(hasher);
+    spec.cols.hash(hasher);
+    spec.rows.hash(hasher);
+    spec.ppp.to_bits().hash(hasher);
+    spec.padding.to_bits().hash(hasher);
+    spec.font_size.to_bits().hash(hasher);
+    spec.line_height.to_bits().hash(hasher);
+    material_tag(spec.material).hash(hasher);
+    for color in [spec.theme.bg, spec.theme.fg] {
+        hash_rgb(hasher, color);
+    }
+    for color in &spec.theme.ansi {
+        hash_rgb(hasher, *color);
+    }
+}
+
 /// Row bands whose pixels differ between two surfaces of the same size.
 ///
 /// Consecutive dirty rows are merged so one partial texture update covers a
@@ -1162,6 +1273,74 @@ mod tests {
         snapshot.cursor.col = 3;
         snapshot.cursor.row = 0;
         assert_eq!(before, fingerprint(&snapshot, &spec));
+    }
+
+    /// The GPU quad pass always emits the caret, so `fills = false` must not
+    /// stop the overlay key from tracking it.
+    #[test]
+    fn overlay_key_tracks_the_caret_without_soft_fills() {
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(36.0, 36.0));
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.text = false;
+        spec.fills = false;
+        spec.show_cursor = true;
+
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cursor.visible = true;
+        snapshot.cursor.kind = CursorKind::Block;
+        snapshot.cursor.col = 1;
+        snapshot.cursor.row = 0;
+        let (glyph, overlay) = group_fingerprints(&snapshot, &spec);
+
+        snapshot.cursor.col = 2;
+        let moved = group_fingerprints(&snapshot, &spec);
+        assert_eq!(moved.0, glyph, "a caret move must not touch the glyph key");
+        assert_ne!(moved.1, overlay, "the overlay key must follow the caret");
+
+        snapshot.cursor.kind = CursorKind::Beam;
+        assert_ne!(group_fingerprints(&snapshot, &spec).1, moved.1);
+
+        spec.show_cursor = false;
+        let hidden = group_fingerprints(&snapshot, &spec);
+        assert_ne!(hidden.1, moved.1, "hiding the caret changes the overlay");
+        assert_eq!(hidden.0, glyph);
+
+        snapshot.selection = vec![illness_term::SelectionSpan {
+            start: (0, 0),
+            end: (0, 2),
+        }];
+        assert_ne!(
+            group_fingerprints(&snapshot, &spec).1,
+            hidden.1,
+            "the overlay key must follow the selection too"
+        );
+    }
+
+    /// Cursor and accent colours only reach solid quads, so they belong to the
+    /// overlay key alone.
+    #[test]
+    fn cursor_and_accent_colours_stay_out_of_the_glyph_key() {
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(36.0, 36.0));
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.show_cursor = true;
+        let snapshot = Snapshot::empty(4, 2);
+        let (glyph, overlay) = group_fingerprints(&snapshot, &spec);
+
+        let mut recoloured = *theme;
+        recoloured.cursor = illness_core::Rgb::new(0xff, 0x00, 0x00);
+        recoloured.accent = illness_core::Rgb::new(0x00, 0xff, 0x00);
+        spec.theme = &recoloured;
+
+        let (changed_glyph, changed_overlay) = group_fingerprints(&snapshot, &spec);
+        assert_eq!(changed_glyph, glyph, "a cursor colour rebuilt glyph quads");
+        assert_ne!(
+            changed_overlay, overlay,
+            "the overlay key missed a recolour"
+        );
     }
 
     #[test]
