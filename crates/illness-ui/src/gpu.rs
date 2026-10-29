@@ -632,6 +632,11 @@ impl VertexBuilder {
     /// the same mix into an opaque pixel. Both land 92% toward the cursor
     /// colour, and neither needs extra blend state: the shared premultiplied
     /// pipeline handles both.
+    ///
+    /// Antialiased edges of a masked glyph under a block caret keep a small
+    /// fringe by design: the fill covers them at [`soft::CURSOR_COVERAGE`], so
+    /// the residual ink is the uncovered few percent. The CPU compositor has
+    /// the same behaviour, since it also paints the caret over the glyph ink.
     #[allow(clippy::too_many_arguments)]
     fn push_caret_rect(
         &mut self,
@@ -678,9 +683,37 @@ fn push_glyph(
     builder.push_quad(slot, cell_x + slot.left, cell_y + baseline - slot.top, fg);
 }
 
+/// True when the block caret's cell paints a colour glyph. Such a glyph stays
+/// in the colour layer, so the caret fill must be drawn under the glyph group
+/// or it would ghost the emoji with a bright ring in the fill's inset.
+fn caret_glyph_is_color(
+    cache: &mut GlyphCache,
+    atlas: &mut GlyphAtlas,
+    snapshot: &Snapshot,
+    spec: &SurfaceSpec<'_>,
+) -> bool {
+    let Some((col, row)) = soft::cursor_cell(snapshot, spec.cols, spec.rows) else {
+        return false;
+    };
+    let Some(cell) = snapshot.cell(col, row) else {
+        return false;
+    };
+    if cell.flags.intersects(
+        CellFlags::HIDDEN | CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER,
+    ) || cell.ch == ' '
+    {
+        return false;
+    }
+    cache
+        .slot(atlas, cell.ch, glyph_style(cell.flags))
+        .is_some_and(|slot| slot.color)
+}
+
 /// Draws selection, search, and cursor fills as solid quads.
 fn build_fills(
     builder: &mut VertexBuilder,
+    cache: &mut GlyphCache,
+    atlas: &mut GlyphAtlas,
     snapshot: &Snapshot,
     spec: &SurfaceSpec<'_>,
     metrics: CellMetrics,
@@ -754,7 +787,15 @@ fn build_fills(
     let caret = Color32::from_rgba_unmultiplied(red, green, blue, soft::CURSOR_COVERAGE);
     match snapshot.cursor.kind {
         CursorKind::Block => {
-            builder.push_caret_rect(cx0, cy0, cx1, cy1, caret, LAYER_CARET_FILL, true);
+            // A colour glyph lives in the glyph group, which always paints above
+            // this layer, so the fill goes under it and the emoji stays on top.
+            // Masked glyphs keep the fill above their normal ink.
+            let layer = if caret_glyph_is_color(cache, atlas, snapshot, spec) {
+                LAYER_FILLS
+            } else {
+                LAYER_CARET_FILL
+            };
+            builder.push_caret_rect(cx0, cy0, cx1, cy1, caret, layer, true);
         }
         CursorKind::Beam => {
             let width = 2.min(cx1 - cx0).max(1);
@@ -1042,7 +1083,7 @@ impl GpuText {
                         build_vertices(builder, cache, atlas, snapshot, spec);
                     }
                     if rebuild.overlay {
-                        build_fills(builder, snapshot, spec, metrics);
+                        build_fills(builder, cache, atlas, snapshot, spec, metrics);
                         build_caret_glyph(builder, cache, atlas, snapshot, spec);
                     }
                 },
@@ -1641,7 +1682,7 @@ fn test_layers(
     let metrics = atlas.metrics();
     let mut builder = VertexBuilder::new(surface_size, 255, std::array::from_fn(|_| Vec::new()));
     if fills {
-        build_fills(&mut builder, snapshot, spec, metrics);
+        build_fills(&mut builder, &mut cache, atlas, snapshot, spec, metrics);
     }
     build_vertices(&mut builder, &mut cache, atlas, snapshot, spec);
     if fills {
@@ -1939,7 +1980,7 @@ mod tests {
                         build_vertices(builder, cache, atlas, snapshot, spec);
                     }
                     if rebuild.overlay {
-                        build_fills(builder, snapshot, spec, metrics);
+                        build_fills(builder, cache, atlas, snapshot, spec, metrics);
                         build_caret_glyph(builder, cache, atlas, snapshot, spec);
                     }
                 },
@@ -2553,6 +2594,42 @@ mod tests {
         let (_, wide) = test_layers(&mut atlas, &snapshot, &spec, true);
         assert_eq!(wide[LAYER_CARET_FILL], 18);
         assert_eq!(wide[LAYER_CARET_MASK], 6);
+    }
+
+    /// A colour glyph must stay above the block caret. The caret fill therefore
+    /// moves under the glyph group, and no inverted mask is emitted for the
+    /// emoji (the colour layer paints it instead).
+    #[test]
+    fn block_caret_over_a_color_glyph_stays_under_the_glyphs() {
+        if !emoji_font_present() {
+            eprintln!("skipping block-caret colour-glyph assertion: no emoji system font");
+            return;
+        }
+        let (_ctx, mut atlas) = harness_atlas();
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let mut spec = harness_spec(&atlas, theme, &tokens);
+        spec.show_cursor = true;
+        let mut snapshot = harness_snapshot();
+        snapshot.cells[0].ch = '\u{1f600}';
+
+        let (_, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
+        assert_eq!(
+            counts[LAYER_COLOR], 6,
+            "the emoji stays in the colour layer"
+        );
+        assert_eq!(
+            counts[LAYER_CARET_FILL], 0,
+            "the caret fill must not cover a colour glyph"
+        );
+        assert_eq!(
+            counts[LAYER_FILLS], 18,
+            "the caret fill moves under the glyph group"
+        );
+        assert_eq!(
+            counts[LAYER_CARET_MASK], 0,
+            "a colour glyph must not get an inverted mask"
+        );
     }
 
     /// Beam and underline carets must not cover the glyph group.

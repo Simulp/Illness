@@ -367,9 +367,9 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
 /// invalidate the glyph stream.
 ///
 /// The overlay key covers the solid quads and the inverted block-caret glyph:
-/// selection spans, search matches, the cursor cell/kind/colour, and the
-/// wide-char flag that decides the caret width. Cell characters are folded in
-/// because search highlights follow the text.
+/// selection spans, search matches, the cursor cell/kind/colour, and every
+/// cell's wide-char flag (it decides selection and caret widths). Cell
+/// characters are folded in because search highlights follow the text.
 pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> (u64, u64) {
     let mut glyph = FastHasher::new();
     let mut overlay = FastHasher::new();
@@ -400,6 +400,10 @@ pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) ->
         | CellFlags::LEADING_WIDE_CHAR_SPACER
         | CellFlags::BOLD
         | CellFlags::ITALIC;
+    // `selection_ranges` widens a selection's last column over a wide character,
+    // so a wide-ness flip must invalidate the overlay quads even when the
+    // character and font stay the same. The glyph group is unaffected.
+    let overlay_flags = glyph_flags | CellFlags::WIDE_CHAR;
 
     snapshot.cells.len().hash(&mut glyph);
     for cell in &snapshot.cells {
@@ -420,7 +424,8 @@ pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) ->
 
         // Search highlights are derived from the rendered row text.
         cell.ch.hash(&mut overlay);
-        flags.bits().hash(&mut overlay);
+        let overlay_bits = CellFlags::from_bits_truncate(cell.flags.bits() & overlay_flags.bits());
+        overlay_bits.bits().hash(&mut overlay);
     }
 
     // Selection and caret quads are always emitted by the GPU quad pass, so
@@ -438,12 +443,6 @@ pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) ->
         cursor_tag(snapshot.cursor.kind).hash(&mut overlay);
         snapshot.cursor.blinking.hash(&mut overlay);
         snapshot.cursor.visible.hash(&mut overlay);
-        // The block caret widens over a wide character.
-        if let Some((col, row)) = cursor_cell(snapshot, spec.cols, spec.rows)
-            && let Some(cell) = snapshot.cell(col, row)
-        {
-            cell.flags.contains(CellFlags::WIDE_CHAR).hash(&mut overlay);
-        }
     }
 
     (glyph.finish(), overlay.finish())
@@ -1315,6 +1314,34 @@ mod tests {
             group_fingerprints(&snapshot, &spec).1,
             hidden.1,
             "the overlay key must follow the selection too"
+        );
+    }
+
+    /// A wide-ness flip widens the selection and caret quads. It must move the
+    /// overlay key even when the character and font are unchanged.
+    #[test]
+    fn overlay_key_tracks_a_wide_char_flip() {
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(36.0, 36.0));
+        let spec = themed_spec(rect, theme, &tokens);
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cells[1].ch = 'a';
+        snapshot.selection = vec![illness_term::SelectionSpan {
+            start: (0, 0),
+            end: (0, 2),
+        }];
+        let (glyph, overlay) = group_fingerprints(&snapshot, &spec);
+
+        snapshot.cells[1].flags = snapshot.cells[1].flags | CellFlags::WIDE_CHAR;
+        let (wide_glyph, wide_overlay) = group_fingerprints(&snapshot, &spec);
+        assert_eq!(
+            wide_glyph, glyph,
+            "a wide-char flip must not rebuild glyph quads"
+        );
+        assert_ne!(
+            wide_overlay, overlay,
+            "the overlay key must follow the selection's widened last column"
         );
     }
 
