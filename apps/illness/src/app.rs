@@ -595,6 +595,9 @@ pub struct IllnessApp {
     pending_material: bool,
     save_debounce: SaveDebounce,
     saved: bool,
+    /// Outcome of the one config write `shutdown_and_save` performs, repeated on
+    /// every later call so an idempotent caller still learns of a failure.
+    config_saved: bool,
     /// Set when the user confirmed closing through the confirmation card.
     ///
     /// Invariant: this is only true for the close that follows the
@@ -776,6 +779,7 @@ impl IllnessApp {
             pending_material: false,
             save_debounce: SaveDebounce::default(),
             saved: false,
+            config_saved: false,
             close_confirmed: false,
             close_guarded,
             pointer_inert: None,
@@ -2262,7 +2266,7 @@ impl IllnessApp {
     /// into a "2 tabs are open" prompt. A pending or failed spawn *is* counted:
     /// the card covers the tabs the user can see, and such a tab is still one
     /// of them.
-    fn terminal_tab_count(&self) -> usize {
+    pub(crate) fn terminal_tab_count(&self) -> usize {
         terminal_tab_count(&self.tabs)
     }
 
@@ -2295,9 +2299,26 @@ impl IllnessApp {
         self.ctx.request_repaint();
     }
 
-    pub fn shutdown_and_save(&mut self) {
+    /// Terminate every terminal tab's child process through `terminate`.
+    ///
+    /// The hard-exit path never runs alacritty's `Conpty::drop`, so the shells
+    /// would otherwise outlive the window. Every terminal tab is visited,
+    /// including one whose shell has already exited: a stale pid only makes the
+    /// open fail, while skipping a live shell would orphan it. Settings and a
+    /// tab that never attached a session have no pid to visit.
+    pub(crate) fn terminate_session_children(&self, terminate: impl FnMut(u32)) -> usize {
+        terminate_session_children(&self.tabs, terminate)
+    }
+
+    /// Save the session and stop the shells.
+    ///
+    /// Idempotent: the first call does the work and later calls report the
+    /// stored outcome, so every close path can route here without saving twice
+    /// or contradicting an earlier failure. Returns whether the config write
+    /// succeeded; the caller decides how loudly to report a failure.
+    pub fn shutdown_and_save(&mut self) -> bool {
         if self.saved {
-            return;
+            return self.config_saved;
         }
         self.saved = true;
 
@@ -2328,7 +2349,11 @@ impl IllnessApp {
 
         if let Err(error) = self.save_config() {
             log::warn!("failed to save config on exit: {error}");
+            self.config_saved = false;
+        } else {
+            self.config_saved = true;
         }
+        self.config_saved
     }
 
     fn set_font_size(&mut self, size: f32) {
@@ -5123,6 +5148,26 @@ fn terminal_tab_count(tabs: &[TabEntry]) -> usize {
         .count()
 }
 
+/// Terminate the child of every terminal tab, in tab order.
+///
+/// Visits every [`TabEntry::Terminal`] that has an attached session, whether or
+/// not its shell has already exited, and returns how many pids were handed to
+/// `terminate`. Settings has no child.
+fn terminate_session_children(tabs: &[TabEntry], mut terminate: impl FnMut(u32)) -> usize {
+    let mut terminated = 0;
+    for entry in tabs {
+        let TabEntry::Terminal(tab) = entry else {
+            continue;
+        };
+        let Some(pid) = tab.session.as_ref().and_then(Session::child_pid) else {
+            continue;
+        };
+        terminate(pid);
+        terminated += 1;
+    }
+    terminated
+}
+
 /// Whether a window close request must be confirmed first.
 ///
 /// One tab closes straight away. A disabled setting keeps today's behaviour,
@@ -5663,6 +5708,34 @@ mod tests {
         // Settings alone is not a terminal tab at all.
         assert_eq!(terminal_tab_count(&[TabEntry::Settings]), 0);
         assert!(!should_confirm_close(0, true, false));
+    }
+
+    #[test]
+    fn hard_exit_terminates_every_terminal_session_including_exited_ones() {
+        let mut live = Tab::pending(1, &Profile::default(), None);
+        live.session = Some(Session::without_pty(20, 5, Some(4242)));
+        let mut exited = Tab::pending(2, &Profile::default(), None);
+        let exited_session = Session::without_pty(20, 5, Some(5151));
+        exited_session.mark_exited();
+        exited.session = Some(exited_session);
+        // A tab still waiting for its shell, and a session without a pid, are
+        // skipped rather than treated as failures.
+        let pending = Tab::pending(3, &Profile::default(), None);
+        let tabs = vec![
+            TabEntry::Terminal(Box::new(live)),
+            TabEntry::Settings,
+            TabEntry::Terminal(Box::new(exited)),
+            TabEntry::Terminal(Box::new(pending)),
+        ];
+
+        let mut visited = Vec::new();
+        let terminated = terminate_session_children(&tabs, |pid| visited.push(pid));
+        assert_eq!(terminated, 2);
+        assert_eq!(
+            visited,
+            vec![4242, 5151],
+            "an exited shell is still terminated; a skipped one would orphan"
+        );
     }
 
     #[test]

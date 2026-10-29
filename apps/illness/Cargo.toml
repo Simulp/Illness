@@ -30,5 +30,10 @@ window-vibrancy.workspace = true
 windows-sys.workspace = true
 raw-window-handle.workspace = true
 
+[dev-dependencies]
+# `test-util` adds a PTY-free `Session`, so tests can cover the hard-exit path
+# without spawning a shell.
+illness-term = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

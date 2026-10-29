@@ -682,11 +682,16 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
-    fn from_term_for_test_with_waker(
+    /// Build an in-memory session without a PTY.
+    ///
+    /// `child_pid` stands in for the ConPTY child, so exit-path code can be
+    /// tested without spawning a process.
+    #[cfg(any(test, feature = "test-util"))]
+    fn in_memory(
         cols: usize,
         rows: usize,
         waker: Arc<dyn Fn() + Send + Sync>,
+        child_pid: Option<u32>,
     ) -> Self {
         let grid = sanitized_grid(GridSize::new(cols, rows));
         let (events_tx, events_rx) = unbounded();
@@ -720,9 +725,31 @@ impl Session {
             color_scheme_reporting,
             color_scheme_generation,
             query_state: Some(query_state),
-            child_pid: None,
+            child_pid,
+            #[cfg(test)]
             captured_writes: Mutex::new(Vec::new()),
         }
+    }
+
+    /// In-memory session with a synthetic child pid, for tests in other crates.
+    #[cfg(feature = "test-util")]
+    pub fn without_pty(cols: usize, rows: usize, child_pid: Option<u32>) -> Self {
+        Self::in_memory(cols, rows, Arc::new(|| {}), child_pid)
+    }
+
+    /// Mark an in-memory session as if its child had already exited.
+    #[cfg(feature = "test-util")]
+    pub fn mark_exited(&self) {
+        self.exited.store(true, Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn from_term_for_test_with_waker(
+        cols: usize,
+        rows: usize,
+        waker: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self::in_memory(cols, rows, waker, None)
     }
 
     /// Build an in-memory session without a PTY for tests.

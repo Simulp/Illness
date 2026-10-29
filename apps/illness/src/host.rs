@@ -358,13 +358,15 @@ impl Host {
         }
     }
 
-    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+    /// Paint one frame. Returns whether a frame was presented; `false` means the
+    /// pass bailed (closing, no window, minimized or zero-sized).
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) -> bool {
         if self.closing {
             log::debug!("redraw ignored after close");
-            return;
+            return false;
         }
         let Some(window) = self.window.clone() else {
-            return;
+            return false;
         };
         // A buffered `RedrawRequested` can still arrive after minimize. A
         // paint then sees the 160x28 minimized client area and reflows the
@@ -377,7 +379,7 @@ impl Host {
                 live_size.width,
                 live_size.height
             );
-            return;
+            return false;
         }
         // A paint at a size the surface already has proves the restore pass
         // happened. Do not let a stale flag force another identical resize.
@@ -387,10 +389,10 @@ impl Host {
             self.restore_pending = false;
         }
         let Some(state) = self.state.as_mut() else {
-            return;
+            return false;
         };
         let Some(app) = self.app.as_mut() else {
-            return;
+            return false;
         };
 
         egui_winit::update_viewport_info(&mut self.info, &self.ctx, &window, false);
@@ -456,7 +458,7 @@ impl Host {
 
         if self.close_requested {
             self.finish_close(event_loop);
-            return;
+            return true;
         }
 
         if self.ctx.has_requested_repaint() {
@@ -468,17 +470,43 @@ impl Host {
                 window.request_redraw();
             }
         }
+        true
     }
 
-    /// Save the session and stop the loop. `shutdown_and_save` is idempotent,
-    /// so every close path can route here without double-saving.
-    fn finish_close(&mut self, event_loop: &ActiveEventLoop) {
+    /// Save the session, terminate every shell, and exit without running the
+    /// ordinary teardown.
+    ///
+    /// The process exit is deliberate. Both graceful halves block: releasing
+    /// the GPU surface via `set_window(.., None)` waits on the swapchain, and
+    /// alacritty's `Conpty::drop` calls `ClosePseudoConsole`, which blocks
+    /// until the session thread has drained the pseudo-console pipe. Waiting
+    /// for either would hang a close after a shell that will not exit. Because
+    /// that drop never runs, each tab's child is terminated explicitly through
+    /// [`crate::platform::terminate_process`] first, so no shell or conhost is
+    /// orphaned. The child processes are killed before work stops, then the
+    /// one config write happens, then the OS reclaims window, GPU resources
+    /// and pipes.
+    ///
+    /// `shutdown_and_save` is idempotent, so every close path can route here
+    /// without double-saving.
+    fn finish_close(&mut self, _event_loop: &ActiveEventLoop) {
         self.closing = true;
+        let mut tab_count = 0;
+        let mut terminated = 0;
+        let mut saved = true;
         if let Some(app) = self.app.as_mut() {
-            app.shutdown_and_save();
+            terminated = app.terminate_session_children(crate::platform::terminate_process);
+            saved = app.shutdown_and_save();
+            tab_count = app.terminal_tab_count();
         }
-        log::debug!("close path finished; stopping the event loop");
-        event_loop.exit();
+        if let Some(message) = exit_config_warning(saved) {
+            log::warn!("{message}");
+        }
+        log::info!("illness exiting: {tab_count} tabs, {terminated} shells terminated");
+        log::logger().flush();
+        // Exit code 0 either way: the sessions are gone, so a failed config
+        // write is reported, not turned into a nonzero status.
+        std::process::exit(0);
     }
 }
 
@@ -518,7 +546,9 @@ impl ApplicationHandler<UserEvent> for Host {
         }
 
         match event {
-            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::RedrawRequested => {
+                self.redraw(event_loop);
+            }
             WindowEvent::Resized(event_size) => {
                 if let Some(state) = self.state.as_mut() {
                     let _ = state.on_window_event(&window, &event);
@@ -592,21 +622,35 @@ impl ApplicationHandler<UserEvent> for Host {
                 }
                 // Windows withholds `RedrawRequested` for a minimized or hidden
                 // window, so a close in that state cannot run the app's veto
-                // pass. The app publishes whether it would confirm; when it
-                // would, restore and show the window, queue the Close viewport
-                // event for the next paint, and return without closing. That
-                // paint runs the ordinary pass: the app cancels the close and
-                // the confirmation card appears. Unguarded closes still save
-                // and exit immediately.
+                // pass. Whenever the window can paint, run that pass: the app
+                // decides whether to show the confirmation card, independently
+                // of the published guard hint. The hint only lets a window that
+                // cannot paint restore itself when a card is wanted. Unguarded
+                // closes that cannot paint still save and exit immediately.
                 let can_paint = self.state.is_some()
                     && self.app.is_some()
                     && !window.is_minimized().unwrap_or(false)
                     && window.is_visible().unwrap_or(true);
-                match close_decision(can_paint, self.close_guarded.load(Ordering::Relaxed)) {
+                let guarded = self.close_guarded.load(Ordering::Relaxed);
+                let tab_count = self
+                    .app
+                    .as_ref()
+                    .map_or(0, app::IllnessApp::terminal_tab_count);
+                log::info!(
+                    "close requested: can_paint={can_paint}, close_guarded={guarded}, tabs={tab_count}"
+                );
+                match close_decision(can_paint, guarded) {
                     CloseDecision::Paint => {
                         self.info.events.push(ViewportEvent::Close);
                         self.close_requested = true;
-                        self.redraw(event_loop);
+                        let painted = self.redraw(event_loop);
+                        if close_paint_retry_needed(self.close_requested, painted) {
+                            // `redraw` bailed, for example on a minimized or
+                            // zero-sized window, so the veto pass never ran.
+                            // Queue the paint instead of swallowing the close.
+                            log::debug!("close needs a paint the redraw could not do; requeueing");
+                            window.request_redraw();
+                        }
                     }
                     CloseDecision::RestoreThenPrompt => {
                         log::debug!(
@@ -779,9 +823,10 @@ impl ApplicationHandler<UserEvent> for Host {
         if let Some(app) = &mut self.app {
             app.shutdown_and_save();
         }
-        // `Painter::destroy` is a no-op; releasing the surface first lets the
-        // swapchain and its DirectComposition visual go away with the window.
-        let _ = pollster::block_on(self.painter.set_window(ViewportId::ROOT, None));
+        // `Painter::destroy` is a no-op; releasing the surface with
+        // `set_window(.., None)` would block while a closed session's
+        // pseudo-console is still draining. This path only runs for loop exits
+        // that are not a window close, and the OS reclaims the surface anyway.
         self.app = None;
         self.state = None;
         self.window = None;
@@ -942,6 +987,24 @@ fn close_decision(can_paint: bool, guarded: bool) -> CloseDecision {
     }
 }
 
+/// Whether a `CloseDecision::Paint` arm must queue another paint.
+///
+/// The pass is the app's one chance to veto or confirm the close. If `redraw`
+/// bailed without presenting a frame while the close is still pending, the
+/// request would otherwise be silently dropped; queueing a redraw retries it.
+fn close_paint_retry_needed(close_requested: bool, painted: bool) -> bool {
+    close_requested && !painted
+}
+
+/// The warning the hard-exit path logs when the config write failed.
+///
+/// `None` when the write succeeded. The exit status stays 0 either way: the
+/// sessions are already gone, so a lost config is a warning, not a failure to
+/// close.
+fn exit_config_warning(saved: bool) -> Option<&'static str> {
+    (!saved).then_some("config save failed on exit")
+}
+
 /// What a `Resized` event should do to the swapchain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SurfaceResize {
@@ -1045,8 +1108,8 @@ fn log_gpu(window: &Arc<Window>, painter: &egui_wgpu::winit::Painter) -> (bool, 
 mod tests {
     use super::{
         CloseDecision, DownButtons, SurfaceResize, cancel_close_requested, close_decision,
-        coalesce_pointer_moves, event_needs_redraw, pointer_event_needs_redraw,
-        pointer_position_points, surface_resize, terminal_button,
+        close_paint_retry_needed, coalesce_pointer_moves, event_needs_redraw, exit_config_warning,
+        pointer_event_needs_redraw, pointer_position_points, surface_resize, terminal_button,
     };
     use egui::ViewportCommand;
     use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -1072,6 +1135,27 @@ mod tests {
             overlay_open: false,
             pointing: false,
         }
+    }
+
+    #[test]
+    fn a_bailed_close_paint_is_requeued() {
+        // A pass that presented a frame, or a close the app already cancelled,
+        // needs no retry.
+        assert!(!close_paint_retry_needed(false, false));
+        assert!(!close_paint_retry_needed(false, true));
+        assert!(!close_paint_retry_needed(true, true));
+        // The close is still pending and nothing was painted: queue the paint
+        // again rather than dropping the close.
+        assert!(close_paint_retry_needed(true, false));
+    }
+
+    #[test]
+    fn only_a_failed_config_write_warns_on_exit() {
+        assert_eq!(exit_config_warning(true), None);
+        assert_eq!(
+            exit_config_warning(false),
+            Some("config save failed on exit")
+        );
     }
 
     #[test]
@@ -1318,6 +1402,19 @@ mod tests {
             CloseDecision::RestoreThenPrompt
         );
         // Cannot paint and nothing guards the close: the old fast path.
+        assert_eq!(close_decision(false, false), CloseDecision::Finish);
+    }
+
+    #[test]
+    fn close_continuation_never_trusts_a_stale_guard() {
+        // A paintable close must always run the app pass, even when the guard
+        // hint is a frame old (or missing). A stale `false` used to send such a
+        // window straight to `finish_close`, skipping the confirmation card.
+        for guarded in [false, true] {
+            assert_eq!(close_decision(true, guarded), CloseDecision::Paint);
+        }
+        // `finish_close` is the continuation only for an unguarded close the
+        // window cannot paint; no guard freshness is involved beyond that.
         assert_eq!(close_decision(false, false), CloseDecision::Finish);
     }
 

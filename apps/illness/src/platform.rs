@@ -645,6 +645,41 @@ pub fn wsl_profiles() -> Vec<illness_core::Profile> {
     profiles
 }
 
+/// Terminate one process by pid, best effort.
+///
+/// Used only on the hard-exit path, where alacritty's `Conpty::drop` (and
+/// therefore `ClosePseudoConsole`) never runs, so a live shell and its conhost
+/// would be orphaned. The pid may belong to a shell that already exited; a
+/// failed open is expected and ignored.
+///
+/// # Safety
+///
+/// The pid is a number from the child watcher, never a pointer. `OpenProcess`
+/// either returns `NULL`, which is checked, or a handle owned by this function
+/// and closed exactly once below. `PROCESS_TERMINATE` is the only access
+/// requested, and `TerminateProcess` is called with that handle and an arbitrary
+/// exit code.
+#[cfg(target_os = "windows")]
+pub fn terminate_process(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+
+    // Safety: see the function-level contract.
+    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if process.is_null() {
+        return;
+    }
+    // Safety: `process` is a live handle with `PROCESS_TERMINATE` access. The
+    // exit code is ignored because the process is about to be reclaimed.
+    unsafe { TerminateProcess(process, 1) };
+    // Safety: the handle came from `OpenProcess` above and is not used again.
+    unsafe { CloseHandle(process) };
+}
+
+/// Other platforms have no ConPTY to abandon; nothing to terminate here.
+#[cfg(not(target_os = "windows"))]
+pub fn terminate_process(_pid: u32) {}
+
 /// Per-user Explorer verbs for opening a folder in Illness.
 ///
 /// `Directory\Background` is the empty space inside a folder and receives

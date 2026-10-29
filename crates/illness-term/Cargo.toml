@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+# Exposes PTY-free session constructors so other crates' tests can exercise
+# exit-path bookkeeping without spawning a real child.
+test-util = []
+
 [dependencies]
 illness-core.workspace = true
 anyhow.workspace = true
