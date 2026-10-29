@@ -17,7 +17,7 @@ const STARTUP_PATH_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 /// where no console exists. Logging failures must never block startup.
 fn init_logging() {
     #[cfg(debug_assertions)]
-    env_logger::init();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     #[cfg(not(debug_assertions))]
     install_file_logger();
