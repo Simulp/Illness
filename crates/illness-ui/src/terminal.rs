@@ -538,6 +538,26 @@ fn lost_release_reports(
 /// follows, and the real release arrives later. Writing the mouse-up at the
 /// window edge now would put it on the wrong cell and leave a second, orphan
 /// one for the real release. Only losing focus or the button itself ends it.
+/// Whether the terminal grid should take keyboard focus back this frame.
+///
+/// The grid owns the keyboard while the pointer rests over it and nothing
+/// else is typing. A widget that already holds focus is left alone: asking
+/// for the same focus every frame calls `Memory::interrupt_ime` each time and
+/// restarts IME composition, which breaks CJK pre-edit input. A focused text
+/// field (an overlay's search box) owns the keyboard too, so hovering the
+/// grid must not pull focus out of it.
+fn should_reclaim_focus(
+    grid: egui::Id,
+    focused: Option<egui::Id>,
+    pointer_inside: bool,
+    text_edit_focused: bool,
+) -> bool {
+    if focused == Some(grid) || text_edit_focused {
+        return false;
+    }
+    pointer_inside
+}
+
 fn defers_release(any_down: bool, focused: bool) -> bool {
     any_down && focused
 }
@@ -1433,6 +1453,19 @@ impl TerminalView {
         // the same frame would move twice and oscillate against the pointer.
         if self.scrollbar_grab.is_none() && painted_offset.is_none() {
             self.animate_scroll(ui, session, &snapshot);
+        }
+
+        // Arrow keys and Tab can move egui's keyboard focus away from the
+        // grid. Re-assert it at the end of the pass whenever the grid still
+        // owns input, so the next Enter stays terminal input instead of a
+        // fake click on a chrome widget.
+        if should_reclaim_focus(
+            response.id,
+            ui.ctx().memory(|m| m.focused()),
+            response.contains_pointer(),
+            ui.ctx().text_edit_focused(),
+        ) {
+            response.request_focus();
         }
         self.record_frame();
 
@@ -3257,6 +3290,38 @@ fn encode_text_chars(bytes: &mut Vec<u8>, text: &str, mods: Mods, modes: KeyMode
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grid_reclaims_focus_only_when_it_does_not_already_own_it() {
+        let grid = egui::Id::unique("grid");
+        let chrome = egui::Id::unique("chrome_button");
+        let editor = egui::Id::unique("overlay_text");
+
+        assert!(
+            !should_reclaim_focus(grid, Some(grid), true, false),
+            "already-focused grid must not request focus again (IME restarts)"
+        );
+        assert!(
+            !should_reclaim_focus(grid, Some(grid), false, false),
+            "the grid keeps focus wherever the pointer is"
+        );
+        assert!(
+            should_reclaim_focus(grid, Some(chrome), true, false),
+            "focus on chrome is reclaimed while the pointer is over the grid"
+        );
+        assert!(
+            should_reclaim_focus(grid, None, true, false),
+            "a lost focus with the pointer over the grid is reclaimed"
+        );
+        assert!(
+            !should_reclaim_focus(grid, Some(editor), true, true),
+            "an overlay text field owns the keyboard"
+        );
+        assert!(
+            !should_reclaim_focus(grid, None, false, false),
+            "a grid that never had focus and is not hovered stays passive"
+        );
+    }
 
     fn metrics() -> CellMetrics {
         CellMetrics {

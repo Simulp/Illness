@@ -141,7 +141,8 @@ pub fn show(
     show_toast(ctx, state, tokens);
 
     let now = ctx.input(|input| input.time);
-    if state.anim_kind != state.kind {
+    let just_opened = state.anim_kind != state.kind;
+    if just_opened {
         state.anim_kind = state.kind;
         state.opened_at = now;
     }
@@ -156,8 +157,11 @@ pub fn show(
     // keys arrive in the same frame.
     let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
     if matches!(state.kind, OverlayKind::ConfirmClose) {
-        let enter = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
-        if let Some(confirm) = close_confirmation_choice(escape, enter) {
+        // Enter confirms only while the card itself owns the keyboard. A
+        // stray Enter that reached the terminal must not close the window.
+        let card_focused = ctx.memory(|memory| memory.has_focus(confirm_close_primary_id()));
+        let enter = card_focused && ctx.input_mut(consume_plain_enter);
+        if let Some(confirm) = close_confirmation_choice(escape, enter, card_focused) {
             state.close();
             return vec![close_confirmation_action(confirm)];
         }
@@ -169,7 +173,9 @@ pub fn show(
         OverlayKind::None => Vec::new(),
         OverlayKind::Palette => show_palette(ctx, state, tokens, config, profiles, tabs),
         OverlayKind::Search => show_search(ctx, state, tokens),
-        OverlayKind::ConfirmClose => show_confirm_close(ctx, state, tokens, terminal_tabs),
+        OverlayKind::ConfirmClose => {
+            show_confirm_close(ctx, state, tokens, terminal_tabs, just_opened)
+        }
     };
     actions
 }
@@ -2561,19 +2567,49 @@ fn close_confirmation_action(confirm: bool) -> Action {
     }
 }
 
+/// Stable id of the confirmation card's primary button. Holding focus marks
+/// that the card owns the keyboard, which is the only time Enter confirms.
+fn confirm_close_primary_id() -> Id {
+    Id::unique("illness_confirm_close_primary")
+}
+
 /// Keyboard choice for the confirmation card.
 ///
 /// Escape cancels and Enter confirms. Escape wins when both keys arrive in the
-/// same frame. `None` leaves the card open; no button is focused, so a keypress
-/// is an explicit choice rather than a default.
-fn close_confirmation_choice(escape: bool, enter: bool) -> Option<bool> {
+/// same frame. Enter only counts while the card holds focus, so a stray Enter
+/// aimed at the terminal cannot confirm a window close.
+fn close_confirmation_choice(escape: bool, enter: bool, card_focused: bool) -> Option<bool> {
     if escape {
         Some(false)
-    } else if enter {
+    } else if enter && card_focused {
         Some(true)
     } else {
         None
     }
+}
+
+/// Consume an Enter press that carries no modifiers at all.
+///
+/// `InputState::consume_key(Modifiers::NONE, Enter)` also matches Shift+Enter
+/// and Alt+Enter, because extra Shift and Alt are ignored by design. The
+/// destructive confirmation must only answer a plain Enter, so it filters on
+/// the event's exact modifiers before consuming it.
+fn consume_plain_enter(input: &mut egui::InputState) -> bool {
+    let mut found = false;
+    input.events.retain(|event| {
+        let plain = matches!(
+            event,
+            egui::Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.is_none()
+        );
+        found |= plain;
+        !plain
+    });
+    found
 }
 
 /// Message for the confirmation card, pluralized from the terminal-tab count
@@ -2606,18 +2642,20 @@ fn show_confirm_close(
     state: &mut OverlayState,
     tokens: &Tokens,
     tab_count: usize,
+    just_opened: bool,
 ) -> Vec<Action> {
     let screen = ctx.content_rect();
     let (entry, slide) = entry_progress(ctx, state);
     let width = CONFIRM_CARD_WIDTH.min((screen.width() - 32.0).max(300.0));
     let content_width = width - CONFIRM_MARGIN * 2.0;
     let message = close_confirmation_message(tab_count);
+    let ppp = ctx.pixels_per_point();
 
     let title_height = ctx.fonts_mut(|fonts| {
         fonts
             .layout(
                 "Close window?".to_owned(),
-                design::ui_font(tokens.font_title + 2.0, ctx.pixels_per_point()),
+                design::ui_font(tokens.font_title + 2.0, ppp),
                 tokens.text,
                 content_width,
             )
@@ -2628,7 +2666,7 @@ fn show_confirm_close(
         fonts
             .layout(
                 message.clone(),
-                design::ui_font(tokens.font_body, ctx.pixels_per_point()),
+                design::ui_font(tokens.font_body, ppp),
                 tokens.text_dim,
                 content_width,
             )
@@ -2712,14 +2750,23 @@ fn show_confirm_close(
                     ui.add_space(24.0);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if danger_button(
+                        let primary = danger_button(
                             ui,
                             tokens,
                             "Close Window",
                             Vec2::new(124.0, CONFIRM_BUTTON_HEIGHT),
-                        )
-                        .clicked()
-                        {
+                            confirm_close_primary_id(),
+                        );
+                        // The card takes the keyboard when it appears, so Enter
+                        // is an explicit confirm from then on. The focus id is
+                        // how `show` knows the card owns that Enter.
+                        if just_opened {
+                            primary.request_focus();
+                        }
+                        // Keyboard activation is handled explicitly above:
+                        // `clicked_by` excludes egui's Space/Enter fake click,
+                        // which would otherwise confirm on a stray Space.
+                        if primary.clicked_by(egui::PointerButton::Primary) {
                             choice = Some(true);
                         }
 
@@ -3239,8 +3286,9 @@ fn text_button(ui: &mut Ui, tokens: &Tokens, label: &str, selected: bool, size: 
     response
 }
 
-fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2, id: Id) -> Response {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
     let hover = ui
         .ctx()
         .animate_bool_with_time(response.id, response.hovered(), HOVER_SECS);
@@ -3253,6 +3301,17 @@ fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2) -> Respo
         Stroke::new(1.0, tokens.border),
         StrokeKind::Inside,
     );
+
+    // The card focuses this button when it opens, so the ring must stay
+    // visible even though clicks are pointer-only now.
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            tokens.radius_sm,
+            Stroke::new(2.0, tokens.accent),
+            StrokeKind::Inside,
+        );
+    }
 
     ui.painter().text(
         rect.center(),
@@ -3605,18 +3664,256 @@ mod tests {
 
     #[test]
     fn close_confirmation_accepts_enter_and_prefers_escape() {
-        assert_eq!(close_confirmation_choice(false, false), None);
+        assert_eq!(close_confirmation_choice(false, false, true), None);
         assert_eq!(
-            close_confirmation_choice(false, true),
+            close_confirmation_choice(false, true, true),
             Some(true),
-            "Enter confirms the destructive choice"
+            "Enter confirms the destructive choice while the card holds focus"
         );
-        assert_eq!(close_confirmation_choice(true, false), Some(false));
         assert_eq!(
-            close_confirmation_choice(true, true),
+            close_confirmation_choice(false, true, false),
+            None,
+            "Enter elsewhere in the app must not confirm the close"
+        );
+        assert_eq!(close_confirmation_choice(true, false, false), Some(false));
+        assert_eq!(
+            close_confirmation_choice(true, true, true),
             Some(false),
             "Escape cancels when both keys arrive in one frame"
         );
+    }
+
+    #[test]
+    fn confirm_card_only_owns_enter_after_it_opens() {
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::ConfirmClose,
+            ..Default::default()
+        };
+        let enter = || egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+
+        // First frame draws the card and requests focus on its primary button.
+        let mut actions = vec![];
+        ctx.run_ui(enter(), |_| {
+            actions = show(
+                &ctx,
+                &mut state,
+                &tokens,
+                &mut Config::default(),
+                &[],
+                &[],
+                2,
+            );
+        })
+        .drop_without_applying_deltas();
+        assert!(
+            matches!(state.kind, OverlayKind::ConfirmClose),
+            "the opening frame must not confirm itself"
+        );
+        assert!(actions.is_empty());
+
+        // The card now holds focus, so Enter confirms.
+        ctx.run_ui(enter(), |_| {
+            actions = show(
+                &ctx,
+                &mut state,
+                &tokens,
+                &mut Config::default(),
+                &[],
+                &[],
+                2,
+            );
+        })
+        .drop_without_applying_deltas();
+        assert!(
+            actions.contains(&Action::ConfirmCloseWindow),
+            "Enter on the focused card confirms: {actions:?}"
+        );
+        assert!(matches!(state.kind, OverlayKind::None));
+    }
+
+    fn key_frame(key: Key, modifiers: Modifiers) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn pointer_frame(pos: Pos2, pressed: bool) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    /// Draw the card once so its primary button takes focus, and return the
+    /// context plus the still-open state.
+    fn focused_confirm_card() -> (Context, OverlayState) {
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::ConfirmClose,
+            ..Default::default()
+        };
+        let mut actions = vec![];
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            actions = show(
+                &ctx,
+                &mut state,
+                &tokens,
+                &mut Config::default(),
+                &[],
+                &[],
+                2,
+            );
+        })
+        .drop_without_applying_deltas();
+        assert!(actions.is_empty(), "opening frame must not act");
+        assert!(matches!(state.kind, OverlayKind::ConfirmClose));
+        (ctx, state)
+    }
+
+    fn run_confirm_card(
+        ctx: &Context,
+        state: &mut OverlayState,
+        input: egui::RawInput,
+    ) -> Vec<Action> {
+        let tokens = Tokens::default();
+        let mut actions = vec![];
+        ctx.run_ui(input, |_| {
+            actions = show(ctx, state, &tokens, &mut Config::default(), &[], &[], 2);
+        })
+        .drop_without_applying_deltas();
+        actions
+    }
+
+    #[test]
+    fn space_on_the_focused_confirm_button_does_nothing() {
+        let (ctx, mut state) = focused_confirm_card();
+        let actions = run_confirm_card(&ctx, &mut state, key_frame(Key::Space, Modifiers::NONE));
+        assert!(
+            actions.is_empty(),
+            "Space must not confirm the destructive close: {actions:?}"
+        );
+        assert!(matches!(state.kind, OverlayKind::ConfirmClose));
+    }
+
+    #[test]
+    fn modified_enter_does_not_confirm_the_card() {
+        let (ctx, mut state) = focused_confirm_card();
+        let actions = run_confirm_card(&ctx, &mut state, key_frame(Key::Enter, Modifiers::SHIFT));
+        assert!(
+            actions.is_empty(),
+            "Shift+Enter must not confirm the destructive close: {actions:?}"
+        );
+        assert!(matches!(state.kind, OverlayKind::ConfirmClose));
+    }
+
+    #[test]
+    fn real_left_click_confirms_the_card() {
+        let (ctx, mut state) = focused_confirm_card();
+        let center = ctx
+            .read_response(confirm_close_primary_id())
+            .expect("the card's primary button is registered")
+            .rect
+            .center();
+        let move_frame = run_confirm_card(
+            &ctx,
+            &mut state,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(center)],
+                ..Default::default()
+            },
+        );
+        assert!(
+            move_frame.is_empty(),
+            "hover must not confirm: {move_frame:?}"
+        );
+        let press = run_confirm_card(&ctx, &mut state, pointer_frame(center, true));
+        assert!(
+            press.is_empty(),
+            "a press alone must not confirm: {press:?}"
+        );
+        let release = run_confirm_card(&ctx, &mut state, pointer_frame(center, false));
+        assert!(
+            release.contains(&Action::ConfirmCloseWindow),
+            "a real primary click confirms: {release:?}"
+        );
+        assert!(matches!(state.kind, OverlayKind::None));
+    }
+
+    #[test]
+    fn escape_cancels_the_focused_card() {
+        let (ctx, mut state) = focused_confirm_card();
+        let actions = run_confirm_card(&ctx, &mut state, key_frame(Key::Escape, Modifiers::NONE));
+        assert!(
+            actions.contains(&Action::CancelCloseWindow),
+            "Escape cancels: {actions:?}"
+        );
+        assert!(matches!(state.kind, OverlayKind::None));
+    }
+
+    #[test]
+    fn stray_enter_does_not_confirm_an_unfocused_card() {
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::ConfirmClose,
+            anim_kind: OverlayKind::ConfirmClose,
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut actions = vec![];
+        ctx.run_ui(input, |_| {
+            actions = show(
+                &ctx,
+                &mut state,
+                &tokens,
+                &mut Config::default(),
+                &[],
+                &[],
+                2,
+            );
+        })
+        .drop_without_applying_deltas();
+        assert!(
+            actions.is_empty(),
+            "unfocused card ignores Enter: {actions:?}"
+        );
+        assert!(matches!(state.kind, OverlayKind::ConfirmClose));
     }
 
     #[test]

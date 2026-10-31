@@ -386,11 +386,15 @@ pub fn show(
             );
         }
 
+        // Chrome is mouse-only. `Sense::click()` would make the tab a keyboard
+        // focus target, and egui turns Enter/Space into a fake click on the
+        // focused widget.
         let body = ui.interact(
             visible,
             Id::unique(("illness_tab", index)),
-            Sense::click_and_drag(),
+            Sense::CLICK | Sense::DRAG,
         );
+        drop_stale_focus(&body);
         // Build the tooltip string only while it can be shown. Doing this for
         // every tab every frame allocates a full title copy per tab.
         let body = if body.hovered() {
@@ -440,8 +444,9 @@ pub fn show(
             let close = ui.interact(
                 close_rect.intersect(visible),
                 Id::unique(("illness_tab_close", index)),
-                Sense::click(),
+                Sense::CLICK,
             );
+            drop_stale_focus(&close);
             // egui's click slop allows a press that slides a few pixels off
             // the X. A pointer release must still be on the glyph; keyboard and
             // accesskit activation has no pointer release and stays allowed.
@@ -569,7 +574,8 @@ pub fn show(
     let plus_rect = layout.plus;
     let chevron_rect = layout.chevron;
 
-    let plus = ui.interact(plus_rect, Id::unique("illness_new_tab"), Sense::click());
+    let plus = ui.interact(plus_rect, Id::unique("illness_new_tab"), Sense::CLICK);
+    drop_stale_focus(&plus);
     let plus_hover = ctx.animate_bool_with_time(
         Id::unique("illness_new_tab_hover"),
         plus.hovered(),
@@ -601,8 +607,9 @@ pub fn show(
     let chevron = ui.interact(
         chevron_rect,
         Id::unique("illness_new_tab_menu_button"),
-        Sense::click(),
+        Sense::CLICK,
     );
+    drop_stale_focus(&chevron);
     let chevron_hover = ctx.animate_bool_with_time(
         Id::unique("illness_new_tab_menu_hover"),
         chevron.hovered() || state.dropdown_open,
@@ -636,11 +643,8 @@ pub fn show(
     // Caption buttons (Minimize, Maximize, Close)
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     for (index, rect) in captions.iter().enumerate() {
-        let response = ui.interact(
-            *rect,
-            Id::unique(("illness_caption", index)),
-            Sense::click(),
-        );
+        let response = ui.interact(*rect, Id::unique(("illness_caption", index)), Sense::CLICK);
+        drop_stale_focus(&response);
         let close = index == 2;
         let hover = ctx.animate_bool_with_time(
             Id::unique(("illness_caption_hover", index)),
@@ -712,8 +716,9 @@ pub fn show(
         let response = ui.interact(
             *rect,
             Id::unique(("illness_bar_empty", index)),
-            Sense::click_and_drag(),
+            Sense::CLICK | Sense::DRAG,
         );
+        drop_stale_focus(&response);
         if response.drag_started_by(PointerButton::Primary) {
             ctx.send_viewport_cmd(ViewportCommand::StartDrag);
         }
@@ -1302,6 +1307,15 @@ fn paint_edge_fade(painter: &egui::Painter, rect: Rect, color: Color32, from_lef
     painter.add(egui::Shape::mesh(mesh));
 }
 
+/// Chrome widgets are mouse-only. They are built from the non-focusable
+/// `Sense` constants, and any focus left over from an earlier frame is given
+/// up so Enter/Space can never arrive as a fake click on them.
+fn drop_stale_focus(response: &egui::Response) {
+    if response.has_focus() {
+        response.surrender_focus();
+    }
+}
+
 fn menu_item(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -1310,7 +1324,8 @@ fn menu_item(
     shortcut: Option<&str>,
 ) -> egui::Response {
     let width = ui.available_width().max(MENU_WIDTH - 12.0);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::CLICK);
+    drop_stale_focus(&response);
     let painter = ui.painter().with_clip_rect(rect.shrink(1.0));
     let hover = ui
         .ctx()
@@ -1977,6 +1992,78 @@ mod tests {
         assert!(
             actions.contains(&Action::ActivateTab(2)),
             "the dropped tab becomes active even when it lands in the old active slot: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn chrome_click_then_arrow_and_enter_does_not_activate_a_widget() {
+        let ctx = egui::Context::default();
+        let tabs = vec![
+            TabInfo {
+                id: 1,
+                title: "A".to_owned(),
+                profile: "A".to_owned(),
+                accent: Rgb::new(0x7e, 0xe7, 0x87),
+            },
+            TabInfo {
+                id: 2,
+                title: "B".to_owned(),
+                profile: "B".to_owned(),
+                accent: Rgb::new(0xe3, 0xb3, 0x41),
+            },
+        ];
+        let mut state = ChromeState::default();
+        let target = Pos2::new(100.0, 20.0);
+
+        chrome_frame(&ctx, &mut state, &tabs, 1, vec![]);
+        chrome_frame(
+            &ctx,
+            &mut state,
+            &tabs,
+            1,
+            vec![egui::Event::PointerMoved(target)],
+        );
+        chrome_frame(
+            &ctx,
+            &mut state,
+            &tabs,
+            1,
+            vec![pointer_button(target, true)],
+        );
+        chrome_frame(
+            &ctx,
+            &mut state,
+            &tabs,
+            1,
+            vec![pointer_button(target, false)],
+        );
+        assert!(
+            ctx.memory(|memory| memory.focused()).is_none(),
+            "a chrome click must not take keyboard focus"
+        );
+
+        let key = |key: Key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut actions = chrome_frame(&ctx, &mut state, &tabs, 1, vec![key(Key::ArrowUp)]);
+        actions.extend(chrome_frame(
+            &ctx,
+            &mut state,
+            &tabs,
+            1,
+            vec![key(Key::Enter)],
+        ));
+
+        assert!(
+            !actions.iter().any(|action| matches!(
+                action,
+                Action::CloseTab(_) | Action::Maximize | Action::Minimize | Action::CloseWindow
+            )),
+            "ArrowUp then Enter must not click chrome: {actions:?}"
         );
     }
 

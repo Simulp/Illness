@@ -62,6 +62,9 @@ const FOCUS_REVALIDATE_FLOOR: Duration = Duration::from_secs(8);
 /// instead of closing the window. After the window an unattended normal exit is
 /// treated as expected; a deliberate `exit` after input closes immediately.
 const STARTUP_RECOVERY_WINDOW: Duration = Duration::from_secs(5);
+/// A clean exit this soon after the last real keystroke cannot be a deliberate
+/// `exit`: a TUI that quits on the same keypress would otherwise lose its tab.
+const RECENT_INPUT_WINDOW: Duration = Duration::from_millis(250);
 /// One deadline for all stored/startup/live folder probes before spawning. A
 /// dead UNC share can otherwise block the UI for the SMB timeout.
 const SPAWN_PATH_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -282,6 +285,17 @@ struct Tab {
     /// that exits before use is a failed profile, not a normal exit.
     spawned_at: Instant,
     user_acted: bool,
+    /// When input was last actually written to this tab's PTY. A clean exit
+    /// within [`RECENT_INPUT_WINDOW`] of this instant is kept for recovery.
+    last_input_at: Option<Instant>,
+    /// Whether the bytes of that last write completed a line: the trailing byte
+    /// was `\r`/`\n`, or the write was exactly EOT (`\x04`). A submitted command
+    /// line is a deliberate exit; a bare keypress is not.
+    line_submitted: bool,
+    /// How long before the child exited the last input reached the PTY. Measured
+    /// once, when the exit event is handled, so a delayed frame cannot age the
+    /// input out of [`RECENT_INPUT_WINDOW`].
+    input_before_exit: Option<Duration>,
     /// Set when an immediate/spontaneous exit or a spawn failure is kept for
     /// recovery instead of being removed by [`IllnessApp::remove_exited_tabs`].
     recovery: bool,
@@ -313,6 +327,9 @@ impl Tab {
             reported_scheme: None,
             spawned_at: Instant::now(),
             user_acted: false,
+            last_input_at: None,
+            line_submitted: false,
+            input_before_exit: None,
             recovery: false,
             exit_status: None,
             error: None,
@@ -457,6 +474,9 @@ fn apply_spawn_outcome(tab: &mut Tab, outcome: Result<SpawnedSession, String>) {
             // fields so a shell that dies immediately still gets the card.
             tab.spawned_at = Instant::now();
             tab.user_acted = false;
+            tab.last_input_at = None;
+            tab.line_submitted = false;
+            tab.input_before_exit = None;
             tab.recovery = false;
             tab.exit_status = None;
             tab.error = None;
@@ -1062,6 +1082,8 @@ impl IllnessApp {
             ) {
                 session.write(&bytes);
                 tab.user_acted = true;
+                tab.last_input_at = Some(Instant::now());
+                tab.line_submitted = completes_line(&bytes);
             }
         }
         for (source, live) in cwd_updates {
@@ -2446,21 +2468,25 @@ impl IllnessApp {
                 continue;
             }
             let elapsed = now.saturating_duration_since(tab.spawned_at);
-            if needs_recovery(elapsed, tab.user_acted, tab.exit_status) {
+            if should_keep_exited_tab(tab, now) {
                 tab.recovery = true;
                 log::warn!(
-                    "keeping exited {} tab for recovery (spawned {:?} ago, user acted: {}, exit: {:?})",
+                    "keeping exited {} tab for recovery (spawned {:?} ago, user acted: {}, last input: {:?} before exit, line submitted: {}, exit: {:?})",
                     tab.profile_name,
                     elapsed,
                     tab.user_acted,
+                    tab.input_before_exit,
+                    tab.line_submitted,
                     tab.exit_status
                 );
             } else {
                 log::info!(
-                    "removing exited tab {index} ({}): {elapsed:?} since spawn, exit: {:?}, user acted: {}",
+                    "removing exited tab {index} ({}): {elapsed:?} since spawn, exit: {:?}, user acted: {}, last input: {:?} before exit, line submitted: {}",
                     tab.profile_name,
                     tab.exit_status,
-                    tab.user_acted
+                    tab.user_acted,
+                    tab.input_before_exit,
+                    tab.line_submitted
                 );
                 exited.push(index);
             }
@@ -2661,10 +2687,13 @@ impl IllnessApp {
             && let Some(session) = &tab.session
             && !session.is_exited()
         {
-            session.write(&format_paste(text, bracketed));
+            let bytes = format_paste(text, bracketed);
+            session.write(&bytes);
             // A paste is real input to this shell, unlike a titlebar click or
             // a Settings control.
             tab.user_acted = true;
+            tab.last_input_at = Some(Instant::now());
+            tab.line_submitted = completes_line(&bytes);
         }
         true
     }
@@ -2938,6 +2967,9 @@ impl IllnessApp {
             let Some(session) = tab.session.as_mut() else {
                 continue;
             };
+            // The session borrow lives for the whole drain, so the exit instant
+            // and status are collected and applied to the tab afterwards.
+            let mut exit_event: Option<(Instant, Option<i32>)> = None;
             while let Ok(event) = session.events().try_recv() {
                 match event {
                     SessionEvent::Title(title) => {
@@ -2957,16 +2989,26 @@ impl IllnessApp {
                         session.write(reply.as_bytes());
                     }
                     // `is_exited` is set before the event is sent; the tab is
-                    // handled in `sync_tabs`, so only the status is recorded.
+                    // handled in `sync_tabs`, so only the status and the input
+                    // age are recorded. The age is measured at the instant the
+                    // exit is observed, so a slow teardown or a delayed frame
+                    // cannot age deliberate input past `RECENT_INPUT_WINDOW`.
                     SessionEvent::ChildExit(status) => {
                         log::info!("terminal session reported child exit with status {status}");
-                        tab.exit_status = Some(status);
+                        exit_event.get_or_insert((Instant::now(), Some(status)));
                     }
-                    SessionEvent::Exit => {}
+                    // A missing status is a race, but the input age is still
+                    // measured now.
+                    SessionEvent::Exit => {
+                        exit_event.get_or_insert((Instant::now(), None));
+                    }
                     SessionEvent::CursorBlinkingChange
                     | SessionEvent::MouseCursorDirty
                     | SessionEvent::Wakeup => {}
                 }
+            }
+            if let Some((at, status)) = exit_event {
+                note_child_exit(tab, status, at);
             }
         }
 
@@ -3399,6 +3441,8 @@ impl IllnessApp {
                     session.write(&bytes);
                     // Only bytes actually delivered to this shell count as use.
                     tab.user_acted = true;
+                    tab.last_input_at = Some(Instant::now());
+                    tab.line_submitted = completes_line(&bytes);
                 }
             }
         }
@@ -3508,6 +3552,9 @@ impl IllnessApp {
                     // action: it must not hide the startup recovery card.
                     if counts_as_user_action(response.input_sent, session.is_exited()) {
                         tab.user_acted = true;
+                        tab.last_input_at = Some(Instant::now());
+                        // Mouse reports and wheel bytes never submit a line.
+                        tab.line_submitted = false;
                     }
                     terminal_actions = response.actions;
                     // A reporting child owns the click. Shift is the paste
@@ -5313,6 +5360,56 @@ fn show_recovery_card(
     action
 }
 
+/// How long before [`Instant::now`] a tab's last PTY input arrived.
+///
+/// Used once, when the child exit event is handled: the result is stored on the
+/// tab so a later frame cannot age it.
+fn input_age(last_input_at: Option<Instant>, now: Instant) -> Option<Duration> {
+    last_input_at.map(|at| now.saturating_duration_since(at))
+}
+
+/// Record a child exit on the tab the first time it is observed.
+///
+/// The exit status is stored when the event carries one, and the last input's
+/// age is frozen at `now`. Later exit events keep the first measurement: the
+/// input cannot get younger, and re-measuring on a later frame would read a
+/// clock that has nothing to do with the exit.
+fn note_child_exit(tab: &mut Tab, status: Option<i32>, now: Instant) {
+    if let Some(status) = status {
+        tab.exit_status = Some(status);
+    }
+    if tab.input_before_exit.is_none() {
+        tab.input_before_exit = input_age(tab.last_input_at, now);
+    }
+}
+
+/// The recovery decision for one exited tab, using the input age frozen when
+/// the exit was handled.
+fn should_keep_exited_tab(tab: &Tab, now: Instant) -> bool {
+    needs_recovery(
+        now.saturating_duration_since(tab.spawned_at),
+        tab.user_acted,
+        tab.exit_status,
+        tab.input_before_exit,
+        tab.line_submitted,
+    )
+}
+
+/// Whether the last bytes written to the PTY completed a command line.
+///
+/// Trailing zero padding is ignored. A trailing `\r`/`\n` is a submitted line;
+/// a buffer that is exactly EOT (`\x04`, Ctrl+D on an empty prompt) counts as
+/// one too. Anything else is a keystroke or a control sequence, not a line.
+fn completes_line(bytes: &[u8]) -> bool {
+    if bytes == b"\x04" {
+        return true;
+    }
+    matches!(
+        bytes.iter().rev().find(|byte| **byte != 0),
+        Some(b'\r' | b'\n')
+    )
+}
+
 /// Whether an exited shell should be kept with a recovery card instead of
 /// being removed.
 ///
@@ -5324,9 +5421,26 @@ fn show_recovery_card(
 /// Only a confirmed clean exit (`Some(0)`) uses the age/input heuristic: inside the
 /// startup window it is recovery unless the user actually typed, and after the window
 /// an unattended shell that exits is normal, not a broken profile.
-fn needs_recovery(elapsed: Duration, user_acted: bool, exit_status: Option<i32>) -> bool {
+///
+/// `input_before_exit` is how long before the exit the last bytes reached the PTY,
+/// measured when the exit event was handled. Recent input that did **not** complete a
+/// line (`line_submitted == false`) is recovery: a TUI that quits on a bare keypress
+/// used to be mistaken for a deliberate `exit` and lost its tab. A submitted command
+/// line (`exit` + Enter) or EOT (Ctrl+D) is a deliberate exit and closes normally.
+/// `None` input age means no input was seen and only the startup window applies.
+fn needs_recovery(
+    elapsed: Duration,
+    user_acted: bool,
+    exit_status: Option<i32>,
+    input_before_exit: Option<Duration>,
+    line_submitted: bool,
+) -> bool {
     match exit_status {
-        Some(0) => elapsed <= STARTUP_RECOVERY_WINDOW && !user_acted,
+        Some(0) => {
+            (elapsed <= STARTUP_RECOVERY_WINDOW && !user_acted)
+                || (input_before_exit.is_some_and(|age| age < RECENT_INPUT_WINDOW)
+                    && !line_submitted)
+        }
         Some(_) | None => true,
     }
 }
@@ -7384,35 +7498,250 @@ mod tests {
     #[test]
     fn recovery_is_bounded_and_respects_a_deliberate_exit() {
         // A profile that fails during startup must not become "no tabs".
-        assert!(needs_recovery(Duration::ZERO, false, None));
-        assert!(needs_recovery(Duration::from_millis(100), false, Some(0)));
+        assert!(needs_recovery(Duration::ZERO, false, None, None, false));
+        assert!(needs_recovery(
+            Duration::from_millis(100),
+            false,
+            Some(0),
+            None,
+            false
+        ));
         assert!(needs_recovery(
             STARTUP_RECOVERY_WINDOW - Duration::from_millis(1),
             false,
-            Some(0)
+            Some(0),
+            None,
+            false
         ));
-        // A deliberate `exit` after typing closes only with a confirmed 0.
-        assert!(!needs_recovery(Duration::from_millis(200), true, Some(0)));
+        // A deliberate `exit` after typing closes only with a confirmed 0 and
+        // no input close to the exit.
+        assert!(!needs_recovery(
+            Duration::from_millis(200),
+            true,
+            Some(0),
+            None,
+            false
+        ));
         // A missing status is a race, never a normal exit.
-        assert!(needs_recovery(Duration::from_millis(200), true, None));
+        assert!(needs_recovery(
+            Duration::from_millis(200),
+            true,
+            None,
+            None,
+            false
+        ));
         // A non-zero status inside the window is still a failure.
-        assert!(needs_recovery(Duration::from_millis(200), true, Some(1)));
+        assert!(needs_recovery(
+            Duration::from_millis(200),
+            true,
+            Some(1),
+            None,
+            false
+        ));
         // After the startup window an unattended clean exit is expected.
-        assert!(!needs_recovery(Duration::from_secs(600), false, Some(0)));
+        assert!(!needs_recovery(
+            Duration::from_secs(600),
+            false,
+            Some(0),
+            None,
+            false
+        ));
         assert!(!needs_recovery(
             STARTUP_RECOVERY_WINDOW + Duration::from_millis(1),
             false,
-            Some(0)
+            Some(0),
+            None,
+            false
         ));
         // An abnormal exit is never a normal exit, however old the tab is.
-        assert!(needs_recovery(Duration::from_secs(600), true, Some(1)));
-        assert!(needs_recovery(Duration::from_secs(600), false, Some(1)));
-        assert!(needs_recovery(Duration::from_secs(600), true, None));
-        assert!(needs_recovery(Duration::from_secs(600), false, None));
+        assert!(needs_recovery(
+            Duration::from_secs(600),
+            true,
+            Some(1),
+            None,
+            false
+        ));
+        assert!(needs_recovery(
+            Duration::from_secs(600),
+            false,
+            Some(1),
+            None,
+            false
+        ));
+        assert!(needs_recovery(
+            Duration::from_secs(600),
+            true,
+            None,
+            None,
+            false
+        ));
+        assert!(needs_recovery(
+            Duration::from_secs(600),
+            false,
+            None,
+            None,
+            false
+        ));
         assert!(needs_recovery(
             STARTUP_RECOVERY_WINDOW + Duration::from_millis(1),
             false,
-            None
+            None,
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn clean_exit_soon_after_input_keeps_the_tab() {
+        // A TUI that exits 0 on the same keystroke is not a deliberate `exit`:
+        // the input lands milliseconds before the child goes away.
+        assert!(needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(0),
+            Some(Duration::from_millis(50)),
+            false
+        ));
+        // Two seconds of quiet means the user asked for the exit.
+        assert!(!needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(0),
+            Some(Duration::from_secs(2)),
+            false
+        ));
+        // The boundary is exclusive: exactly the window is not "recent".
+        assert!(!needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(0),
+            Some(RECENT_INPUT_WINDOW),
+            false
+        ));
+        // No input inside the startup window still recovers.
+        assert!(needs_recovery(
+            Duration::from_millis(100),
+            false,
+            Some(0),
+            None,
+            false
+        ));
+        // Recent input never turns a crash into a normal exit.
+        assert!(needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(1),
+            Some(Duration::from_millis(50)),
+            false
+        ));
+    }
+
+    #[test]
+    fn submitted_line_closes_but_a_bare_keypress_keeps_the_tab() {
+        // `exit` + Enter 10 ms before the exit: the input completed a line, so
+        // this is a deliberate exit and the tab closes.
+        assert!(!needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(0),
+            Some(Duration::from_millis(10)),
+            true
+        ));
+        // The same input with no line completed is a TUI keystroke: keep it.
+        assert!(needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(0),
+            Some(Duration::from_millis(10)),
+            false
+        ));
+        // Ctrl+D (`\x04`) completes a line and closes.
+        assert!(!needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(0),
+            Some(Duration::from_millis(10)),
+            true
+        ));
+        // Two seconds of quiet closes whether or not a line was submitted.
+        assert!(!needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(0),
+            Some(Duration::from_secs(2)),
+            false
+        ));
+        // A crash keeps the tab even after a submitted line.
+        assert!(needs_recovery(
+            Duration::from_secs(30),
+            true,
+            Some(1),
+            Some(Duration::from_millis(10)),
+            true
+        ));
+    }
+
+    #[test]
+    fn only_a_completed_line_counts_as_submitted_input() {
+        assert!(completes_line(b"\r"));
+        assert!(completes_line(b"\n"));
+        assert!(completes_line(b"exit\r"));
+        assert!(completes_line(b"\x04"));
+        // Trailing zero padding does not hide the real last byte.
+        assert!(completes_line(b"exit\r\x00\x00"));
+        assert!(!completes_line(b""));
+        assert!(!completes_line(b"\x00"));
+        assert!(!completes_line(b"e"));
+        assert!(!completes_line(b"\x1b[A"));
+        // EOT only counts when the write is exactly that one byte.
+        assert!(!completes_line(b"\x00\x04\x00"));
+        assert!(!completes_line(b"\x04x"));
+    }
+
+    #[test]
+    fn exit_age_is_frozen_when_the_exit_is_handled() {
+        let profile = profile("Shell");
+        let mut tab = Tab::pending(1, &profile, None);
+        let input_at = Instant::now();
+        tab.user_acted = true;
+        tab.last_input_at = Some(input_at);
+        tab.line_submitted = false;
+        // The child exits 10 ms after the keystroke. A slow teardown means the
+        // decision is only painted two seconds later.
+        let exit_at = input_at + Duration::from_millis(10);
+        note_child_exit(&mut tab, Some(0), exit_at);
+        assert_eq!(tab.input_before_exit, Some(Duration::from_millis(10)));
+        // The later frame's clock must not age the stored value into "quiet".
+        assert!(should_keep_exited_tab(
+            &tab,
+            exit_at + Duration::from_secs(2)
+        ));
+        assert!(should_keep_exited_tab(
+            &tab,
+            exit_at + Duration::from_secs(30)
+        ));
+
+        // A second exit event does not overwrite the first measurement.
+        note_child_exit(&mut tab, None, exit_at + Duration::from_secs(5));
+        assert_eq!(tab.input_before_exit, Some(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn submitted_line_closes_on_a_delayed_frame() {
+        let profile = profile("Shell");
+        let mut tab = Tab::pending(2, &profile, None);
+        let input_at = Instant::now();
+        tab.user_acted = true;
+        tab.last_input_at = Some(input_at);
+        tab.line_submitted = true;
+        let exit_at = input_at + Duration::from_millis(10);
+        note_child_exit(&mut tab, Some(0), exit_at);
+        assert!(!should_keep_exited_tab(&tab, exit_at));
+        // Even a very late frame keeps closing: the stored age is 10 ms and
+        // the submitted line rules out recovery.
+        assert!(!should_keep_exited_tab(
+            &tab,
+            exit_at + Duration::from_secs(30)
         ));
     }
 
@@ -7571,8 +7900,14 @@ mod tests {
     fn spawn_result_is_kept_for_recovery_without_a_status() {
         // `remove_exited_tabs` uses this predicate before the ChildExit event
         // can be drained; a missing status must never close the tab.
-        assert!(needs_recovery(Duration::ZERO, true, None));
-        assert!(needs_recovery(STARTUP_RECOVERY_WINDOW, true, None));
+        assert!(needs_recovery(Duration::ZERO, true, None, None, false));
+        assert!(needs_recovery(
+            STARTUP_RECOVERY_WINDOW,
+            true,
+            None,
+            None,
+            false
+        ));
     }
 
     #[test]
