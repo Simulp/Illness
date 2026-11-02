@@ -558,6 +558,23 @@ fn should_reclaim_focus(
     pointer_inside
 }
 
+/// Focus lock the grid installs while it owns the keyboard.
+///
+/// Unmodified arrows are terminal input, not focus navigation: without this
+/// egui turns every arrow press into a focus move, the reclaim below fights it
+/// with `request_focus`, and the resulting `Memory::interrupt_ime` can make
+/// Windows report the next key as `NamedKey::Process`, which egui-winit drops.
+/// `tab` and `escape` stay unlocked so keyboard navigation can still leave the
+/// grid and Escape still dismisses overlays.
+fn grid_focus_lock_filter() -> egui::EventFilter {
+    egui::EventFilter {
+        horizontal_arrows: true,
+        vertical_arrows: true,
+        tab: false,
+        escape: false,
+    }
+}
+
 fn defers_release(any_down: bool, focused: bool) -> bool {
     any_down && focused
 }
@@ -1455,10 +1472,9 @@ impl TerminalView {
             self.animate_scroll(ui, session, &snapshot);
         }
 
-        // Arrow keys and Tab can move egui's keyboard focus away from the
-        // grid. Re-assert it at the end of the pass whenever the grid still
-        // owns input, so the next Enter stays terminal input instead of a
-        // fake click on a chrome widget.
+        // Arrow keys can move egui's keyboard focus away from the grid. Tab
+        // deliberately still can, so keyboard navigation out of the terminal
+        // keeps working; the reclaim below covers the frames where focus left.
         if should_reclaim_focus(
             response.id,
             ui.ctx().memory(|m| m.focused()),
@@ -1467,6 +1483,12 @@ impl TerminalView {
         ) {
             response.request_focus();
         }
+        // Lock the arrows to the grid once it holds focus (per the doc comment
+        // on `grid_focus_lock_filter`). Unconditional because
+        // `set_focus_lock_filter` is a no-op until the widget held focus last
+        // frame, so skipping it on the first focused frame would leave arrows
+        // navigating focus for that pass.
+        ui.memory_mut(|m| m.set_focus_lock_filter(response.id, grid_focus_lock_filter()));
         self.record_frame();
 
         TerminalResponse {
@@ -3321,6 +3343,104 @@ mod tests {
             !should_reclaim_focus(grid, None, false, false),
             "a grid that never had focus and is not hovered stays passive"
         );
+    }
+
+    #[test]
+    fn grid_focus_lock_keeps_arrows_and_releases_tab_and_escape() {
+        let filter = grid_focus_lock_filter();
+        assert!(filter.horizontal_arrows, "Left/Right are terminal input");
+        assert!(filter.vertical_arrows, "Up/Down are terminal input");
+        assert!(!filter.tab, "Tab must still navigate focus out of the grid");
+        assert!(!filter.escape, "Escape must still dismiss overlays");
+    }
+
+    /// Two quick unmodified arrows must not move focus off the grid: with the
+    /// default filter each one becomes a focus move, the reclaim then calls
+    /// `request_focus` (`interrupt_ime`), and Windows can turn the follow-up
+    /// key into `NamedKey::Process`, which egui-winit drops before it is an
+    /// event. A focusable neighbour sits to the grid's left so a leaked focus
+    /// move is visible at the end of the pass.
+    #[test]
+    fn grid_focus_lock_keeps_two_quick_left_arrows_on_the_grid() {
+        let ctx = egui::Context::default();
+        let input = |events: Vec<egui::Event>| egui::RawInput {
+            events,
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 200.0))),
+            ..Default::default()
+        };
+        let left_press = || {
+            vec![egui::Event::Key {
+                key: egui::Key::ArrowLeft,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        // Mirrors the widget: reclaim focus while it is missing, then install
+        // the lock unconditionally (a no-op until focus was held last frame).
+        let run = |events: Vec<egui::Event>| {
+            let mut grid = None;
+            let mut seen_events = Vec::new();
+            let mut output = ctx.run_ui(input(events), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = ui
+                        .horizontal(|ui| {
+                            ui.add(egui::Button::new("left"));
+                            ui.allocate_response(vec2(200.0, 120.0), egui::Sense::click())
+                        })
+                        .inner;
+                    if ui.ctx().memory(|m| m.focused()) != Some(response.id) {
+                        response.request_focus();
+                    }
+                    ui.memory_mut(|m| {
+                        m.set_focus_lock_filter(response.id, grid_focus_lock_filter())
+                    });
+                    grid = Some(response.id);
+                    seen_events = ui.ctx().input(|i| i.events.clone());
+                });
+            });
+            output.textures_delta.clear();
+            (grid.expect("the grid widget runs every pass"), seen_events)
+        };
+
+        let (grid_id, _) = run(Vec::new());
+        // `request_focus` lands on the next pass; the lock filter needs one
+        // more so that the grid held focus last frame.
+        run(Vec::new());
+        run(Vec::new());
+        assert!(
+            ctx.memory(|m| m.has_focus(grid_id)),
+            "the grid owns focus before the arrows arrive"
+        );
+
+        let (first, first_kept) = run(left_press());
+        let first_focus = ctx.memory(|m| m.has_focus(grid_id));
+        let (second, second_kept) = run(left_press());
+        let second_focus = ctx.memory(|m| m.has_focus(grid_id));
+
+        assert_eq!(first, grid_id);
+        assert_eq!(second, grid_id);
+        for (pass, focus, events) in [
+            ("first", first_focus, &first_kept),
+            ("second", second_focus, &second_kept),
+        ] {
+            assert!(
+                focus,
+                "the {pass} quick Left must not move focus off the grid"
+            );
+            assert!(
+                events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::ArrowLeft,
+                        pressed: true,
+                        ..
+                    }
+                )),
+                "the {pass} arrow must still be present in the frame for the PTY"
+            );
+        }
     }
 
     fn metrics() -> CellMetrics {

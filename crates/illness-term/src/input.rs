@@ -201,31 +201,35 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
 /// Encode pasted text, optionally wrapped in bracketed-paste markers.
 ///
 /// Bracketed paste strips ESC and ETX so clipboard contents cannot terminate
-/// the paste block or inject key sequences. Unbracketed paste normalizes
-/// CRLF and lone LF line endings to CR, matching what pressing Enter sends.
+/// the paste block or inject key sequences, and normalizes every line ending
+/// (CRLF or a lone CR) to a single LF. Windows clipboards hand over CRLF, and a
+/// TUI that stores pasted text literally would otherwise show a blank line
+/// between every line. Unbracketed paste keeps ESC and normalizes CRLF and lone
+/// LF line endings to CR, matching what pressing Enter sends.
 pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len() + 12);
     if bracketed {
         out.extend_from_slice(b"\x1b[200~");
-        for ch in text.chars().filter(|ch| !matches!(ch, '\x1b' | '\x03')) {
-            push_char(&mut out, ch);
-        }
-        out.extend_from_slice(b"\x1b[201~");
-        return out;
     }
 
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
+            '\x1b' | '\x03' if bracketed => {}
             '\r' => {
-                out.push(b'\r');
+                // CRLF is one line break; a lone CR is one too.
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
+                out.push(if bracketed { b'\n' } else { b'\r' });
             }
-            '\n' => out.push(b'\r'),
+            '\n' => out.push(if bracketed { b'\n' } else { b'\r' }),
             ch => push_char(&mut out, ch),
         }
+    }
+
+    if bracketed {
+        out.extend_from_slice(b"\x1b[201~");
     }
     out
 }
@@ -1217,7 +1221,7 @@ mod tests {
     fn test_paste() {
         assert_eq!(encode_paste("hello", false), b"hello");
         assert_eq!(encode_paste("hello", true), b"\x1b[200~hello\x1b[201~");
-        assert_eq!(encode_paste("a\r\nb", true), b"\x1b[200~a\r\nb\x1b[201~");
+        assert_eq!(encode_paste("a\r\nb", true), b"\x1b[200~a\nb\x1b[201~");
         assert_eq!(encode_paste("a\nb", false), b"a\rb");
         assert_eq!(encode_paste("a\r\nb", false), b"a\rb");
         assert_eq!(encode_paste("", true), b"\x1b[200~\x1b[201~");
@@ -1234,6 +1238,68 @@ mod tests {
             b"a\x1bb",
             "unbracketed paste keeps ESC"
         );
+    }
+
+    #[test]
+    fn pasting_crlf_yields_one_newline_per_line() {
+        let encoded = encode_paste("hi\r\nhello", true);
+        assert_eq!(encoded, b"\x1b[200~hi\nhello\x1b[201~");
+        assert_eq!(
+            encoded.iter().filter(|byte| **byte == b'\n').count(),
+            1,
+            "a CRLF pair must produce exactly one LF"
+        );
+        assert!(
+            !encoded.contains(&b'\r'),
+            "bracketed paste must not pass CR through"
+        );
+    }
+
+    #[test]
+    fn pasting_lone_cr_normalizes_to_lf() {
+        assert_eq!(encode_paste("a\rb", true), b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(encode_paste("\r", true), b"\x1b[200~\n\x1b[201~");
+    }
+
+    #[test]
+    fn pasting_lf_is_unchanged() {
+        assert_eq!(encode_paste("a\nb", true), b"\x1b[200~a\nb\x1b[201~");
+        assert_eq!(encode_paste("a\n\nb", true), b"\x1b[200~a\n\nb\x1b[201~");
+    }
+
+    #[test]
+    fn pasting_mixed_line_endings_normalizes_each() {
+        assert_eq!(
+            encode_paste("a\r\nb\rc\nd", true),
+            b"\x1b[200~a\nb\nc\nd\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn pasting_trailing_crlf_is_a_single_newline() {
+        assert_eq!(encode_paste("a\r\n", true), b"\x1b[200~a\n\x1b[201~");
+    }
+
+    #[test]
+    fn pasting_still_strips_esc_and_etx() {
+        assert_eq!(
+            encode_paste("a\x1b\r\n\x03b", true),
+            b"\x1b[200~a\nb\x1b[201~"
+        );
+        let encoded = encode_paste("x\x1b[201~y\x03", true);
+        assert_eq!(encoded, b"\x1b[200~x[201~y\x1b[201~");
+        assert!(
+            encoded.starts_with(b"\x1b[200~") && encoded.ends_with(b"\x1b[201~"),
+            "the paste block must open and close exactly once"
+        );
+    }
+
+    #[test]
+    fn unbracketed_paste_still_uses_cr() {
+        assert_eq!(encode_paste("a\r\nb", false), b"a\rb");
+        assert_eq!(encode_paste("a\rb", false), b"a\rb");
+        assert_eq!(encode_paste("a\nb", false), b"a\rb");
+        assert_eq!(encode_paste("a\r\n", false), b"a\r");
     }
 
     #[test]
