@@ -79,6 +79,10 @@ pub enum Action {
     ConfirmCloseWindow,
     /// The user dismissed the confirmation card; the window stays open.
     CancelCloseWindow,
+    /// The user confirmed closing the pending live tab with this stable id.
+    ConfirmCloseTab(u64),
+    /// The user cancelled closing the pending live tab with this stable id.
+    CancelCloseTab(u64),
     ConfigChanged,
     ToggleMaterial,
     Copy,

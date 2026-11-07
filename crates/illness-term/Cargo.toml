@@ -18,6 +18,7 @@ crossbeam-channel.workspace = true
 log.workspace = true
 alacritty_terminal.workspace = true
 polling = "3.8"
+regex = "1"
 
 [lints]
 workspace = true

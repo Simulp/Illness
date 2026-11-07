@@ -25,7 +25,19 @@ const UI_REGULAR_KEY: &str = "illness-ui-regular";
 const UI_BOLD_KEY: &str = "illness-ui-bold";
 const UI_ITALIC_KEY: &str = "illness-ui-italic";
 const UI_SEMIBOLD_KEY: &str = "illness-ui-semibold";
+const NERD_FONT_KEY: &str = "illness-nerd-font";
+const UI_CJK_KEY: &str = "illness-ui-cjk";
 const INSTALLED_ID: &str = "illness-fonts-installed";
+
+/// Standard Windows faces for CJK text that Segoe UI and Inter do not cover.
+/// Only the first installed face is loaded, without bundling font files.
+const CJK_UI_FACE_CANDIDATES: [&str; 5] = [
+    "Microsoft YaHei UI",
+    "Microsoft JhengHei UI",
+    "Yu Gothic UI",
+    "Malgun Gothic",
+    "Meiryo UI",
+];
 
 /// Installed UI families to use for chrome text, most preferred first.
 ///
@@ -235,6 +247,18 @@ fn build_font_definitions() -> FontDefinitions {
             .font_data
             .insert(UI_SEMIBOLD_KEY.to_owned(), Arc::new(data));
     }
+    if let Some(face) = load_nerd_font() {
+        fonts.font_data.insert(
+            NERD_FONT_KEY.to_owned(),
+            Arc::new(face_font_data(&face, None, primary)),
+        );
+    }
+    if let Some(face) = load_system_cjk_font() {
+        fonts.font_data.insert(
+            UI_CJK_KEY.to_owned(),
+            Arc::new(face_font_data(&face, None, primary)),
+        );
+    }
 
     {
         let proportional = fonts.families.entry(FontFamily::Proportional).or_default();
@@ -245,6 +269,12 @@ fn build_font_definitions() -> FontDefinitions {
             0
         };
         proportional.insert(inter_index, INTER_KEY.to_owned());
+        if fonts.font_data.contains_key(NERD_FONT_KEY) {
+            proportional.push(NERD_FONT_KEY.to_owned());
+        }
+        if fonts.font_data.contains_key(UI_CJK_KEY) {
+            proportional.push(UI_CJK_KEY.to_owned());
+        }
     }
     fonts
         .families
@@ -459,6 +489,49 @@ fn database() -> &'static fontdb::Database {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
         db
+    })
+}
+
+/// Loads one installed Nerd Font regular face for private-use UI glyphs.
+fn load_nerd_font() -> Option<FontFace> {
+    let db = database();
+    let family = db
+        .faces()
+        .flat_map(|face| face.families.iter())
+        .map(|(name, _)| name.as_str())
+        .find(|name| {
+            let marker = b"Nerd Font";
+            name.as_bytes()
+                .windows(marker.len())
+                .any(|window| window.eq_ignore_ascii_case(marker))
+        })?;
+
+    load_face(
+        db,
+        family,
+        fontdb::Weight::NORMAL,
+        fontdb::Style::Normal,
+        false,
+        false,
+    )
+}
+
+/// Loads one regular CJK face for UI text, preferring the standard Windows UI
+/// families. Other platforms retain the existing proportional fallback chain.
+fn load_system_cjk_font() -> Option<FontFace> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let db = database();
+    CJK_UI_FACE_CANDIDATES.iter().find_map(|family| {
+        load_face(
+            db,
+            family,
+            fontdb::Weight::NORMAL,
+            fontdb::Style::Normal,
+            false,
+            false,
+        )
     })
 }
 
@@ -898,6 +971,44 @@ mod tests {
             family.len(),
             "duplicate key in the semibold chain: {family:?}"
         );
+    }
+
+    #[test]
+    fn proportional_text_resolves_cjk_glyphs() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions());
+        let font = egui::FontId::proportional(crate::design::Tokens::default().font_body);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.ctx().fonts_mut(|fonts| {
+                for character in "你好".chars() {
+                    assert!(
+                        fonts.has_glyph(&font, character),
+                        "UI text must resolve {character} for the search editor"
+                    );
+                }
+            });
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn tab_title_semibold_resolves_nerd_font_glyph() {
+        if load_terminal_font_faces("CaskaydiaCove Nerd Font").is_none() {
+            eprintln!("skipping tab-title glyph assertion: Nerd Font is not installed");
+            return;
+        }
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(build_font_definitions());
+        let title_font = crate::chrome::tab_title_font(crate::design::Tokens::default().font_body);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(
+                ui.ctx()
+                    .fonts_mut(|fonts| fonts.has_glyph(&title_font, '\u{f00e4}')),
+                "tab-title UI semibold must resolve U+F00E4 through the installed Nerd Font"
+            );
+        });
+        output.textures_delta.clear();
     }
 
     #[test]

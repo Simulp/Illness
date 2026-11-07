@@ -20,7 +20,7 @@ arboard.workspace = true
 open.workspace = true
 egui.workspace = true
 egui-wgpu = { workspace = true, features = ["winit"] }
-egui-winit.workspace = true
+egui-winit = { workspace = true, features = ["accesskit"] }
 winit.workspace = true
 wgpu.workspace = true
 pollster.workspace = true

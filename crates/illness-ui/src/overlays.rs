@@ -8,6 +8,7 @@ use egui::{
     Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use illness_core::config::BackgroundMode;
+use illness_core::keybindings::{binding_actions, parse_chord};
 use illness_core::{Config, CursorKind, Material, Profile, Rgb, Theme};
 
 use crate::chrome::{Action, TabInfo};
@@ -47,6 +48,8 @@ pub enum OverlayKind {
     Search,
     /// Ask before closing the window while more than one tab is open.
     ConfirmClose,
+    /// Ask before closing the live terminal tab with this stable id.
+    ConfirmCloseTab(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -56,6 +59,7 @@ pub struct OverlayState {
     pub selected: usize,
     pub search: String,
     pub case_sensitive: bool,
+    pub regex: bool,
     /// `(current, total)` placeholder for the search bar's match count.
     pub search_index: Option<(usize, usize)>,
     pub toast: Option<String>,
@@ -67,6 +71,8 @@ pub struct OverlayState {
     pub opened_at: f64,
     /// `(profile index, name at the start of the active name edit)`.
     pub profile_name_edit: Option<(usize, String)>,
+    /// `(stable action id, in-progress text)` for the focused keybinding row.
+    pub binding_edit: Option<(String, String)>,
     /// Bumped every time an overlay closes. Used as a scroll-id salt so the
     /// palette reopens at the top instead of restoring the old scroll offset.
     pub palette_generation: u64,
@@ -80,12 +86,14 @@ impl Default for OverlayState {
             selected: 0,
             search: String::new(),
             case_sensitive: false,
+            regex: false,
             search_index: None,
             toast: None,
             toast_deadline: None,
             anim_kind: OverlayKind::None,
             opened_at: 0.0,
             profile_name_edit: None,
+            binding_edit: None,
             palette_generation: 0,
         }
     }
@@ -112,6 +120,7 @@ pub struct SearchRequest {
     pub query: String,
     pub forward: bool,
     pub case_sensitive: bool,
+    pub regex: bool,
 }
 
 /// What one Settings pass changed. `retry_material` asks the app to re-apply
@@ -156,14 +165,31 @@ pub fn show(
     // as an explicit confirm; Escape is consumed first, so it wins when both
     // keys arrive in the same frame.
     let escape = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape));
-    if matches!(state.kind, OverlayKind::ConfirmClose) {
+    if matches!(
+        state.kind,
+        OverlayKind::ConfirmClose | OverlayKind::ConfirmCloseTab(_)
+    ) {
         // Enter confirms only while the card itself owns the keyboard. A
         // stray Enter that reached the terminal must not close the window.
         let card_focused = ctx.memory(|memory| memory.has_focus(confirm_close_primary_id()));
+        if card_focused {
+            // `Response::clicked` includes keyboard and native accessibility
+            // activation. Space was historically inert on this destructive
+            // button, so consume it while retaining Enter and AccessKit clicks.
+            ctx.input_mut(consume_space_activation);
+        }
         let enter = card_focused && ctx.input_mut(consume_plain_enter);
+        if card_focused {
+            ctx.input_mut(consume_modified_enter_activation);
+        }
         if let Some(confirm) = close_confirmation_choice(escape, enter, card_focused) {
-            state.close();
-            return vec![close_confirmation_action(confirm)];
+            let kind = state.kind;
+            // Tab confirmation is consumed by the app after its exact-id
+            // guard validates this pending ownership.
+            if matches!(kind, OverlayKind::ConfirmClose) {
+                state.close();
+            }
+            return vec![close_confirmation_action_for(kind, confirm)];
         }
     } else if handle_escape(state, escape) {
         return actions;
@@ -173,7 +199,7 @@ pub fn show(
         OverlayKind::None => Vec::new(),
         OverlayKind::Palette => show_palette(ctx, state, tokens, config, profiles, tabs),
         OverlayKind::Search => show_search(ctx, state, tokens),
-        OverlayKind::ConfirmClose => {
+        OverlayKind::ConfirmClose | OverlayKind::ConfirmCloseTab(_) => {
             show_confirm_close(ctx, state, tokens, terminal_tabs, just_opened)
         }
     };
@@ -347,6 +373,7 @@ pub fn search_request(state: &OverlayState, forward: bool) -> SearchRequest {
         query: state.search.clone(),
         forward,
         case_sensitive: state.case_sensitive,
+        regex: state.regex,
     }
 }
 
@@ -1003,6 +1030,15 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
         }
     }
 
+    // Alt+R toggles regular-expression matching without changing the query.
+    let alt_r = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::R));
+    if alt_r {
+        state.regex = !state.regex;
+        if !state.search.is_empty() {
+            actions.push(Action::Search(search_request(state, true)));
+        }
+    }
+
     let area_rect = Rect::from_min_size(position, Vec2::new(width, height)).expand(6.0);
     Area::new(Id::unique("illness_search"))
         .order(Order::Foreground)
@@ -1072,8 +1108,8 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
             };
             let count_badge_w = count_galley.as_ref().map_or(0.0, |g| g.size().x + 14.0);
 
-            // Dynamically calculate width needed for right controls to expand the search field
-            let mut right_w = 30.0; // "Aa" button
+            // Dynamically calculate width needed for right controls to expand the search field.
+            let mut right_w = 30.0 + gap + 36.0; // "Aa" and ".*" buttons
             if show_count {
                 right_w += gap + count_badge_w;
             }
@@ -1203,7 +1239,24 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
                 }
             }
 
-            // 3. Match Count Badge
+            // 3. Regular Expression Toggle (".*")
+            let regex_resp = search_toggle_button(
+                ui,
+                tokens,
+                Id::unique("illness_search_regex"),
+                ".*",
+                state.regex,
+                "Regular Expression (Alt+R)",
+                Vec2::new(36.0, 30.0),
+            );
+            if regex_resp.clicked() {
+                state.regex = !state.regex;
+                if !state.search.is_empty() {
+                    actions.push(Action::Search(search_request(state, true)));
+                }
+            }
+
+            // 4. Match Count Badge
             if show_count {
                 let (total_is_zero, text_color, badge_bg, badge_stroke) = match state.search_index {
                     Some((_, 0)) => (
@@ -1241,10 +1294,10 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
                 badge_resp.on_hover_text(tooltip);
             }
 
-            // 4. Divider 1
+            // 5. Divider 1
             search_divider(ui, tokens);
 
-            // 5. Previous Match Button
+            // 6. Previous Match Button
             if search_icon_button(
                 ui,
                 tokens,
@@ -1258,7 +1311,7 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
                 actions.push(Action::Search(search_request(state, false)));
             }
 
-            // 6. Next Match Button
+            // 7. Next Match Button
             if search_icon_button(
                 ui,
                 tokens,
@@ -1272,10 +1325,10 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
                 actions.push(Action::Search(search_request(state, true)));
             }
 
-            // 7. Divider 2
+            // 8. Divider 2
             search_divider(ui, tokens);
 
-            // 8. Close Button
+            // 9. Close Button
             if search_icon_button(
                 ui,
                 tokens,
@@ -1311,7 +1364,8 @@ fn search_toggle_button(
     tooltip: &str,
     size: Vec2,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
     let active_t = ui
         .ctx()
         .animate_bool_with_time(id.with("active"), active, 0.10);
@@ -1475,6 +1529,7 @@ pub fn show_settings_panel(
                                     &mut retry_material,
                                 );
                                 changed |= terminal_section(ui, tokens, config);
+                                changed |= keybindings_section(ui, tokens, config, state);
                                 changed |= profiles_section(ui, tokens, config, state);
                                 about_section(ui, tokens, theme, state);
                                 ui.add_space(48.0);
@@ -2108,6 +2163,105 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
     changed
 }
 
+fn keybindings_section(
+    ui: &mut Ui,
+    tokens: &Tokens,
+    config: &mut Config,
+    state: &mut OverlayState,
+) -> bool {
+    let mut changed = false;
+    section_title(ui, tokens, "Keybindings");
+    info_note(ui, tokens, "Edit a chord; valid changes apply immediately.");
+
+    for action in binding_actions() {
+        let action_id = action.id();
+        let saved = config
+            .keybindings
+            .get(action_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut text = match &state.binding_edit {
+            Some((editing, text)) if editing == action_id => text.clone(),
+            _ => saved.clone(),
+        };
+
+        setting_card(ui, tokens, action.label(), None, |ui| {
+            let response = ui.add_sized(
+                [160.0, 28.0],
+                TextEdit::singleline(&mut text)
+                    .id(Id::unique(("illness_binding_edit", action_id)))
+                    .hint_text("Ctrl+Shift+C")
+                    .font(design::snapped_mono_font(ui, 11.5))
+                    .text_color(tokens.text)
+                    .align(Align2::LEFT_CENTER)
+                    .frame(edit_frame(tokens).inner_margin(Margin::symmetric(8, 5))),
+            );
+
+            if response.gained_focus() {
+                state.binding_edit = Some((action_id.to_string(), text.clone()));
+            }
+
+            if response.changed() {
+                state.binding_edit = Some((action_id.to_string(), text.clone()));
+                if let Ok(edit_changed) =
+                    commit_binding_edit(&mut config.keybindings, action_id, &text)
+                {
+                    changed |= edit_changed;
+                }
+            }
+
+            let owns_edit = matches!(
+                &state.binding_edit,
+                Some((editing, _)) if editing == action_id
+            );
+            if response.lost_focus() && owns_edit {
+                match commit_binding_edit(&mut config.keybindings, action_id, &text) {
+                    Ok(edit_changed) => changed |= edit_changed,
+                    Err(error) => {
+                        state
+                            .set_toast(format!("Invalid shortcut for {}: {error}", action.label()));
+                    }
+                }
+                state.binding_edit = None;
+            }
+        });
+    }
+
+    changed
+}
+
+fn commit_binding_edit(
+    bindings: &mut std::collections::BTreeMap<String, String>,
+    action_id: &str,
+    text: &str,
+) -> Result<bool, String> {
+    let chord = parse_chord(text)?;
+    let normalized = chord.to_string();
+    if bindings
+        .get(action_id)
+        .is_some_and(|current| current == &normalized)
+    {
+        return Ok(false);
+    }
+
+    bindings.insert(action_id.to_string(), normalized);
+    Ok(true)
+}
+
+fn profile_args_text(args: &[String]) -> String {
+    args.join("\n")
+}
+
+fn profile_args_from_text(text: &str) -> Vec<String> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    text.split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line).to_string())
+        .collect()
+}
+
 fn profiles_section(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -2265,26 +2419,31 @@ fn profiles_section(
                     }
                 });
 
-                // Args preview tag
-                let args = profile.args.join(" ");
-                if !args.is_empty() {
-                    ui.add_space(6.0);
-                    ui.horizontal_centered(|ui| {
-                        ui.label(
-                            RichText::new("Arguments:")
-                                .size(design::snap_ui_size(11.0, ui.ctx().pixels_per_point()))
-                                .color(tokens.text_dim),
-                        );
-                        let summary = elide_path(&args, 46);
-                        let badge = ui.label(
-                            RichText::new(summary)
-                                .size(design::snap_ui_size(11.0, ui.ctx().pixels_per_point()))
-                                .monospace()
-                                .color(tokens.text),
-                        );
-                        badge.on_hover_text(args);
-                    });
-                }
+                ui.add_space(8.0);
+
+                // Arguments retain their exact per-line boundaries and spaces; no shell parsing.
+                ui.horizontal_top(|ui| {
+                    ui.add_space(profile_field_origin(tokens));
+                    let mut args_text = profile_args_text(&profile.args);
+                    let args_response = ui.add(
+                        TextEdit::multiline(&mut args_text)
+                            .id(Id::unique(("illness_profile_args", index)))
+                            .hint_text("Arguments, one per line")
+                            .desired_width(ui.available_width())
+                            .desired_rows(2)
+                            .font(design::snapped_mono_font(ui, 11.5))
+                            .text_color(tokens.text)
+                            .frame(profile_field_frame(tokens, ui.ctx().pixels_per_point())),
+                    );
+                    if args_response.changed() {
+                        let args = profile_args_from_text(&args_text);
+                        if args != profile.args {
+                            profile.args = args;
+                            changed = true;
+                        }
+                    }
+                    args_response.on_hover_text("Arguments: one exact argument per line");
+                });
             });
         ui.add_space(6.0);
     }
@@ -2567,6 +2726,19 @@ fn close_confirmation_action(confirm: bool) -> Action {
     }
 }
 
+fn close_confirmation_action_for(kind: OverlayKind, confirm: bool) -> Action {
+    match kind {
+        OverlayKind::ConfirmCloseTab(id) => {
+            if confirm {
+                Action::ConfirmCloseTab(id)
+            } else {
+                Action::CancelCloseTab(id)
+            }
+        }
+        _ => close_confirmation_action(confirm),
+    }
+}
+
 /// Stable id of the confirmation card's primary button. Holding focus marks
 /// that the card owns the keyboard, which is the only time Enter confirms.
 fn confirm_close_primary_id() -> Id {
@@ -2612,6 +2784,33 @@ fn consume_plain_enter(input: &mut egui::InputState) -> bool {
     found
 }
 
+fn consume_modified_enter_activation(input: &mut egui::InputState) {
+    input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.is_none()
+        )
+    });
+}
+
+fn consume_space_activation(input: &mut egui::InputState) {
+    input.events.retain(|event| {
+        !matches!(
+            event,
+            egui::Event::Key {
+                key: Key::Space,
+                pressed: true,
+                ..
+            }
+        )
+    });
+}
+
 /// Message for the confirmation card, pluralized from the terminal-tab count
 /// measured for this frame. A shell can exit while the card is open, so the
 /// text is rebuilt every frame instead of being captured when it opened.
@@ -2648,13 +2847,24 @@ fn show_confirm_close(
     let (entry, slide) = entry_progress(ctx, state);
     let width = CONFIRM_CARD_WIDTH.min((screen.width() - 32.0).max(300.0));
     let content_width = width - CONFIRM_MARGIN * 2.0;
-    let message = close_confirmation_message(tab_count);
+    let (title, message, primary_label) = match state.kind {
+        OverlayKind::ConfirmCloseTab(_) => (
+            "Close tab?",
+            "This tab has a running session. Closing it ends that session.".to_string(),
+            "Close Tab",
+        ),
+        _ => (
+            "Close window?",
+            close_confirmation_message(tab_count),
+            "Close Window",
+        ),
+    };
     let ppp = ctx.pixels_per_point();
 
     let title_height = ctx.fonts_mut(|fonts| {
         fonts
             .layout(
-                "Close window?".to_owned(),
+                title.to_owned(),
                 design::ui_font(tokens.font_title + 2.0, ppp),
                 tokens.text,
                 content_width,
@@ -2726,7 +2936,7 @@ fn show_confirm_close(
                             .circle_filled(dot_rect.center(), 5.5, tokens.danger);
 
                         ui.label(
-                            RichText::new("Close window?")
+                            RichText::new(title)
                                 .size(design::snap_ui_size(
                                     tokens.font_title + 2.0,
                                     ui.ctx().pixels_per_point(),
@@ -2753,7 +2963,7 @@ fn show_confirm_close(
                         let primary = danger_button(
                             ui,
                             tokens,
-                            "Close Window",
+                            primary_label,
                             Vec2::new(124.0, CONFIRM_BUTTON_HEIGHT),
                             confirm_close_primary_id(),
                         );
@@ -2763,10 +2973,10 @@ fn show_confirm_close(
                         if just_opened {
                             primary.request_focus();
                         }
-                        // Keyboard activation is handled explicitly above:
-                        // `clicked_by` excludes egui's Space/Enter fake click,
-                        // which would otherwise confirm on a stray Space.
-                        if primary.clicked_by(egui::PointerButton::Primary) {
+                        // Pointer, keyboard and native accessibility activation
+                        // all use egui's complete click response. Plain Enter
+                        // is additionally guarded by the card-focus check above.
+                        if primary.clicked() {
                             choice = Some(true);
                         }
 
@@ -2789,8 +2999,13 @@ fn show_confirm_close(
         });
 
     if let Some(confirm) = choice {
-        state.close();
-        return vec![close_confirmation_action(confirm)];
+        let kind = state.kind;
+        // Only window confirmation is fully handled by this overlay. The app
+        // still owes exact-id validation for a pending tab confirmation.
+        if matches!(kind, OverlayKind::ConfirmClose) {
+            state.close();
+        }
+        return vec![close_confirmation_action_for(kind, confirm)];
     }
 
     let outside = ctx
@@ -3283,6 +3498,7 @@ fn text_button(ui: &mut Ui, tokens: &Tokens, label: &str, selected: bool, size: 
         design::snapped_font(ui, 11.5),
         text_color,
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
 }
 
@@ -3303,7 +3519,7 @@ fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2, id: Id) 
     );
 
     // The card focuses this button when it opens, so the ring must stay
-    // visible even though clicks are pointer-only now.
+    // visible whenever it owns the keyboard.
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.shrink(2.0),
@@ -3320,6 +3536,7 @@ fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2, id: Id) 
         design::snapped_font(ui, 11.5),
         Color32::WHITE,
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
 
     response
 }
@@ -3773,10 +3990,14 @@ mod tests {
     /// Draw the card once so its primary button takes focus, and return the
     /// context plus the still-open state.
     fn focused_confirm_card() -> (Context, OverlayState) {
+        focused_confirm_card_kind(OverlayKind::ConfirmClose)
+    }
+
+    fn focused_confirm_card_kind(kind: OverlayKind) -> (Context, OverlayState) {
         let ctx = Context::default();
         let tokens = Tokens::default();
         let mut state = OverlayState {
-            kind: OverlayKind::ConfirmClose,
+            kind,
             ..Default::default()
         };
         let mut actions = vec![];
@@ -3793,7 +4014,7 @@ mod tests {
         })
         .drop_without_applying_deltas();
         assert!(actions.is_empty(), "opening frame must not act");
-        assert!(matches!(state.kind, OverlayKind::ConfirmClose));
+        assert_eq!(state.kind, kind);
         (ctx, state)
     }
 
@@ -3875,6 +4096,233 @@ mod tests {
             "Escape cancels: {actions:?}"
         );
         assert!(matches!(state.kind, OverlayKind::None));
+    }
+
+    #[test]
+    fn tab_confirm_card_enter_targets_pending_id() {
+        let (ctx, mut state) = focused_confirm_card_kind(OverlayKind::ConfirmCloseTab(41));
+
+        let actions = run_confirm_card(&ctx, &mut state, key_frame(Key::Enter, Modifiers::NONE));
+
+        assert_eq!(actions, vec![Action::ConfirmCloseTab(41)]);
+        assert_eq!(state.kind, OverlayKind::ConfirmCloseTab(41));
+    }
+
+    #[test]
+    fn tab_confirm_card_escape_cancels_pending_id() {
+        let (ctx, mut state) = focused_confirm_card_kind(OverlayKind::ConfirmCloseTab(41));
+
+        let actions = run_confirm_card(&ctx, &mut state, key_frame(Key::Escape, Modifiers::NONE));
+
+        assert_eq!(actions, vec![Action::CancelCloseTab(41)]);
+        assert_eq!(state.kind, OverlayKind::ConfirmCloseTab(41));
+    }
+
+    #[test]
+    fn tab_confirm_card_pointer_confirms_pending_id() {
+        let (ctx, mut state) = focused_confirm_card_kind(OverlayKind::ConfirmCloseTab(41));
+        let center = ctx
+            .read_response(confirm_close_primary_id())
+            .expect("the tab card's primary button is registered")
+            .rect
+            .center();
+        let hover = run_confirm_card(
+            &ctx,
+            &mut state,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(center)],
+                ..Default::default()
+            },
+        );
+        assert!(hover.is_empty(), "hover must not confirm: {hover:?}");
+        let press = run_confirm_card(&ctx, &mut state, pointer_frame(center, true));
+        assert!(press.is_empty(), "press must not confirm: {press:?}");
+
+        let release = run_confirm_card(&ctx, &mut state, pointer_frame(center, false));
+
+        assert_eq!(release, vec![Action::ConfirmCloseTab(41)]);
+        assert_eq!(state.kind, OverlayKind::ConfirmCloseTab(41));
+    }
+
+    #[test]
+    fn tab_confirm_card_accesskit_click_targets_pending_id() {
+        let (ctx, mut state) = focused_confirm_card_kind(OverlayKind::ConfirmCloseTab(41));
+        let input = egui::RawInput {
+            events: vec![egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: confirm_close_primary_id().accesskit_id(),
+                    data: None,
+                },
+            )],
+            ..Default::default()
+        };
+
+        let actions = run_confirm_card(&ctx, &mut state, input);
+
+        assert_eq!(actions, vec![Action::ConfirmCloseTab(41)]);
+        assert_eq!(state.kind, OverlayKind::ConfirmCloseTab(41));
+    }
+
+    #[test]
+    fn tab_confirm_card_exports_native_button_nodes() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let tokens = Tokens::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::ConfirmCloseTab(41),
+            ..Default::default()
+        };
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            show(
+                &ctx,
+                &mut state,
+                &tokens,
+                &mut Config::default(),
+                &[],
+                &[],
+                2,
+            );
+        })
+        .drop_without_applying_deltas();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |_| {
+                show(
+                    &ctx,
+                    &mut state,
+                    &tokens,
+                    &mut Config::default(),
+                    &[],
+                    &[],
+                    2,
+                );
+            },
+        );
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("an enabled accessibility tree");
+        output.textures_delta.clear();
+
+        let primary = update
+            .nodes
+            .iter()
+            .find_map(|(id, node)| {
+                (*id == confirm_close_primary_id().accesskit_id()).then_some(node)
+            })
+            .expect("the primary confirmation node");
+        assert_eq!(primary.role(), egui::accesskit::Role::Button);
+        assert_eq!(primary.label(), Some("Close Tab"));
+        assert!(primary.supports_action(egui::accesskit::Action::Click));
+        let cancel = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| node.label() == Some("Cancel"))
+            .expect("the cancellation node");
+        assert_eq!(cancel.role(), egui::accesskit::Role::Button);
+        assert!(cancel.supports_action(egui::accesskit::Action::Click));
+    }
+
+    #[test]
+    fn tab_confirm_card_backdrop_clears_pending_id_without_an_action() {
+        let (ctx, mut state) = focused_confirm_card_kind(OverlayKind::ConfirmCloseTab(41));
+        let outside = ctx.content_rect().left_top() + Vec2::splat(1.0);
+        let hover = run_confirm_card(
+            &ctx,
+            &mut state,
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(outside)],
+                ..Default::default()
+            },
+        );
+        assert!(hover.is_empty(), "backdrop hover must not act: {hover:?}");
+        let press = run_confirm_card(&ctx, &mut state, pointer_frame(outside, true));
+        assert!(press.is_empty(), "backdrop press must not act: {press:?}");
+
+        let release = run_confirm_card(&ctx, &mut state, pointer_frame(outside, false));
+
+        assert!(
+            release.is_empty(),
+            "backdrop dismissal must not confirm or close anything else: {release:?}"
+        );
+        assert_eq!(state.kind, OverlayKind::None);
+    }
+
+    #[test]
+    fn tab_confirm_card_renders_tab_wording() {
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::ConfirmCloseTab(41),
+            ..Default::default()
+        };
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            show(
+                &ctx,
+                &mut state,
+                &tokens,
+                &mut Config::default(),
+                &[],
+                &[],
+                2,
+            );
+        })
+        .drop_without_applying_deltas();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |_| {
+                show(
+                    &ctx,
+                    &mut state,
+                    &tokens,
+                    &mut Config::default(),
+                    &[],
+                    &[],
+                    2,
+                );
+            },
+        );
+        fn collect_text(shape: &egui::Shape, text: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text_shape) => {
+                    text.push(text_shape.galley.job.text.clone());
+                }
+                egui::Shape::Vec(shapes) => {
+                    for shape in shapes {
+                        collect_text(shape, text);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut text_shapes = Vec::new();
+        for clipped in &output.shapes {
+            collect_text(&clipped.shape, &mut text_shapes);
+        }
+        let rendered = text_shapes.join("\n");
+        output.drop_without_applying_deltas();
+
+        assert!(
+            rendered.contains("Close tab?"),
+            "tab title is missing from real card output: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("Close Tab"),
+            "tab action is missing from real card output: {rendered:?}"
+        );
+        assert!(!rendered.contains("Close window?"));
+        assert!(!rendered.contains("Close Window"));
     }
 
     #[test]
@@ -4239,11 +4687,298 @@ mod tests {
         assert_eq!(unique_profile_name(&existing), "New Profile 2");
     }
 
+    fn replacement_input(text: &str) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![
+                egui::Event::Key {
+                    key: Key::A,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                },
+                egui::Event::Paste(text.to_string()),
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn run_keybindings_frame(
+        ctx: &Context,
+        config: &mut Config,
+        state: &mut OverlayState,
+        input: egui::RawInput,
+    ) -> bool {
+        let tokens = Tokens::default();
+        let mut changed = false;
+        ctx.run_ui(input, |ui| {
+            changed = keybindings_section(ui, &tokens, config, state);
+        })
+        .drop_without_applying_deltas();
+        changed
+    }
+
+    fn run_profiles_frame(
+        ctx: &Context,
+        config: &mut Config,
+        state: &mut OverlayState,
+        input: egui::RawInput,
+    ) -> bool {
+        let tokens = Tokens::default();
+        let mut changed = false;
+        ctx.run_ui(input, |ui| {
+            changed = profiles_section(ui, &tokens, config, state);
+        })
+        .drop_without_applying_deltas();
+        changed
+    }
+
+    #[test]
+    fn profile_args_edit() {
+        let ctx = Context::default();
+        let mut config = Config {
+            profiles: vec![
+                Profile {
+                    name: "First".to_string(),
+                    args: vec!["leave-this-alone".to_string()],
+                    ..Default::default()
+                },
+                Profile {
+                    name: "Second".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut state = OverlayState::default();
+        run_profiles_frame(&ctx, &mut config, &mut state, egui::RawInput::default());
+
+        let args_id = Id::unique(("illness_profile_args", 1_usize));
+        ctx.memory_mut(|memory| memory.request_focus(args_id));
+        let changed = run_profiles_frame(
+            &ctx,
+            &mut config,
+            &mut state,
+            replacement_input("-NoLogo\r\nargument with spaces\r\n  leading and trailing spaces  "),
+        );
+        let expected = [
+            "-NoLogo".to_string(),
+            "argument with spaces".to_string(),
+            "  leading and trailing spaces  ".to_string(),
+        ];
+        assert!(changed, "the real multiline editor accepts pasted lines");
+        assert_eq!(config.profiles[1].args, expected);
+        assert_eq!(
+            config.profiles[0].args,
+            ["leave-this-alone"],
+            "editing the selected profile cannot mutate its neighbor"
+        );
+
+        assert!(
+            !run_profiles_frame(&ctx, &mut config, &mut state, egui::RawInput::default(),),
+            "reopening the committed text is not another edit"
+        );
+        assert_eq!(config.profiles[1].args, expected);
+
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        config
+            .save_to(&path)
+            .expect("save edited profile arguments");
+        let loaded = Config::try_load_from(&path).expect("reload edited profile arguments");
+        assert_eq!(loaded.profiles[1].args, expected);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn binding_edit() {
+        let ctx = Context::default();
+        let mut config = Config::default();
+        let mut state = OverlayState::default();
+        run_keybindings_frame(&ctx, &mut config, &mut state, egui::RawInput::default());
+        let copy_id = Id::unique(("illness_binding_edit", "copy"));
+        ctx.memory_mut(|memory| memory.request_focus(copy_id));
+
+        assert!(run_keybindings_frame(
+            &ctx,
+            &mut config,
+            &mut state,
+            replacement_input("Ctrl+Alt+C"),
+        ));
+        assert_eq!(
+            config.keybindings.get("copy").map(String::as_str),
+            Some("ctrl+alt+c")
+        );
+        assert_eq!(
+            config.keybindings.get("paste").map(String::as_str),
+            Some("ctrl+shift+v"),
+            "the selected row owns the edit"
+        );
+        assert_eq!(
+            state.binding_edit,
+            Some(("copy".to_string(), "Ctrl+Alt+C".to_string()))
+        );
+
+        ctx.memory_mut(|memory| memory.surrender_focus(copy_id));
+        assert!(!run_keybindings_frame(
+            &ctx,
+            &mut config,
+            &mut state,
+            egui::RawInput::default(),
+        ));
+        assert_eq!(state.binding_edit, None);
+        assert_eq!(
+            config.keybindings.get("copy").map(String::as_str),
+            Some("ctrl+alt+c")
+        );
+    }
+
+    #[test]
+    fn invalid_binding_edit_preserves_saved_chord_on_blur() {
+        let ctx = Context::default();
+        let mut config = Config::default();
+        let saved = config.clone();
+        let mut state = OverlayState::default();
+        run_keybindings_frame(&ctx, &mut config, &mut state, egui::RawInput::default());
+        let copy_id = Id::unique(("illness_binding_edit", "copy"));
+        ctx.memory_mut(|memory| memory.request_focus(copy_id));
+
+        assert!(!run_keybindings_frame(
+            &ctx,
+            &mut config,
+            &mut state,
+            replacement_input("ctrl+wat"),
+        ));
+        assert_eq!(config, saved);
+        ctx.memory_mut(|memory| memory.surrender_focus(copy_id));
+        assert!(!run_keybindings_frame(
+            &ctx,
+            &mut config,
+            &mut state,
+            egui::RawInput::default(),
+        ));
+        assert_eq!(config, saved, "blur cannot commit an invalid chord");
+        assert!(
+            state
+                .toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("Invalid shortcut for Copy")),
+            "the real parser's validation error reaches the user"
+        );
+        assert_eq!(state.binding_edit, None);
+    }
+
+    #[test]
+    fn case_toggle_once() {
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::Search,
+            search: "Needle".to_string(),
+            ..OverlayState::default()
+        };
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            show_search(&ctx, &mut state, &tokens);
+        })
+        .drop_without_applying_deltas();
+
+        let center = ctx
+            .read_response(Id::unique("illness_search_case"))
+            .expect("the case toggle is registered")
+            .rect
+            .center();
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(center)],
+                ..Default::default()
+            },
+            |_| {
+                show_search(&ctx, &mut state, &tokens);
+            },
+        )
+        .drop_without_applying_deltas();
+        ctx.run_ui(pointer_frame(center, true), |_| {
+            show_search(&ctx, &mut state, &tokens);
+        })
+        .drop_without_applying_deltas();
+        let mut actions = Vec::new();
+        ctx.run_ui(pointer_frame(center, false), |_| {
+            actions = show_search(&ctx, &mut state, &tokens);
+        })
+        .drop_without_applying_deltas();
+
+        assert!(state.case_sensitive);
+        assert_eq!(
+            actions,
+            vec![Action::Search(SearchRequest {
+                query: "Needle".to_string(),
+                forward: true,
+                case_sensitive: true,
+                regex: false,
+            })]
+        );
+    }
+
+    #[test]
+    fn regex_toggle() {
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::Search,
+            search: "[".to_string(),
+            ..OverlayState::default()
+        };
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            show_search(&ctx, &mut state, &tokens);
+        })
+        .drop_without_applying_deltas();
+
+        let center = ctx
+            .read_response(Id::unique("illness_search_regex"))
+            .expect("the regex toggle is registered")
+            .rect
+            .center();
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::PointerMoved(center)],
+                ..Default::default()
+            },
+            |_| {
+                show_search(&ctx, &mut state, &tokens);
+            },
+        )
+        .drop_without_applying_deltas();
+        ctx.run_ui(pointer_frame(center, true), |_| {
+            show_search(&ctx, &mut state, &tokens);
+        })
+        .drop_without_applying_deltas();
+        let mut actions = Vec::new();
+        ctx.run_ui(pointer_frame(center, false), |_| {
+            actions = show_search(&ctx, &mut state, &tokens);
+        })
+        .drop_without_applying_deltas();
+
+        assert!(state.regex);
+        assert_eq!(
+            actions,
+            vec![Action::Search(SearchRequest {
+                query: "[".to_string(),
+                forward: true,
+                case_sensitive: false,
+                regex: true,
+            })]
+        );
+        state.close();
+        assert!(state.regex, "reopening search retains the match mode");
+        assert!(search_request(&state, true).regex);
+    }
+
     #[test]
     fn search_enter() {
         let state = OverlayState {
             search: "needle".to_string(),
             case_sensitive: true,
+            regex: true,
             ..OverlayState::default()
         };
 
@@ -4253,6 +4988,7 @@ mod tests {
                 query: "needle".to_string(),
                 forward: true,
                 case_sensitive: true,
+                regex: true,
             })
         );
         assert_eq!(

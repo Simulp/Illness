@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -17,7 +17,6 @@ use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::selection::{Selection, SelectionType as TermSelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::cell::Hyperlink;
-use alacritty_terminal::term::search::RegexSearch;
 use alacritty_terminal::term::{Config as TermConfig, RenderableContent, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
@@ -28,6 +27,7 @@ use illness_core::CursorKind;
 use crate::query_replies::{
     QueryAnsweringPty, QueryShared, color_scheme_notification, pack_cell_px, unpack_cell_px,
 };
+use crate::search::{SearchAnchor, SearchHit, SearchSpec, find_term_matches};
 use crate::snapshot::{
     Cursor, GridSize, SelectionSpan, SelectionType, Side, Snapshot, SnapshotCell,
 };
@@ -230,6 +230,8 @@ pub struct Session {
     title: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
     hyperlinks: Mutex<HashMap<u32, String>>,
+    /// Monotonic grid layout generation used to invalidate search anchors after reflow.
+    search_reflow: AtomicU64,
     /// Cell pixel size from the last spawn or resize, shared with the PTY query scanner so
     /// `CSI 16 t` always reports the live value.
     pty_cell_px: Arc<AtomicU32>,
@@ -313,6 +315,7 @@ impl Session {
             title,
             exited,
             hyperlinks: Mutex::new(HashMap::new()),
+            search_reflow: AtomicU64::new(0),
             pty_cell_px,
             color_scheme_reporting,
             color_scheme_generation,
@@ -347,7 +350,11 @@ impl Session {
         let grid = sanitized_grid(grid);
         {
             let mut term = self.term.lock();
+            let reflow = grid.cols != term.columns();
             term.resize(grid);
+            if reflow {
+                self.search_reflow.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.pty_cell_px
             .store(pack_cell_px(cell_px), Ordering::Relaxed);
@@ -371,6 +378,11 @@ impl Session {
     pub fn scroll(&self, delta: i32) {
         let mut term = self.term.lock();
         term.scroll_display(Scroll::Delta(delta));
+    }
+
+    /// Return to the live bottom immediately, without writing to the child.
+    pub fn scroll_to_live(&self) {
+        self.term.lock().scroll_display(Scroll::Bottom);
     }
 
     /// Copy the visible viewport into an owned snapshot.
@@ -542,9 +554,48 @@ impl Session {
         }
     }
 
-    pub fn selection_clear(&self) {
+    /// Replace the selection from coordinates in one captured viewport.
+    ///
+    /// `display_offset` must come from the same [`Snapshot`] as the `(column, row)`
+    /// pairs. Text output after that capture can still change the underlying cells;
+    /// this method deliberately pins only the coordinate conversion, not content.
+    pub fn selection_set_viewport(
+        &self,
+        kind: SelectionType,
+        start: (usize, usize),
+        start_side: Side,
+        end: (usize, usize),
+        end_side: Side,
+        display_offset: usize,
+    ) {
+        let mut term = self.term.lock();
+        let cols = term.columns();
+        let display_offset = i32::try_from(display_offset).unwrap_or(i32::MAX);
+        let point = |(col, row), side| {
+            (
+                Point::new(
+                    Line(row_to_line(row, display_offset)),
+                    Column(clamp_column(cols, col)),
+                ),
+                side_of(side),
+            )
+        };
+        let (start_point, start_side) = point(start, start_side);
+        let (end_point, end_side) = point(end, end_side);
+        let mut selection = Selection::new(selection_type(kind), start_point, start_side);
+        selection.update(end_point, end_side);
+        term.selection = Some(selection);
+    }
+
+    /// Clear the local selection without writing to the child.
+    pub fn clear_selection(&self) {
         let mut term = self.term.lock();
         term.selection = None;
+    }
+
+    // Kept for the existing UI caller; T5 owns that call site's migration.
+    pub fn selection_clear(&self) {
+        self.clear_selection();
     }
 
     pub fn selection_to_string(&self) -> Option<String> {
@@ -552,48 +603,43 @@ impl Session {
         term.selection_to_string()
     }
 
-    /// Search for a literal string.
+    /// Find the next match after a full-grid anchor, wrapping once at the document edge.
     ///
-    /// `forward` searches from the top of the viewport, otherwise from the bottom. Returned
-    /// coordinates are `(start_row, start_col, end_row, end_col)` in viewport space.
-    pub fn search(&self, needle: &str, forward: bool) -> Option<(i32, usize, i32, usize)> {
-        if needle.is_empty() {
-            return None;
-        }
-        let pattern = escape_literal(needle);
-        let mut regex = RegexSearch::new(&pattern).ok()?;
-
+    /// Forward callers pass the previous hit's exclusive `end`; reverse callers pass its
+    /// `start`. An anchor from before the latest resize is discarded and search starts afresh.
+    pub fn search(
+        &self,
+        search: &SearchSpec,
+        forward: bool,
+        after: Option<SearchAnchor>,
+    ) -> Option<SearchHit> {
         let term = self.term.lock();
-        let cols = term.columns();
-        let rows = term.screen_lines();
-        let display_offset = term.grid().display_offset() as i32;
-
-        let (origin, direction, side) = if forward {
-            (
-                Point::new(Line(-display_offset), Column(0)),
-                Direction::Right,
-                Direction::Left,
-            )
+        let reflow = self.search_reflow.load(Ordering::Relaxed);
+        let matches = find_term_matches(&term, search, reflow);
+        let after = after.filter(|anchor| anchor.reflow == reflow);
+        if forward {
+            let next = matches.iter().copied().find(|hit| {
+                after.is_none_or(|anchor| {
+                    (hit.start.line, hit.start.column) >= (anchor.line, anchor.column)
+                })
+            });
+            if after.is_some() {
+                next.or_else(|| matches.first().copied())
+            } else {
+                next
+            }
         } else {
-            (
-                Point::new(
-                    Line(rows_to_line(rows, display_offset)),
-                    Column(cols.saturating_sub(1)),
-                ),
-                Direction::Left,
-                Direction::Right,
-            )
-        };
-
-        let found = term.search_next(&mut regex, origin, direction, side, None)?;
-        let start = *found.start();
-        let end = *found.end();
-        Some((
-            start.line.0 + display_offset,
-            start.column.0,
-            end.line.0 + display_offset,
-            end.column.0,
-        ))
+            let previous = matches.iter().rev().copied().find(|hit| {
+                after.is_none_or(|anchor| {
+                    (hit.end.line, hit.end.column) <= (anchor.line, anchor.column)
+                })
+            });
+            if after.is_some() {
+                previous.or_else(|| matches.last().copied())
+            } else {
+                previous
+            }
+        }
     }
 
     pub fn events(&self) -> &Receiver<SessionEvent> {
@@ -721,6 +767,7 @@ impl Session {
             title,
             exited,
             hyperlinks: Mutex::new(HashMap::new()),
+            search_reflow: AtomicU64::new(0),
             pty_cell_px: Arc::new(AtomicU32::new(pack_cell_px((8, 16)))),
             color_scheme_reporting,
             color_scheme_generation,
@@ -759,8 +806,8 @@ impl Session {
     }
 
     /// Feed raw VT bytes into the test terminal.
-    #[cfg(test)]
-    fn feed_for_test(&self, bytes: &[u8]) {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn feed_for_test(&self, bytes: &[u8]) {
         let mut processor = alacritty_terminal::vte::ansi::Processor::<
             alacritty_terminal::vte::ansi::StdSyncHandler,
         >::new();
@@ -831,12 +878,6 @@ fn clamp_column(cols: usize, col: usize) -> usize {
 
 fn row_to_line(row: usize, display_offset: i32) -> i32 {
     i32::try_from(row)
-        .unwrap_or(i32::MAX)
-        .saturating_sub(display_offset)
-}
-
-fn rows_to_line(rows: usize, display_offset: i32) -> i32 {
-    i32::try_from(rows.saturating_sub(1))
         .unwrap_or(i32::MAX)
         .saturating_sub(display_offset)
 }
@@ -956,20 +997,6 @@ fn hyperlink_id(link: &Hyperlink) -> u32 {
     hasher.finish() as u32
 }
 
-fn escape_literal(needle: &str) -> String {
-    let mut escaped = String::with_capacity(needle.len());
-    for ch in needle.chars() {
-        if matches!(
-            ch,
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
-        ) {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-    }
-    escaped
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -980,7 +1007,292 @@ mod tests {
 
     use super::*;
     use crate::input::{Key, KeyInput, KeyModes, Mods, encode_key};
+    use crate::search::{CellSpan, SearchAnchor, SearchHit, SearchSpec, find_visible_matches};
     use crate::snapshot::{CellFlags, SelectionType, Side};
+
+    fn assert_hit(hit: Option<SearchHit>, start: (i32, usize), end: (i32, usize)) -> SearchHit {
+        let hit = hit.expect("search hit");
+        assert_eq!((hit.start.line, hit.start.column), start);
+        assert_eq!((hit.end.line, hit.end.column), end);
+        hit
+    }
+
+    fn next_hit(
+        session: &Session,
+        search: &SearchSpec,
+        forward: bool,
+        after: Option<SearchAnchor>,
+    ) -> Option<SearchHit> {
+        session.search(search, forward, after)
+    }
+
+    #[test]
+    fn case_toggle_filters() {
+        let session = session(11, 1);
+        session.feed_for_test(b"Alpha alpha");
+        let snapshot = session.snapshot();
+
+        let insensitive = SearchSpec::new("Alpha", false, false).expect("literal regex");
+        assert_eq!(
+            find_visible_matches(&snapshot, &insensitive),
+            vec![
+                CellSpan {
+                    row: 0,
+                    start_col: 0,
+                    end_col: 5
+                },
+                CellSpan {
+                    row: 0,
+                    start_col: 6,
+                    end_col: 11
+                },
+            ]
+        );
+
+        let sensitive = SearchSpec::new("Alpha", true, false).expect("literal regex");
+        assert_eq!(
+            find_visible_matches(&snapshot, &sensitive),
+            vec![CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 5
+            }]
+        );
+    }
+
+    #[test]
+    fn wide_spans() {
+        let session = session(8, 2);
+        session.feed_for_test("你好".as_bytes());
+        let snapshot = session.snapshot();
+        assert!(
+            snapshot
+                .cell(1, 0)
+                .expect("spacer")
+                .flags
+                .contains(CellFlags::WIDE_CHAR_SPACER)
+        );
+
+        let both = SearchSpec::new("你好", true, false).expect("literal regex");
+        assert_eq!(
+            find_visible_matches(&snapshot, &both),
+            vec![CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 4
+            }]
+        );
+
+        let second = SearchSpec::new("好", true, false).expect("literal regex");
+        assert_eq!(
+            find_visible_matches(&snapshot, &second),
+            vec![CellSpan {
+                row: 0,
+                start_col: 2,
+                end_col: 4
+            }]
+        );
+    }
+
+    #[test]
+    fn combining_only_match_has_no_cell_span() {
+        let session = session(8, 2);
+        session.feed_for_test("e\u{301}x".as_bytes());
+        let snapshot = session.snapshot();
+        assert_eq!(
+            snapshot.zero_width(snapshot.cell(0, 0).expect("base")),
+            ['\u{301}']
+        );
+
+        let combined = SearchSpec::new("e\u{301}", true, false).expect("literal regex");
+        assert_eq!(
+            find_visible_matches(&snapshot, &combined),
+            vec![CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 1
+            }]
+        );
+        let mark_only = SearchSpec::new("\u{301}", true, false).expect("literal regex");
+        assert!(find_visible_matches(&snapshot, &mark_only).is_empty());
+        assert!(next_hit(&session, &mark_only, true, None).is_none());
+    }
+
+    #[test]
+    fn regex_modes() {
+        let session = session(3, 1);
+        session.feed_for_test(b"abc");
+        let snapshot = session.snapshot();
+        let literal = SearchSpec::new("a.c", true, false).expect("literal regex");
+        assert!(find_visible_matches(&snapshot, &literal).is_empty());
+
+        let regex = SearchSpec::new("a.c", true, true).expect("valid regex");
+        assert_eq!(
+            find_visible_matches(&snapshot, &regex),
+            vec![CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 3
+            }]
+        );
+        assert!(SearchSpec::new("[", true, true).is_err());
+
+        let zero_width = SearchSpec::new("^", true, true).expect("valid zero-width regex");
+        assert!(find_visible_matches(&snapshot, &zero_width).is_empty());
+        assert!(next_hit(&session, &zero_width, true, None).is_none());
+    }
+
+    #[test]
+    fn wrapped_match_uses_physical_viewport_ranges() {
+        let session = session(4, 3);
+        session.feed_for_test(b"xxabc");
+        let snapshot = session.snapshot();
+        assert!(
+            snapshot
+                .cell(3, 0)
+                .expect("wrapped cell")
+                .flags
+                .contains(CellFlags::WRAPLINE)
+        );
+        assert_eq!(snapshot.cell(0, 1).map(|cell| cell.ch), Some('c'));
+
+        let search = SearchSpec::new("abc", true, false).expect("literal regex");
+        assert_eq!(
+            find_visible_matches(&snapshot, &search),
+            vec![
+                CellSpan {
+                    row: 0,
+                    start_col: 2,
+                    end_col: 4
+                },
+                CellSpan {
+                    row: 1,
+                    start_col: 0,
+                    end_col: 1
+                },
+            ]
+        );
+        assert_hit(next_hit(&session, &search, true, None), (0, 2), (1, 1));
+    }
+
+    #[test]
+    fn next_uses_last_origin() {
+        let session = session(20, 5);
+        session.feed_for_test(b"alpha\r\nbeta alpha\r\nalpha");
+        let search = SearchSpec::new("alpha", true, false).expect("literal regex");
+
+        let first = assert_hit(next_hit(&session, &search, true, None), (0, 0), (0, 5));
+        let second = assert_hit(
+            next_hit(&session, &search, true, Some(first.end)),
+            (1, 5),
+            (1, 10),
+        );
+        let third = assert_hit(
+            next_hit(&session, &search, true, Some(second.end)),
+            (2, 0),
+            (2, 5),
+        );
+        assert_hit(
+            next_hit(&session, &search, true, Some(third.end)),
+            (0, 0),
+            (0, 5),
+        );
+
+        let last = assert_hit(next_hit(&session, &search, false, None), (2, 0), (2, 5));
+        let previous = assert_hit(
+            next_hit(&session, &search, false, Some(last.start)),
+            (1, 5),
+            (1, 10),
+        );
+        let oldest = assert_hit(
+            next_hit(&session, &search, false, Some(previous.start)),
+            (0, 0),
+            (0, 5),
+        );
+        assert_hit(
+            next_hit(&session, &search, false, Some(oldest.start)),
+            (2, 0),
+            (2, 5),
+        );
+    }
+
+    #[test]
+    fn history_growth_keeps_absolute_anchors() {
+        let session = session(20, 3);
+        session.feed_for_test(b"alpha\r\nbeta alpha");
+        let search = SearchSpec::new("alpha", true, false).expect("literal regex");
+        let first = next_hit(&session, &search, true, None).expect("first hit");
+        let second = next_hit(&session, &search, true, Some(first.end)).expect("second hit");
+
+        session.feed_for_test(b"\r\nthird\r\nfourth\r\nfifth\r\nsixth");
+        assert!(session.snapshot().history_size > 0);
+        assert_eq!(next_hit(&session, &search, true, None), Some(first));
+        assert_eq!(
+            next_hit(&session, &search, true, Some(first.end)),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn reflow_invalidates_navigation_anchor() {
+        let session = session(40, 3);
+        session.feed_for_test(b"alpha alpha alpha");
+        let search = SearchSpec::new("alpha", true, false).expect("literal regex");
+        let first = next_hit(&session, &search, true, None).expect("first hit");
+        let second = next_hit(&session, &search, true, Some(first.end)).expect("second hit");
+        assert_hit(
+            next_hit(&session, &search, true, Some(second.end)),
+            (0, 12),
+            (0, 17),
+        );
+
+        session.resize(GridSize::new(8, 3), (8, 16));
+        let fresh = next_hit(&session, &search, true, None);
+        assert_eq!(next_hit(&session, &search, true, Some(second.end)), fresh);
+    }
+
+    #[test]
+    fn row_resize_preserves_absolute_navigation_anchors() {
+        let session = session(20, 2);
+        session.feed_for_test(b"alpha\r\nbeta alpha\r\nthird");
+        let search = SearchSpec::new("alpha", true, false).expect("literal regex");
+        let first = next_hit(&session, &search, true, None).expect("first hit");
+        let second = next_hit(&session, &search, true, Some(first.end)).expect("second hit");
+
+        session.resize(GridSize::new(20, 4), (8, 16));
+        assert_eq!(next_hit(&session, &search, true, None), Some(first));
+        assert_eq!(
+            next_hit(&session, &search, true, Some(first.end)),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn view_reset_helpers_do_not_write_pty() {
+        let session = session(20, 3);
+        session.feed_for_test(b"zero\r\none\r\ntwo\r\nthree\r\nfour");
+        session.scroll(2);
+        session.selection_start(SelectionType::Simple, 0, 0, Side::Left);
+        let writes = session
+            .captured_writes
+            .lock()
+            .expect("captured writes")
+            .len();
+
+        session.clear_selection();
+        assert_eq!(session.selection_to_string(), None);
+        assert_eq!(session.snapshot().display_offset, 2);
+        session.scroll_to_live();
+        assert_eq!(session.snapshot().display_offset, 0);
+        assert_eq!(
+            session
+                .captured_writes
+                .lock()
+                .expect("captured writes")
+                .len(),
+            writes
+        );
+    }
 
     fn session(cols: usize, rows: usize) -> Session {
         Session::from_term_for_test(cols, rows)
@@ -1066,8 +1378,96 @@ mod tests {
         assert_eq!(spans[0].start, (0, 0));
         assert_eq!(spans[0].end, (0, 2));
 
-        session.selection_clear();
+        session.clear_selection();
         assert_eq!(session.selection_to_string(), None);
+    }
+
+    #[test]
+    fn viewport_selection_uses_supplied_snapshot_offset() {
+        let session = session(20, 3);
+        session.feed_for_test(b"zero\r\none\r\ntwo\r\nthree\r\nfour");
+        session.scroll(2);
+        let display_offset = session.snapshot().display_offset;
+        assert_eq!(display_offset, 2);
+
+        // The native text view can commit after the terminal has already snapped live.
+        session.scroll_to_live();
+        session.selection_set_viewport(
+            SelectionType::Simple,
+            (0, 0),
+            Side::Left,
+            (3, 1),
+            Side::Right,
+            display_offset,
+        );
+        assert_eq!(session.selection_to_string().as_deref(), Some("zero\none"));
+
+        session.scroll(2);
+        assert_eq!(
+            session.snapshot().selection,
+            vec![
+                SelectionSpan {
+                    start: (0, 0),
+                    end: (0, 19)
+                },
+                SelectionSpan {
+                    start: (1, 0),
+                    end: (1, 3)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn viewport_selection_preserves_reversed_endpoint_sides() {
+        let session = session(4, 2);
+        session.feed_for_test(b"abcd\r\nEFGH");
+        session.selection_set_viewport(
+            SelectionType::Simple,
+            (3, 1),
+            Side::Left,
+            (1, 0),
+            Side::Right,
+            0,
+        );
+
+        assert_eq!(session.selection_to_string().as_deref(), Some("cd\nEFG"));
+        assert_eq!(
+            session.snapshot().selection,
+            vec![
+                SelectionSpan {
+                    start: (0, 2),
+                    end: (0, 3)
+                },
+                SelectionSpan {
+                    start: (1, 0),
+                    end: (1, 2)
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn viewport_selection_clamps_out_of_range_coordinates() {
+        let session = session(4, 2);
+        session.feed_for_test(b"abcd\r\nEFGH");
+        session.selection_set_viewport(
+            SelectionType::Simple,
+            (usize::MAX, usize::MAX),
+            Side::Right,
+            (usize::MAX, usize::MAX),
+            Side::Left,
+            0,
+        );
+
+        assert_eq!(session.selection_to_string().as_deref(), Some("H"));
+        assert_eq!(
+            session.snapshot().selection,
+            vec![SelectionSpan {
+                start: (1, 3),
+                end: (1, 3)
+            }]
+        );
     }
 
     #[test]
@@ -1179,18 +1579,6 @@ mod tests {
         assert_eq!(snapshot.cells.len(), 400);
         let row: String = snapshot.cells[..11].iter().map(|cell| cell.ch).collect();
         assert_eq!(row, "hello world");
-    }
-
-    #[test]
-    fn literal_search_finds_matches() {
-        let session = session(40, 5);
-        session.feed_for_test(b"hello a.b world");
-
-        assert_eq!(session.search("a.b", true), Some((0, 6, 0, 8)));
-        assert_eq!(session.search("a.b", false), Some((0, 6, 0, 8)));
-        assert_eq!(session.search("aXb", true), None);
-        assert_eq!(session.search("world", true), Some((0, 10, 0, 14)));
-        assert_eq!(session.search("", true), None);
     }
 
     #[test]

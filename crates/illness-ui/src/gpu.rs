@@ -41,7 +41,7 @@ use illness_term::snapshot::CellFlags;
 use crate::design;
 use crate::glyph::{CellMetrics, GlyphAtlas, GlyphStyle};
 use crate::soft::{self, SurfaceSpec};
-use crate::terminal::{cell_colors, dim, find_matches, glyph_style, row_text, selection_ranges};
+use crate::terminal::{cell_colors, dim, glyph_style, selection_ranges};
 
 /// Side length of the GPU atlas in texels.
 const ATLAS_SIZE: u32 = 2048;
@@ -740,31 +740,42 @@ fn build_fills(
         );
     }
 
-    if let Some(search) = spec.search
-        && !search.query.is_empty()
-    {
-        let highlight = Color32::from_rgba_unmultiplied(
-            spec.tokens.accent.r(),
-            spec.tokens.accent.g(),
-            spec.tokens.accent.b(),
-            96,
-        );
-        for row in 0..spec.rows {
-            let text = row_text(snapshot, row, spec.cols);
-            for (start, end) in find_matches(&text, &search.query, search.case_sensitive) {
-                if start >= end {
-                    continue;
-                }
-                builder.push_rect(
-                    origin + start as i32 * cell_width,
-                    origin + row as i32 * cell_height,
-                    origin + end as i32 * cell_width,
-                    origin + (row as i32 + 1) * cell_height,
-                    highlight,
-                    LAYER_FILLS,
-                    false,
-                );
+    if let Some(search) = spec.search {
+        let mut push_span = |span: illness_term::CellSpan, alpha| {
+            if span.row >= spec.rows {
+                return;
             }
+            let start = span.start_col.min(spec.cols);
+            let end = span.end_col.min(spec.cols);
+            if start >= end {
+                return;
+            }
+            let highlight = Color32::from_rgba_unmultiplied(
+                spec.tokens.accent.r(),
+                spec.tokens.accent.g(),
+                spec.tokens.accent.b(),
+                alpha,
+            );
+            builder.push_rect(
+                origin + start as i32 * cell_width,
+                origin + span.row as i32 * cell_height,
+                origin + end as i32 * cell_width,
+                origin + (span.row as i32 + 1) * cell_height,
+                highlight,
+                LAYER_FILLS,
+                false,
+            );
+        };
+        for span in search
+            .matches
+            .iter()
+            .copied()
+            .filter(|span| Some(*span) != search.active_span)
+        {
+            push_span(span, soft::SEARCH_ALPHA);
+        }
+        if let Some(active) = search.active_span {
+            push_span(active, soft::ACTIVE_SEARCH_ALPHA);
         }
     }
 
@@ -1739,6 +1750,56 @@ mod tests {
             .collect()
     }
 
+    #[derive(Debug, Clone, PartialEq)]
+    struct FillQuad {
+        bounds: [i32; 4],
+        color: [f32; 4],
+    }
+
+    fn fill_quads(
+        atlas: &mut GlyphAtlas,
+        snapshot: &Snapshot,
+        spec: &SurfaceSpec<'_>,
+    ) -> Vec<FillQuad> {
+        let size = soft::surface_size(spec.rect, spec.ppp).expect("fill surface size");
+        let mut cache = GlyphCache::new();
+        cache.begin_frame(atlas.metrics(), spec.ppp);
+        let metrics = atlas.metrics();
+        let mut builder = VertexBuilder::new(
+            [size[0] as u32, size[1] as u32],
+            design::material_alpha(spec.material),
+            std::array::from_fn(|_| Vec::new()),
+        );
+        build_fills(&mut builder, &mut cache, atlas, snapshot, spec, metrics);
+        let (_, layers) = builder.finish();
+        let float = |vertex: &[u8], offset| {
+            f32::from_le_bytes(vertex[offset..offset + 4].try_into().expect("vertex float"))
+        };
+        layers[LAYER_FILLS]
+            .as_chunks::<VERTEX_SIZE>()
+            .0
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .map(|quad| {
+                let first = &quad[0];
+                let right = &quad[1];
+                let bottom = &quad[2];
+                let x = |ndc: f32| ((ndc + 1.0) * size[0] as f32 / 2.0).round() as i32;
+                let y = |ndc: f32| ((1.0 - ndc) * size[1] as f32 / 2.0).round() as i32;
+                FillQuad {
+                    bounds: [
+                        x(float(first, 0)),
+                        y(float(first, 4)),
+                        x(float(right, 0)),
+                        y(float(bottom, 4)),
+                    ],
+                    color: std::array::from_fn(|channel| float(first, 16 + channel * 4)),
+                }
+            })
+            .collect()
+    }
+
     #[test]
     fn glyph_alpha_stays_opaque_over_translucent_materials() {
         let mut builder = VertexBuilder::new([32, 32], 185, std::array::from_fn(|_| Vec::new()));
@@ -2317,6 +2378,179 @@ mod tests {
     }
 
     #[test]
+    fn gpu_active_hit_change_repaints_without_duplicate_fills() {
+        const SEARCH_ALPHA: u8 = 96;
+        const ACTIVE_ALPHA: u8 = 160;
+
+        let ctx = egui::Context::default();
+        let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let width = metrics.width_px as i32;
+        let height = metrics.height_px as i32;
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(
+                (metrics.width_px * 4) as f32,
+                (metrics.height_px * 2) as f32,
+            ),
+        );
+        let mut spec = spec(rect, theme, &tokens);
+        spec.text = false;
+        let spans = [
+            illness_term::CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 2,
+            },
+            illness_term::CellSpan {
+                row: 0,
+                start_col: 2,
+                end_col: 4,
+            },
+        ];
+        let search = crate::terminal::SearchState {
+            query: "AAAA".to_string(),
+            case_sensitive: true,
+            matches: Arc::from(spans),
+            active_span: Some(spans[0]),
+            ..crate::terminal::SearchState::default()
+        };
+        let mut snapshot = Snapshot::empty(4, 2);
+        for cell in &mut snapshot.cells[0..4] {
+            cell.ch = 'A';
+        }
+        spec.search = Some(&search);
+        let first = fill_quads(&mut atlas, &snapshot, &spec);
+        let second_search = crate::terminal::SearchState {
+            active_span: Some(spans[1]),
+            ..search.clone()
+        };
+        spec.search = Some(&second_search);
+        let second = fill_quads(&mut atlas, &snapshot, &spec);
+
+        assert_eq!(
+            first.len(),
+            2,
+            "the active match must replace its ordinary fill"
+        );
+        assert_eq!(
+            second.len(),
+            2,
+            "active navigation must not add duplicate quads"
+        );
+        fn quad(quads: &[FillQuad], bounds: [i32; 4]) -> &FillQuad {
+            quads
+                .iter()
+                .find(|quad| quad.bounds == bounds)
+                .expect("expected fill quad")
+        }
+        let left = [0, 0, 2 * width, height];
+        let right = [2 * width, 0, 4 * width, height];
+        assert!((quad(&first, left).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 1e-6);
+        assert!((quad(&first, right).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 1e-6);
+        assert!((quad(&second, left).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 1e-6);
+        assert!((quad(&second, right).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gpu_matches_soft() {
+        const SEARCH_ALPHA: u8 = 96;
+        const ACTIVE_ALPHA: u8 = 160;
+
+        let ctx = egui::Context::default();
+        let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let width = metrics.width_px as usize;
+        let height = metrics.height_px as usize;
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(
+                (metrics.width_px * 4) as f32,
+                (metrics.height_px * 2) as f32,
+            ),
+        );
+        let mut spec = spec(rect, theme, &tokens);
+        spec.text = false;
+        let wide = illness_term::CellSpan {
+            row: 0,
+            start_col: 0,
+            end_col: 3,
+        };
+        let narrow = illness_term::CellSpan {
+            row: 0,
+            start_col: 3,
+            end_col: 4,
+        };
+        let search = crate::terminal::SearchState {
+            query: "a界a".to_string(),
+            case_sensitive: true,
+            matches: Arc::from([
+                wide,
+                narrow,
+                // Both compositors must apply the same row/column clipping.
+                illness_term::CellSpan {
+                    row: 2,
+                    start_col: 0,
+                    end_col: 2,
+                },
+                illness_term::CellSpan {
+                    row: 0,
+                    start_col: 4,
+                    end_col: 6,
+                },
+            ]),
+            active_span: Some(narrow),
+            ..crate::terminal::SearchState::default()
+        };
+        spec.search = Some(&search);
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cells[0].ch = 'a';
+        snapshot.cells[1].ch = '界';
+        snapshot.cells[1].flags = CellFlags::WIDE_CHAR;
+        snapshot.cells[2].flags = CellFlags::WIDE_CHAR_SPACER;
+        snapshot.cells[3].ch = 'a';
+
+        let image = soft::render_surface(&mut atlas, &snapshot, &spec).expect("software surface");
+        let quads = fill_quads(&mut atlas, &snapshot, &spec);
+        assert_eq!(
+            quads.len(),
+            2,
+            "off-screen and empty clipped spans emit no fill"
+        );
+        let base_color = design::color(theme.bg);
+        let base = [base_color.r(), base_color.g(), base_color.b()];
+        for (span, alpha) in [(wide, SEARCH_ALPHA), (narrow, ACTIVE_ALPHA)] {
+            let bounds = [
+                (span.start_col * width) as i32,
+                0,
+                (span.end_col * width) as i32,
+                height as i32,
+            ];
+            let quad = quads
+                .iter()
+                .find(|quad| quad.bounds == bounds)
+                .expect("matching soft quad");
+            assert!((quad.color[3] - f32::from(alpha) / 255.0).abs() < 1e-6);
+            for col in span.start_col..span.end_col {
+                let pixel = image.pixels[(height / 2) * image.size[0] + col * width + width / 2];
+                for channel in 0..3 {
+                    let expected = quad.color[channel] * 255.0
+                        + f32::from(base[channel]) * (1.0 - quad.color[3]);
+                    let actual = [pixel.r(), pixel.g(), pixel.b()][channel];
+                    assert!(
+                        (f32::from(actual) - expected).abs() <= 1.0,
+                        "soft and GPU span {span:?} disagree at column {col}, channel {channel}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn selection_search_and_cursor_are_gpu_fills() {
         let ctx = egui::Context::default();
         let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
@@ -2335,6 +2569,12 @@ mod tests {
         let search = crate::terminal::SearchState {
             query: "AA".to_string(),
             case_sensitive: true,
+            matches: Arc::from([illness_term::CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 2,
+            }]),
+            ..crate::terminal::SearchState::default()
         };
         spec.search = Some(&search);
 

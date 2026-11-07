@@ -7,7 +7,7 @@
 //! [`egui_wgpu::winit::Painter`].
 
 use std::num::NonZeroU32;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -22,20 +22,53 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::window::{Window, WindowId};
 
 use crate::app;
+use illness_core::ConfigWatcher;
 use illness_term::MouseButton;
 
 const INITIAL_INNER_SIZE: [f32; 2] = [1180.0, 760.0];
 const MIN_INNER_SIZE: [f32; 2] = [720.0, 480.0];
 
-/// Wake-up messages from egui's repaint scheduler.
+/// Wake-up messages from egui's repaint scheduler, ConfigWatcher and AccessKit.
 #[derive(Debug)]
 enum UserEvent {
     Repaint { when: Instant },
+    ConfigChanged(PathBuf),
+    AccessKit(egui_winit::accesskit_winit::Event),
+}
+
+impl From<egui_winit::accesskit_winit::Event> for UserEvent {
+    fn from(event: egui_winit::accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
+}
+
+fn install_config_watcher(proxy: &EventLoopProxy<UserEvent>, path: &Path) -> Option<ConfigWatcher> {
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        && let Err(error) = std::fs::create_dir_all(parent)
+    {
+        log::warn!("config watcher directory unavailable: {error}");
+        return None;
+    }
+    let proxy = proxy.clone();
+    match ConfigWatcher::new(path, move |path| {
+        if proxy.send_event(UserEvent::ConfigChanged(path)).is_err() {
+            log::debug!("event loop closed; dropped config notification");
+        }
+    }) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            log::warn!("config file watching unavailable: {error:#}");
+            None
+        }
+    }
 }
 
 pub fn run(
     icon: Option<Arc<egui::IconData>>,
     startup_folder: Option<PathBuf>,
+    config_file_path: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     let event_loop = EventLoop::<UserEvent>::with_user_event().build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
@@ -55,7 +88,7 @@ pub fn run(
         },
     ));
 
-    let mut host = Host::new(ctx, painter, proxy, icon, startup_folder);
+    let mut host = Host::new(ctx, painter, proxy, icon, startup_folder, config_file_path);
     event_loop.run_app(&mut host)?;
     Ok(())
 }
@@ -127,10 +160,15 @@ struct Host {
     ctx: egui::Context,
     painter: egui_wgpu::winit::Painter,
     proxy: EventLoopProxy<UserEvent>,
+    /// Kept alive until process teardown; callbacks arrive as UserEvents.
+    _config_watcher: Option<ConfigWatcher>,
     icon: Option<Arc<egui::IconData>>,
     /// Directory passed on the command line; the first shell and new tabs
     /// start here.
     startup_folder: Option<PathBuf>,
+    /// Launch-only value consumed by `IllnessApp::new`; App owns the path after
+    /// window construction, so Host cannot become a second source of truth.
+    config_file_path: Option<PathBuf>,
     state: Option<egui_winit::State>,
     window: Option<Arc<Window>>,
     app: Option<app::IllnessApp>,
@@ -187,13 +225,16 @@ impl Host {
         proxy: EventLoopProxy<UserEvent>,
         icon: Option<Arc<egui::IconData>>,
         startup_folder: Option<PathBuf>,
+        config_file_path: Option<PathBuf>,
     ) -> Self {
         Self {
             ctx,
             painter,
             proxy,
+            _config_watcher: None,
             icon,
             startup_folder,
+            config_file_path,
             state: None,
             window: None,
             app: None,
@@ -288,6 +329,10 @@ impl Host {
             event_loop.system_theme(),
             self.painter.max_texture_side(),
         );
+        // The proxy-backed adapter must exist before the hidden window is first
+        // shown. Native requests join the same event loop as repaint and config
+        // notifications, while platform output continues through `state`.
+        state.init_accesskit(event_loop, &window, self.proxy.clone());
         // Keep Ctrl+C/V/X as terminal input. The app handles Ctrl+Shift+C/V
         // itself; letting egui-winit intercept them would swallow Ctrl+C
         // (0x03) and Ctrl+V (0x16) before the session sees them.
@@ -314,12 +359,15 @@ impl Host {
             window.clone(),
             native_transparency,
             self.startup_folder.clone(),
+            self.config_file_path.take(),
             Arc::clone(&self.close_guarded),
         );
+        let config_file_path = app.config_file_path().to_path_buf();
 
         self.state = Some(state);
         self.window = Some(window);
         self.app = Some(app);
+        self._config_watcher = install_config_watcher(&self.proxy, &config_file_path);
         self.install_repaint_callback();
 
         // The window is hidden, so Windows does not deliver `RedrawRequested`.
@@ -340,6 +388,42 @@ impl Host {
                 log::debug!("event loop closed; dropped repaint request");
             }
         });
+    }
+
+    fn on_accesskit_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        event: egui_winit::accesskit_winit::Event,
+    ) {
+        use egui_winit::accesskit_winit::WindowEvent as AccessKitWindowEvent;
+
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        if self.closing || window.id() != event.window_id {
+            return;
+        }
+
+        match event.window_event {
+            AccessKitWindowEvent::InitialTreeRequested => {
+                self.ctx.enable_accesskit();
+                // A proxy activation cannot return a tree synchronously. Paint
+                // now so the first platform output replaces the placeholder.
+                self.redraw(event_loop);
+            }
+            AccessKitWindowEvent::ActionRequested(request) => {
+                if let Some(state) = self.state.as_mut() {
+                    state.on_accesskit_action_request(request);
+                    // Consume the action in the next ordinary pass. This one
+                    // request does not change the ControlFlow or schedule a
+                    // continuing repaint timer.
+                    window.request_redraw();
+                }
+            }
+            AccessKitWindowEvent::AccessibilityDeactivated => {
+                self.ctx.disable_accesskit();
+            }
+        }
     }
 
     /// Re-sample the live Windows transparency-effects setting while keeping
@@ -522,6 +606,12 @@ impl ApplicationHandler<UserEvent> for Host {
                 self.repaint_at = Some(when);
                 event_loop.set_control_flow(ControlFlow::WaitUntil(when));
             }
+            UserEvent::ConfigChanged(path) => {
+                if let Some(app) = self.app.as_mut() {
+                    app.config_changed(path);
+                }
+            }
+            UserEvent::AccessKit(event) => self.on_accesskit_event(event_loop, event),
         }
     }
 

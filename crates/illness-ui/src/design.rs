@@ -223,7 +223,7 @@ impl Tokens {
             mix(bg, Color32::WHITE, 0.10)
         };
 
-        let text_dim = mix(bg, text, 0.60);
+        let text_dim = mix(bg, text, if light { 0.65 } else { 0.60 });
         let danger = Color32::from_rgb(0xE5, 0x53, 0x4B);
 
         Self {
@@ -509,6 +509,46 @@ mod tests {
             contrast_ratio(tokens.text, tokens.bg)
         );
         assert!(tokens.contrast_ok());
+    }
+
+    #[test]
+    fn light_muted_aa() {
+        for theme in Theme::all().iter().filter(|theme| theme.is_light()) {
+            let tokens = Tokens::from_theme(theme);
+            assert_ne!(
+                tokens.text_dim, tokens.text,
+                "{} inactive text must remain muted",
+                theme.name
+            );
+            for (surface, bg) in [
+                ("bg", tokens.bg),
+                ("card_bg", tokens.card_bg),
+                ("bg_sunken", tokens.bg_sunken),
+            ] {
+                let ratio = contrast_ratio(tokens.text_dim, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{} text_dim on {surface}: {ratio:.4}",
+                    theme.name
+                );
+            }
+        }
+
+        for (name, [r, g, b]) in [
+            ("Illness Dark", [0x85, 0x85, 0x8b]),
+            ("Campbell", [0x7f, 0x7f, 0x7f]),
+            ("One Half Dark", [0x94, 0x97, 0x9e]),
+            ("Nord", [0x94, 0x9a, 0xa5]),
+            ("Gruvbox Dark", [0x9d, 0x93, 0x7b]),
+            ("Solarized Dark", [0x4f, 0x6a, 0x70]),
+        ] {
+            let tokens = Tokens::from_theme(Theme::by_name(name));
+            assert_eq!(
+                tokens.text_dim,
+                Color32::from_rgb(r, g, b),
+                "{name} dark muted token changed"
+            );
+        }
     }
 
     #[test]

@@ -117,13 +117,19 @@ fn load_icon() -> Option<egui::IconData> {
 /// What the command line asks the process to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Startup {
-    /// Open the window. `folder` is the first positional directory argument.
-    Run { folder: Option<PathBuf> },
+    /// Open the terminal with the optional launch directory and selected config.
+    Run {
+        folder: Option<PathBuf>,
+        config: Option<PathBuf>,
+    },
     /// Register the per-user Explorer verbs without opening a window.
     RegisterContextMenu,
     /// Remove the per-user Explorer verbs without opening a window.
     UnregisterContextMenu,
+    Help,
 }
+
+const HELP_TEXT: &str = "Illness Terminal\n\nUsage: illness [OPTIONS] [FOLDER]\n\nOptions:\n    --config <FILE>              Load and save configuration at FILE\n    --register-context-menu      Register the folder context-menu command\n    --unregister-context-menu    Unregister the folder context-menu command\n    --help                       Print this help and exit\n\nArguments:\n    [FOLDER]                    Start the first shell in this directory\n";
 
 /// Parse the command line, ignoring the executable path.
 ///
@@ -133,23 +139,60 @@ enum Startup {
 /// directory. Files and flags are ignored rather than reported as errors. The
 /// two registry flags are maintenance entry points for the installer and
 /// uninstaller.
-fn parse_command_line(args: impl IntoIterator<Item = OsString>) -> Startup {
+fn parse_command_line(args: impl IntoIterator<Item = OsString>) -> Result<Startup, String> {
     let args: Vec<OsString> = args.into_iter().collect();
+    if args.iter().any(|argument| argument == "--help") {
+        return Ok(Startup::Help);
+    }
+
+    // Validate the complete override before either probing folders or doing
+    // registry maintenance. Non-Unicode paths remain OsStrings throughout.
+    let mut config = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] != "--config" {
+            index += 1;
+            continue;
+        }
+        if config.is_some() {
+            return Err("--config can only be specified once".to_string());
+        }
+        let Some(path) = args.get(index + 1) else {
+            return Err("--config requires a file path".to_string());
+        };
+        if path.is_empty() || path.to_str().is_some_and(|path| path.starts_with("--")) {
+            return Err("--config requires a file path".to_string());
+        }
+        config = Some(PathBuf::from(path));
+        index += 2;
+    }
+
     if args
         .iter()
         .any(|arg| arg.to_str() == Some("--unregister-context-menu"))
     {
-        return Startup::UnregisterContextMenu;
+        return Ok(Startup::UnregisterContextMenu);
     }
     if args
         .iter()
         .any(|arg| arg.to_str() == Some("--register-context-menu"))
     {
-        return Startup::RegisterContextMenu;
+        return Ok(Startup::RegisterContextMenu);
     }
-    Startup::Run {
-        folder: args.iter().find_map(|arg| directory_argument(arg)),
+
+    let mut folder = None;
+    let mut index = 0;
+    while index < args.len() {
+        if args[index] == "--config" {
+            index += 2;
+            continue;
+        }
+        if folder.is_none() {
+            folder = directory_argument(&args[index]);
+        }
+        index += 1;
     }
+    Ok(Startup::Run { folder, config })
 }
 
 /// Interpret one positional argument as a startup folder.
@@ -215,10 +258,22 @@ fn directory_argument(argument: &OsStr) -> Option<PathBuf> {
 }
 
 fn main() -> anyhow::Result<()> {
+    let startup = match parse_command_line(std::env::args_os().skip(1)) {
+        Ok(startup) => startup,
+        Err(message) => {
+            eprintln!("{message}\n\n{HELP_TEXT}");
+            std::process::exit(2);
+        }
+    };
+    if startup == Startup::Help {
+        print!("{HELP_TEXT}");
+        return Ok(());
+    }
+
     init_logging();
     log::info!("Illness {} starting", env!("CARGO_PKG_VERSION"));
 
-    match parse_command_line(std::env::args_os().skip(1)) {
+    match startup {
         Startup::RegisterContextMenu => {
             if let Err(error) = platform::register_context_menu(true) {
                 log::error!("context-menu registration failed: {error:#}");
@@ -237,7 +292,8 @@ fn main() -> anyhow::Result<()> {
             log::info!("context menu removed");
             Ok(())
         }
-        Startup::Run { folder } => {
+        Startup::Help => unreachable!("help returned before logging"),
+        Startup::Run { folder, config } => {
             // Explorer verbs are per-user and best-effort: a locked registry
             // must not prevent the terminal from starting. Automatic updates
             // only happen from a stable installed location; transient/dev
@@ -246,18 +302,18 @@ fn main() -> anyhow::Result<()> {
             if let Err(error) = platform::register_context_menu(false) {
                 log::warn!("could not register the folder context menu: {error:#}");
             }
-            run(folder)
+            run(folder, config)
         }
     }
 }
 
-fn run(startup_folder: Option<PathBuf>) -> anyhow::Result<()> {
+fn run(startup_folder: Option<PathBuf>, config: Option<PathBuf>) -> anyhow::Result<()> {
     let icon = load_icon().map(Arc::new);
-    let result = host::run(icon, startup_folder);
+    let result = host::run(icon, startup_folder, config);
     if let Err(error) = &result {
         log::error!("startup failed: {error}");
         // `host::run` already reports window/surface creation failures. The
-        // event-loop build and run errors only surface here, so show the same
+        // event-loop build and run errors only surface here, so // show the same
         // native dialog for them instead of failing silently in a GUI build.
         platform::show_startup_error(&format!("Illness could not start.\n\n{error}"));
     }
@@ -266,7 +322,7 @@ fn run(startup_folder: Option<PathBuf>) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Startup, directory_argument, parse_command_line, platform};
+    use super::{HELP_TEXT, Startup, directory_argument, parse_command_line, platform};
     use std::ffi::{OsStr, OsString};
     use std::path::PathBuf;
 
@@ -274,12 +330,25 @@ mod tests {
         values.iter().map(OsString::from).collect()
     }
 
+    fn run(startup: Result<Startup, String>) -> (Option<PathBuf>, Option<PathBuf>) {
+        let Startup::Run { folder, config } = startup.expect("run startup") else {
+            panic!("expected Run");
+        };
+        (folder, config)
+    }
+
     #[test]
     fn positional_directory_starts_there() {
         let temp = std::env::temp_dir();
         let temp_text = temp.to_string_lossy().into_owned();
-        let startup = parse_command_line(args(&["--ignored-flag", "", &temp_text]));
-        assert_eq!(startup, Startup::Run { folder: Some(temp) });
+        assert_eq!(
+            run(parse_command_line(args(&[
+                "--ignored-flag",
+                "",
+                &temp_text
+            ]))),
+            (Some(temp), None)
+        );
     }
 
     #[test]
@@ -292,11 +361,13 @@ mod tests {
     #[test]
     fn non_directories_and_unknown_flags_are_ignored() {
         let file = std::env::current_exe().expect("test executable");
-        let startup = parse_command_line(vec![
-            OsString::from("--not-a-registry-action"),
-            file.into_os_string(),
-        ]);
-        assert_eq!(startup, Startup::Run { folder: None });
+        assert_eq!(
+            run(parse_command_line(vec![
+                OsString::from("--not-a-registry-action"),
+                file.into_os_string(),
+            ])),
+            (None, None)
+        );
     }
 
     #[test]
@@ -306,23 +377,93 @@ mod tests {
             parse_command_line(vec![
                 temp.clone().into_os_string(),
                 OsString::from("--unregister-context-menu"),
-            ]),
+            ])
+            .expect("unregister"),
             Startup::UnregisterContextMenu
         );
         assert_eq!(
             parse_command_line(vec![
                 OsString::from("--register-context-menu"),
                 temp.into_os_string(),
-            ]),
+            ])
+            .expect("register"),
             Startup::RegisterContextMenu
         );
+    }
+
+    #[test]
+    fn help_is_side_effect_free_and_documents_config() {
+        assert_eq!(
+            parse_command_line(args(&["--help"])).expect("help"),
+            Startup::Help
+        );
+        assert_eq!(
+            parse_command_line(args(&["--config"])).expect_err("missing value"),
+            "--config requires a file path"
+        );
+        assert!(HELP_TEXT.contains("--config <FILE>"));
+        assert!(HELP_TEXT.contains("--help"));
+        assert!(HELP_TEXT.contains("--register-context-menu"));
+        assert!(HELP_TEXT.contains("--unregister-context-menu"));
+    }
+
+    #[test]
+    fn config_value_is_required_and_unambiguous() {
+        let first = std::env::temp_dir().join("first-config.toml");
+        let second = std::env::temp_dir().join("second-config.toml");
+        assert!(
+            parse_command_line(vec![
+                OsString::from("--config"),
+                OsString::from("--register-context-menu"),
+            ])
+            .is_err()
+        );
+        assert!(
+            parse_command_line(vec![
+                OsString::from("--config"),
+                first.into_os_string(),
+                OsString::from("--config"),
+                second.into_os_string(),
+            ])
+            .is_err()
+        );
+        assert!(parse_command_line(vec![OsString::from("--config"), OsString::new()]).is_err());
+    }
+
+    #[test]
+    fn config_override_loads_and_saves_the_real_selected_file() {
+        let dir = std::env::temp_dir().join(format!("illness-cli-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create isolated CLI directory");
+        let config_path = dir.join("custom config.toml");
+        std::fs::write(&config_path, "font_size = 19.5\n").expect("write selected config");
+        let folder = std::env::temp_dir();
+        let mut args = vec![
+            OsString::from("--config"),
+            config_path.clone().into_os_string(),
+        ];
+        args.push(folder.clone().into_os_string());
+        let (actual_folder, selected) = run(parse_command_line(args));
+        assert_eq!(actual_folder, Some(folder));
+        assert_eq!(selected.as_deref(), Some(config_path.as_path()));
+        let mut loaded =
+            illness_core::Config::load_from(selected.as_deref().expect("selected config"));
+        assert_eq!(loaded.font_size, 19.5);
+        loaded.font_size = 23.0;
+        loaded
+            .save_to(selected.as_deref().expect("selected config"))
+            .expect("save selected config");
+        assert_eq!(
+            illness_core::Config::try_load_from(&config_path)
+                .expect("readback")
+                .font_size,
+            23.0
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[cfg(target_os = "windows")]
     #[test]
     fn quoted_drive_root_restores_the_separator() {
-        // `cmd /c tool "C:\"` hands the child `C:"` because the backslash
-        // escapes the closing quote. It still names the drive root.
         let path = directory_argument(OsStr::new("C:\"")).expect("drive root exists");
         assert_eq!(path, PathBuf::from(r"C:\"));
     }

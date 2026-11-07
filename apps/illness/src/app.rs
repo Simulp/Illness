@@ -12,14 +12,15 @@ use egui::{
 use illness_core::config::BackgroundMode;
 use illness_core::{Config, Material, Profile, Rgb, Theme, detect_profiles};
 use illness_term::{
-    GridSize, MouseButton, Session, SessionEvent, SpawnSpec, encode_paste, snapshot::CellFlags,
+    GridSize, MouseButton, SearchHit, SearchSpec, Session, SessionEvent, SpawnSpec, encode_paste,
+    find_visible_matches,
 };
 use illness_ui::chrome::{self, Action, ChromeState, TabInfo};
 use illness_ui::overlays::{self, OverlayKind, OverlayState, SearchRequest};
 use illness_ui::terminal::SearchState;
 use illness_ui::{
-    CellMetrics, TerminalAction, TerminalView, Tokens, design, fonts, glyph::GlyphAtlas,
-    gpu::GpuText,
+    CellMetrics, TerminalAction, TerminalResponse, TerminalView, Tokens, design, fonts,
+    glyph::GlyphAtlas, gpu::GpuText,
 };
 use raw_window_handle::HasWindowHandle;
 use winit::window::Window;
@@ -93,6 +94,15 @@ const SCROLLBAR_HOVER_BAND: f32 = 12.0;
 /// these zones instead of insetting every edge by the larger one.
 const RESIZE_EDGE: f32 = 5.0;
 const RESIZE_CORNER: f32 = 12.0;
+/// One coalesced external config read, deferred until Settings and the local
+/// save debounce allow applying it without reading the file every frame.
+struct PendingConfigReload {
+    path: PathBuf,
+    /// A normalized file snapshot. `None` means reading or parsing failed;
+    /// `process_config_reload` retries when no longer blocked.
+    config: Option<Config>,
+}
+
 /// Pending delayed config write. A pointer release flushes immediately so a
 /// click never waits for the timer.
 #[derive(Debug, Default)]
@@ -345,6 +355,12 @@ enum TabEntry {
     Settings,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TabCloseOutcome {
+    Unchanged,
+    Removed { close_window: bool },
+}
+
 /// Choice offered by the failed-shell recovery card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RecoveryAction {
@@ -525,6 +541,23 @@ impl BackdropWarm {
     }
 }
 
+/// Last explicit search, including the full-grid origin for its next move.
+/// `invalid` remembers a rejected regex so live-view synchronization does not
+/// rebuild it and re-toast on every painted frame.
+struct LastSearch {
+    query: String,
+    case_sensitive: bool,
+    regex: bool,
+    active: Option<SearchHit>,
+    invalid: bool,
+}
+
+impl LastSearch {
+    fn matches(&self, query: &str, case_sensitive: bool, regex: bool) -> bool {
+        self.query == query && self.case_sensitive == case_sensitive && self.regex == regex
+    }
+}
+
 /// The winit/egui application shell and all cross-module state.
 pub struct IllnessApp {
     ctx: egui::Context,
@@ -610,10 +643,19 @@ pub struct IllnessApp {
     /// Number of files hovered over the window last pass. Only the 0→N edge
     /// toasts, so a hover does not reset the toast deadline every frame.
     hovered_files_seen: usize,
-    last_search: Option<(String, bool)>,
+    last_search: Option<LastSearch>,
     bell_flash_until: f64,
     pending_material: bool,
     save_debounce: SaveDebounce,
+    /// Latest filesystem notification and available snapshot, coalesced until
+    /// settings edits and the application-owned save debounce have settled.
+    pending_config_reload: Option<PendingConfigReload>,
+    /// The sole path used by startup loading, Settings persistence, exit saves,
+    /// external reloads and the host's watcher.
+    config_file_path: PathBuf,
+    /// Last successful application write, used to ignore its delayed watcher
+    /// notification without discarding newer unsaved Settings values.
+    last_saved_config: Option<Config>,
     saved: bool,
     /// Outcome of the one config write `shutdown_and_save` performs, repeated on
     /// every later call so an idempotent caller still learns of a failure.
@@ -682,9 +724,11 @@ impl IllnessApp {
         window: Arc<Window>,
         native_transparency: bool,
         startup_folder: Option<PathBuf>,
+        config_file_path: Option<PathBuf>,
         close_guarded: Arc<AtomicBool>,
     ) -> Self {
-        let mut config = Config::load();
+        let config_file_path = config_file_path.unwrap_or_else(Config::path);
+        let mut config = load_startup_config(&config_file_path);
         let mut detected = detect_profiles();
         #[cfg(target_os = "windows")]
         detected.extend(platform::wsl_profiles());
@@ -798,6 +842,9 @@ impl IllnessApp {
             bell_flash_until: 0.0,
             pending_material: false,
             save_debounce: SaveDebounce::default(),
+            pending_config_reload: None,
+            config_file_path,
+            last_saved_config: None,
             saved: false,
             config_saved: false,
             close_confirmed: false,
@@ -1074,17 +1121,7 @@ impl IllnessApp {
             if pending.is_empty() || session.is_exited() {
                 continue;
             }
-            if let Some(bytes) = tab.view.encode_input(
-                &pending,
-                modifiers,
-                session.term_modes(),
-                shift_enter_newline,
-            ) {
-                session.write(&bytes);
-                tab.user_acted = true;
-                tab.last_input_at = Some(Instant::now());
-                tab.line_submitted = completes_line(&bytes);
-            }
+            write_encoded_input(tab, &pending, modifiers, shift_enter_newline);
         }
         for (source, live) in cwd_updates {
             if let Some(index) = self.tab_index_by_id(source)
@@ -2062,6 +2099,10 @@ impl IllnessApp {
     }
 
     fn reapply_config(&mut self) {
+        self.reapply_config_inner(true);
+    }
+
+    fn reapply_config_inner(&mut self, persist: bool) {
         self.config = self.config.clone().sanitized();
         if !self.config.confirm_close_with_tabs {
             // The guard is off, so a stale confirmation must not survive a
@@ -2216,7 +2257,9 @@ impl IllnessApp {
             }
         }
 
-        self.schedule_persist();
+        if persist {
+            self.schedule_persist();
+        }
     }
 
     /// Queue a config write so sliders and text edits do not hit the disk on
@@ -2231,22 +2274,87 @@ impl IllnessApp {
     /// Save the config. `config.material` is always the user's request now, so
     /// a session-only Solid fallback is never written.
     fn save_config(&mut self) -> anyhow::Result<()> {
-        self.config.save()
+        save_config_to_path(&self.config, &self.config_file_path)?;
+        self.last_saved_config = Some(self.config.clone());
+        Ok(())
+    }
+
+    pub(crate) fn config_file_path(&self) -> &Path {
+        &self.config_file_path
     }
 
     fn persist(&mut self) {
         self.save_debounce.clear();
-        // An empty name only exists while its text field is being edited.
-        // Keep the last valid file rather than persisting an invalid profile.
-        if self.config.has_empty_profile_name() {
-            log::debug!("skipping config save while a profile name is empty");
+        match persist_current_config(
+            &self.config,
+            &self.config_file_path,
+            self.pending_config_reload.as_ref(),
+        ) {
+            Ok(true) => self.last_saved_config = Some(self.config.clone()),
+            Ok(false) => {}
+            Err(error) => {
+                log::warn!("failed to save config: {error}");
+                self.overlays
+                    .set_toast(format!("Could not save config: {error}"));
+            }
+        }
+    }
+
+    /// Receive the real ConfigWatcher callback through the host event loop.
+    /// The latest notification's own snapshot is read once, not each frame.
+    /// Repeated notifications retain the existing redraw while settings edits
+    /// and the application-owned save debounce are still settling.
+    pub fn config_changed(&mut self, path: PathBuf) {
+        let needs_redraw = self.pending_config_reload.is_none();
+        self.pending_config_reload = prepare_config_reload(path, self.last_saved_config.as_ref());
+        if needs_redraw && self.pending_config_reload.is_some() {
+            self.window.request_redraw();
+        }
+    }
+
+    fn process_config_reload(&mut self) {
+        if self.pending_config_reload.is_none() {
             return;
         }
-        if let Err(error) = self.save_config() {
-            log::warn!("failed to save config: {error}");
-            self.overlays
-                .set_toast(format!("Could not save config: {error}"));
+        let settings_active = matches!(self.tabs.get(self.active), Some(TabEntry::Settings));
+        if config_reload_blocked(settings_active, self.save_debounce.due.is_some()) {
+            return;
         }
+        let pending = self
+            .pending_config_reload
+            .take()
+            .expect("a pending reload was checked above");
+        let config = match pending.config {
+            Some(config) => config,
+            None => {
+                let mut config = match load_external_config(&pending.path) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        self.last_saved_config = None;
+                        log::warn!("failed to reload config: {error:#}");
+                        self.overlays
+                            .set_toast(format!("Could not reload config: {error:#}"));
+                        return;
+                    }
+                };
+                normalize_external_config(&mut config);
+                config
+            }
+        };
+
+        let own_save = is_own_config_save(
+            pending.path.exists(),
+            &config,
+            self.last_saved_config.as_ref(),
+        );
+        if !own_save {
+            self.last_saved_config = None;
+        }
+        if own_save || config == self.config {
+            return;
+        }
+        self.config = config;
+        self.reapply_config_inner(false);
     }
 
     /// Hold back an OS close request when the setting asks for confirmation.
@@ -2369,7 +2477,11 @@ impl IllnessApp {
             profile.name = start;
         }
 
-        if let Err(error) = self.save_config() {
+        if self.pending_config_reload.is_some() {
+            // Closing must not turn an unprocessed external notification into
+            // an opportunity for the stale in-memory Config to replace it.
+            self.config_saved = true;
+        } else if let Err(error) = self.save_config() {
             log::warn!("failed to save config on exit: {error}");
             self.config_saved = false;
         } else {
@@ -2415,7 +2527,76 @@ impl IllnessApp {
     }
 
     fn close_tab(&mut self, index: usize) {
-        self.remove_tab(index);
+        let previous_overlay = self.overlays.kind;
+        let outcome =
+            Self::request_close_tab(&mut self.tabs, &mut self.active, &mut self.overlays, index);
+        self.finish_tab_close(outcome);
+        if previous_overlay != self.overlays.kind
+            && matches!(self.overlays.kind, OverlayKind::ConfirmCloseTab(_))
+        {
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// Apply a chrome or keyboard close request to the real tab and overlay state.
+    fn request_close_tab(
+        tabs: &mut Vec<TabEntry>,
+        active: &mut usize,
+        overlays: &mut OverlayState,
+        index: usize,
+    ) -> TabCloseOutcome {
+        let live_tab_id = match tabs.get(index) {
+            Some(TabEntry::Terminal(tab))
+                if tab
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.is_exited()) =>
+            {
+                Some(tab.id)
+            }
+            _ => None,
+        };
+        if let Some(id) = live_tab_id {
+            // A close confirmation already owns the modal; never replace its
+            // target or turn this request into a window confirmation.
+            if matches!(
+                overlays.kind,
+                OverlayKind::ConfirmClose | OverlayKind::ConfirmCloseTab(_)
+            ) {
+                return TabCloseOutcome::Unchanged;
+            }
+            overlays.close();
+            overlays.kind = OverlayKind::ConfirmCloseTab(id);
+            return TabCloseOutcome::Unchanged;
+        }
+        Self::remove_tab_from_state(tabs, active, index)
+    }
+
+    fn confirm_close_tab(
+        tabs: &mut Vec<TabEntry>,
+        active: &mut usize,
+        overlays: &mut OverlayState,
+        tab_id: u64,
+    ) -> TabCloseOutcome {
+        if overlays.kind != OverlayKind::ConfirmCloseTab(tab_id) {
+            return TabCloseOutcome::Unchanged;
+        }
+        overlays.close();
+        let Some(index) = tabs
+            .iter()
+            .position(|entry| matches!(entry, TabEntry::Terminal(tab) if tab.id == tab_id))
+        else {
+            return TabCloseOutcome::Unchanged;
+        };
+        Self::remove_tab_from_state(tabs, active, index)
+    }
+
+    fn cancel_close_tab(overlays: &mut OverlayState, tab_id: u64) -> bool {
+        if overlays.kind != OverlayKind::ConfirmCloseTab(tab_id) {
+            return false;
+        }
+        overlays.close();
+        true
     }
 
     /// Remove one tab and keep the strip usable.
@@ -2424,26 +2605,45 @@ impl IllnessApp {
     /// selects the nearest remaining terminal or Settings tab; removing the
     /// last tab asks the host to close the window.
     fn remove_tab(&mut self, index: usize) {
-        if index >= self.tabs.len() {
-            return;
+        let outcome = Self::remove_tab_from_state(&mut self.tabs, &mut self.active, index);
+        self.finish_tab_close(outcome);
+    }
+
+    fn remove_tab_from_state(
+        tabs: &mut Vec<TabEntry>,
+        active: &mut usize,
+        index: usize,
+    ) -> TabCloseOutcome {
+        if index >= tabs.len() {
+            return TabCloseOutcome::Unchanged;
         }
-        if let Some(TabEntry::Terminal(tab)) = self.tabs.get_mut(index)
+        if let Some(TabEntry::Terminal(tab)) = tabs.get_mut(index)
             && let Some(cancel) = tab.spawn_cancel.take()
         {
             cancel.store(true, Ordering::Release);
         }
-        self.tabs.remove(index);
-        if removal_closes_window(self.tabs.len()) {
-            self.active = 0;
-            self.note_active_terminal();
+        tabs.remove(index);
+        if removal_closes_window(tabs.len()) {
+            *active = 0;
+            return TabCloseOutcome::Removed { close_window: true };
+        }
+
+        *active = next_active_after_close(*active, index, tabs.len());
+        TabCloseOutcome::Removed {
+            close_window: false,
+        }
+    }
+
+    fn finish_tab_close(&mut self, outcome: TabCloseOutcome) {
+        let TabCloseOutcome::Removed { close_window } = outcome else {
+            return;
+        };
+        self.note_active_terminal();
+        if close_window {
             // The host saves and exits after this pass; shutting down here
             // would break a later CancelClose.
             self.ctx.send_viewport_cmd(ViewportCommand::Close);
-            return;
         }
-
-        self.active = next_active_after_close(self.active, index, self.tabs.len());
-        self.note_active_terminal();
     }
 
     /// Drop every terminal whose shell has exited, including several that
@@ -2684,16 +2884,12 @@ impl IllnessApp {
             return false;
         };
         if let Some(tab) = self.active_terminal_mut()
-            && let Some(session) = &tab.session
-            && !session.is_exited()
+            && tab
+                .session
+                .as_ref()
+                .is_some_and(|session| !session.is_exited())
         {
-            let bytes = format_paste(text, bracketed);
-            session.write(&bytes);
-            // A paste is real input to this shell, unlike a titlebar click or
-            // a Settings control.
-            tab.user_acted = true;
-            tab.last_input_at = Some(Instant::now());
-            tab.line_submitted = completes_line(&bytes);
+            write_formatted_paste(tab, text, bracketed);
         }
         true
     }
@@ -2720,8 +2916,34 @@ impl IllnessApp {
         }
     }
 
+    fn reject_search(&mut self, query: String, case_sensitive: bool, regex: bool, error: String) {
+        let repeated = self
+            .last_search
+            .as_ref()
+            .is_some_and(|last| last.invalid && last.matches(&query, case_sensitive, regex));
+        if let Some(TabEntry::Terminal(tab)) = self.tabs.get_mut(self.active) {
+            tab.view.search = Some(invalid_search_state(
+                query.clone(),
+                case_sensitive,
+                regex,
+                error.clone(),
+            ));
+        }
+        self.last_search = Some(LastSearch {
+            query,
+            case_sensitive,
+            regex,
+            active: None,
+            invalid: true,
+        });
+        self.overlays.search_index = Some((0, 0));
+        if !repeated {
+            self.overlays.set_toast(format!("Invalid regex: {error}"));
+        }
+    }
+
     fn run_search(&mut self, request: SearchRequest) {
-        let query = request.query.trim().to_string();
+        let query = request.query;
         if query.is_empty() {
             self.overlays.search_index = None;
             self.last_search = None;
@@ -2731,6 +2953,13 @@ impl IllnessApp {
             return;
         }
 
+        let search = match SearchSpec::new(&query, request.case_sensitive, request.regex) {
+            Ok(search) => search,
+            Err(error) => {
+                self.reject_search(query, request.case_sensitive, request.regex, error);
+                return;
+            }
+        };
         let Some(TabEntry::Terminal(tab)) = self.tabs.get_mut(self.active) else {
             self.overlays.search_index = Some((0, 0));
             return;
@@ -2740,11 +2969,10 @@ impl IllnessApp {
             return;
         };
         let snapshot = session.snapshot();
-        let count = count_visible_matches(&snapshot, &query, request.case_sensitive);
-        let repeated = self
-            .last_search
-            .as_ref()
-            .is_some_and(|(last, case)| last == &query && *case == request.case_sensitive);
+        let count = count_visible_matches(&snapshot, &search);
+        let repeated = self.last_search.as_ref().is_some_and(|last| {
+            !last.invalid && last.matches(&query, request.case_sensitive, request.regex)
+        });
         let current = if count == 0 {
             0
         } else {
@@ -2756,25 +2984,38 @@ impl IllnessApp {
             }
         };
 
-        tab.view.search = Some(SearchState {
-            query: query.clone(),
-            case_sensitive: request.case_sensitive,
-        });
-        self.overlays.search_index = Some((current, count));
-        self.last_search = Some((query.clone(), request.case_sensitive));
-
-        let found = session.search(&query, request.forward);
+        let after = if repeated {
+            self.last_search.as_ref().and_then(|last| {
+                search_origin(last.active.map(|hit| (hit.start, hit.end)), request.forward)
+            })
+        } else {
+            None
+        };
+        let found = session.search(&search, request.forward, after);
         if found.is_none() {
             self.overlays
                 .set_toast(format!("No matches for \"{query}\""));
         }
-        if let Some((start_row, _, _, _)) = found
-            && let Some(delta) = search_scroll_delta(start_row, snapshot.rows)
+
+        tab.view.search = Some(search_state(
+            query.clone(),
+            request.case_sensitive,
+            request.regex,
+            found,
+        ));
+        self.overlays.search_index = Some((current, count));
+        self.last_search = Some(LastSearch {
+            query: query.clone(),
+            case_sensitive: request.case_sensitive,
+            regex: request.regex,
+            active: found,
+            invalid: false,
+        });
+
+        if let Some(hit) = found
+            && let Some(after) = tab.view.reveal_search_hit(session, &snapshot, hit)
         {
-            session.scroll(delta);
-            let after = session.snapshot();
-            tab.view.scroll_target = i32::try_from(after.display_offset).unwrap_or(i32::MAX);
-            let total = count_visible_matches(&after, &query, request.case_sensitive);
+            let total = count_visible_matches(&after, &search);
             let current = if total == 0 {
                 0
             } else {
@@ -2800,6 +3041,7 @@ impl IllnessApp {
 
         let query = self.overlays.search.clone();
         let case_sensitive = self.overlays.case_sensitive;
+        let regex = self.overlays.regex;
         if query.is_empty() {
             self.overlays.search_index = None;
             self.last_search = None;
@@ -2809,6 +3051,23 @@ impl IllnessApp {
             return;
         }
 
+        if self
+            .last_search
+            .as_ref()
+            .is_some_and(|last| !last.matches(&query, case_sensitive, regex))
+        {
+            // Once the effective input changes, recreating an older string
+            // later must not resurrect its previous anchor either.
+            self.last_search = None;
+        }
+
+        let search = match SearchSpec::new(&query, case_sensitive, regex) {
+            Ok(search) => search,
+            Err(error) => {
+                self.reject_search(query, case_sensitive, regex, error);
+                return;
+            }
+        };
         let Some(TabEntry::Terminal(tab)) = self.tabs.get_mut(self.active) else {
             self.overlays.search_index = Some((0, 0));
             return;
@@ -2817,20 +3076,20 @@ impl IllnessApp {
             self.overlays.search_index = Some((0, 0));
             return;
         };
-        let count = count_visible_matches(&session.snapshot(), &query, case_sensitive);
-        let same_query =
-            tab.view.search.as_ref().is_some_and(|search| {
-                search.query == query && search.case_sensitive == case_sensitive
-            });
-        tab.view.search = Some(SearchState {
-            query,
-            case_sensitive,
-        });
+        let count = count_visible_matches(&session.snapshot(), &search);
+        let same_search = self
+            .last_search
+            .as_ref()
+            .filter(|last| !last.invalid && last.matches(&query, case_sensitive, regex));
+        let active = same_search.and_then(|last| last.active);
+        tab.view.search = Some(search_state(query, case_sensitive, regex, active));
         let current = if count == 0 {
             0
         } else {
             match self.overlays.search_index {
-                Some((current, total)) if same_query && total == count && current >= 1 => {
+                Some((current, total))
+                    if same_search.is_some() && total == count && current >= 1 =>
+                {
                     current.min(count)
                 }
                 _ => 1,
@@ -2902,6 +3161,20 @@ impl IllnessApp {
             Action::CancelCloseWindow => {
                 log::debug!("close-window cancelled");
                 self.dismiss_close_confirmation();
+            }
+            Action::ConfirmCloseTab(tab_id) => {
+                log::debug!("close-tab confirmation id={tab_id}");
+                let outcome = Self::confirm_close_tab(
+                    &mut self.tabs,
+                    &mut self.active,
+                    &mut self.overlays,
+                    tab_id,
+                );
+                self.finish_tab_close(outcome);
+            }
+            Action::CancelCloseTab(tab_id) => {
+                log::debug!("close-tab cancellation id={tab_id}");
+                Self::cancel_close_tab(&mut self.overlays, tab_id);
             }
             Action::ConfigChanged => self.reapply_config(),
             Action::ToggleMaterial => {
@@ -3158,32 +3431,25 @@ impl IllnessApp {
         }
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) -> bool {
-        // Repeats are ignored so holding a chord cannot fire it once per OS
-        // key-repeat (for example spawning or closing a tab ~30 times a second).
-        let shortcuts = ctx.input(|input| pressed_shortcuts(&input.events));
-        if shortcuts.is_empty() {
-            return false;
-        }
-
+    fn handle_shortcuts(&mut self, ctx: &egui::Context, composing: bool) -> bool {
         // Consume every matching press, repeats included: a held shortcut must
         // not fall through and reach the shell as a control key.
-        ctx.input_mut(|input| {
-            input.events.retain(|event| match event {
-                Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } => shortcut_for(*key, *modifiers).is_none(),
-                _ => true,
-            });
-        });
+        let Some(shortcuts) = ctx.input_mut(|input| {
+            take_shortcuts(&mut input.events, &self.config.keybindings, composing)
+        }) else {
+            return false;
+        };
 
+        // A consumed repeat still changes no model, but its key event was
+        // removed and the terminal/chrome must observe a consistent frame.
+        ctx.request_repaint();
         for shortcut in shortcuts {
             self.execute_shortcut(shortcut);
         }
-        true
+        // During composition, the removed chords must not block an IME Commit
+        // sharing this frame. In all other frames a consumed chord also gates
+        // its associated text from the terminal.
+        !composing
     }
 
     fn execute_shortcut(&mut self, shortcut: Shortcut) {
@@ -3348,9 +3614,12 @@ impl IllnessApp {
         self.window_focused = focused;
         // The IME candidate window is anchored at the hovered cell, so a gated
         // grid hover must repaint while a preedit is open.
+        let was_composing = self.ime_preedit;
         let preedit_open =
-            ctx.input(|input| ime_preedit_active(self.ime_preedit, &input.events, focused));
+            ctx.input(|input| ime_preedit_active(was_composing, &input.events, focused));
         self.ime_preedit = preedit_open;
+        let ime_chords_blocked =
+            ctx.input(|input| ime_shortcuts_blocked(was_composing, &input.events));
         self.update_window_title(&ctx);
 
         let tab_infos = self.tab_infos();
@@ -3396,7 +3665,7 @@ impl IllnessApp {
         route_clipboard_to_text_fields(&ctx);
         let mut shortcut_used = false;
         if shortcuts_gate(&ctx, overlay_open, settings_active) {
-            shortcut_used = self.handle_shortcuts(&ctx);
+            shortcut_used = self.handle_shortcuts(&ctx, ime_chords_blocked);
             self.handle_zoom_wheel(&ctx);
         }
 
@@ -3429,21 +3698,9 @@ impl IllnessApp {
             });
             if let Some(events) = events {
                 let modifiers = ctx.input(|input| input.modifiers);
-                // Read modes from the live session so this frame's DECCKM /
-                // bracketed-paste transition already applies to this frame's keys.
-                let modes = session.term_modes();
-                if let Some(bytes) = tab.view.encode_input(
-                    &events,
-                    modifiers,
-                    modes,
-                    self.config.shift_enter_newline,
-                ) {
-                    session.write(&bytes);
-                    // Only bytes actually delivered to this shell count as use.
-                    tab.user_acted = true;
-                    tab.last_input_at = Some(Instant::now());
-                    tab.line_submitted = completes_line(&bytes);
-                }
+                // The shared action reads modes from the live session so this
+                // frame's DECCKM / bracketed-paste transition applies already.
+                write_encoded_input(tab, &events, modifiers, self.config.shift_enter_newline);
             }
         }
 
@@ -3510,64 +3767,26 @@ impl IllnessApp {
                 };
                 grid_recovery = tab.recovery;
 
-                if let Some(session) = &tab.session {
-                    let response = tab.view.show(
-                        ui,
-                        session,
+                if let Some(frame) = draw_active_terminal_grid(
+                    ui,
+                    tab,
+                    TerminalGridStyle {
                         theme,
                         config,
                         tokens,
-                        atlas,
-                        gpu_text,
-                        surface_material,
-                    );
-                    terminal_rect = Some(response.response.rect);
-                    primary_grid_click |=
-                        response.response.clicked_by(egui::PointerButton::Primary);
-                    // Only a plain grid is pointer-inert. The scrollbar strip
-                    // at the right edge highlights on hover, and the resize
-                    // zones change the cursor icon, so both stay out. The
-                    // padding gutter and the cells themselves are inert.
-                    let rect = response.response.rect;
-                    // The scrollbar strip only highlights while a bar exists,
-                    // and the bar only exists with scrollback. An empty
-                    // history keeps the whole right band inert, so a plain
-                    // shell does not repaint at pointer rate over it. The
-                    // view caches this from its last snapshot; asking the
-                    // session would build a second full snapshot per frame.
-                    let has_history = tab.view.has_scrollback();
-                    let band = scrollbar_hover_band(config.padding, has_history);
-                    grid_inert = Some(inert_grid(rect, band, ui.ctx().content_rect()));
-                    // Only a real bar has a hover to dedupe. The recorded band
-                    // is the exact strip the inert region leaves out.
-                    grid_scrollbar = has_history.then(|| scrollbar_band_rect(rect, band));
-                    grid_geometry = Some(GridGeometry {
-                        rect,
-                        padding: config.padding,
-                        metrics: atlas.metrics(),
-                        cells: (response.cols, response.rows),
-                    });
-                    grid_motion = tab.view.wants_motion();
-                    // A hover motion report is input bytes, but not a user
-                    // action: it must not hide the startup recovery card.
-                    if counts_as_user_action(response.input_sent, session.is_exited()) {
-                        tab.user_acted = true;
-                        tab.last_input_at = Some(Instant::now());
-                        // Mouse reports and wheel bytes never submit a line.
-                        tab.line_submitted = false;
-                    }
-                    terminal_actions = response.actions;
-                    // A reporting child owns the click. Shift is the paste
-                    // override, and egui still delivers the release to the
-                    // grid so no report is lost either way.
-                    if response.response.secondary_clicked()
-                        && right_click_pastes(
-                            tab.view.mouse_reporting(),
-                            ui.input(|input| input.modifiers.shift),
-                        )
-                    {
-                        right_click_paste = true;
-                    }
+                        material: surface_material,
+                    },
+                    atlas,
+                    gpu_text,
+                ) {
+                    terminal_rect = Some(frame.response.response.rect);
+                    primary_grid_click |= frame.primary_click;
+                    grid_inert = Some(frame.inert);
+                    grid_scrollbar = frame.scrollbar;
+                    grid_geometry = Some(frame.geometry);
+                    grid_motion = frame.motion;
+                    terminal_actions = frame.response.actions;
+                    right_click_paste |= frame.right_click_paste;
                 } else {
                     // Pending spawns and failed spawns have no grid yet. Keep a
                     // material-aware surface (translucent under Mica/Acrylic)
@@ -3709,6 +3928,7 @@ impl IllnessApp {
         if self.save_debounce.take_due(now, pointer_released) {
             self.persist();
         }
+        self.process_config_reload();
 
         self.drain_backdrop_warm();
 
@@ -4009,6 +4229,110 @@ impl GridGeometry {
     }
 }
 
+/// Shared style inputs for one real terminal render. The material is the
+/// window's effective material, which may differ from the configuration after
+/// host fallback.
+#[derive(Clone, Copy)]
+struct TerminalGridStyle<'a> {
+    theme: &'a Theme,
+    config: &'a Config,
+    tokens: &'a Tokens,
+    material: Material,
+}
+
+/// Everything `ui` consumes after the active terminal has painted. The complete
+/// `TerminalResponse` stays intact so extraction cannot discard native actions.
+struct TerminalGridFrame {
+    response: TerminalResponse,
+    inert: InertRegion,
+    scrollbar: Option<Rect>,
+    geometry: GridGeometry,
+    motion: bool,
+    primary_click: bool,
+    right_click_paste: bool,
+}
+
+/// Paint a real terminal tab and capture the same geometry and actions as the
+/// application shell. This is the one shared rendering path used by app and
+/// native-accessibility integration tests.
+fn draw_active_terminal_grid(
+    ui: &mut egui::Ui,
+    tab: &mut Tab,
+    style: TerminalGridStyle<'_>,
+    atlas: &mut GlyphAtlas,
+    gpu_text: Option<&Arc<GpuText>>,
+) -> Option<TerminalGridFrame> {
+    let session = tab.session.as_ref()?;
+    let TerminalGridStyle {
+        theme,
+        config,
+        tokens,
+        material: surface_material,
+    } = style;
+    // A native request carries terminal/TextRun IDs, not a Session identity.
+    // Scope those IDs to the stable tab without changing geometry or layout.
+    ui.push_id(tab.id, |ui| {
+        let response = tab.view.show(
+            ui,
+            session,
+            theme,
+            config,
+            tokens,
+            atlas,
+            gpu_text,
+            surface_material,
+        );
+        let primary_click = response.response.clicked_by(egui::PointerButton::Primary);
+        // Only a plain grid is pointer-inert. The scrollbar strip at the right edge
+        // highlights on hover, and the resize zones change the cursor icon, so both
+        // stay out. The padding gutter and the cells themselves are inert.
+        let rect = response.response.rect;
+        // The scrollbar strip only highlights while a bar exists, and the bar only
+        // exists with scrollback. An empty history keeps the whole right band
+        // inert, so a plain shell does not repaint at pointer rate over it. The
+        // view caches this from its last snapshot; asking the session would build
+        // a second full snapshot per frame.
+        let has_history = tab.view.has_scrollback();
+        let band = scrollbar_hover_band(config.padding, has_history);
+        let inert = inert_grid(rect, band, ui.ctx().content_rect());
+        // Only a real bar has a hover to dedupe. The recorded band is the exact
+        // strip the inert region leaves out.
+        let scrollbar = has_history.then(|| scrollbar_band_rect(rect, band));
+        let geometry = GridGeometry {
+            rect,
+            padding: config.padding,
+            metrics: atlas.metrics(),
+            cells: (response.cols, response.rows),
+        };
+        let motion = tab.view.wants_motion();
+        // A hover motion report is input bytes, but not a user action: it must not
+        // hide the startup recovery card.
+        if counts_as_user_action(response.input_sent, session.is_exited()) {
+            tab.user_acted = true;
+            tab.last_input_at = Some(Instant::now());
+            // Mouse reports and wheel bytes never submit a line.
+            tab.line_submitted = false;
+        }
+        // A reporting child owns the click. Shift is the paste override, and egui
+        // still delivers the release to the grid so no report is lost either way.
+        let right_click_paste = response.response.secondary_clicked()
+            && right_click_pastes(
+                tab.view.mouse_reporting(),
+                ui.input(|input| input.modifiers.shift),
+            );
+        Some(TerminalGridFrame {
+            response,
+            inert,
+            scrollbar,
+            geometry,
+            motion,
+            primary_click,
+            right_click_paste,
+        })
+    })
+    .inner
+}
+
 /// The part of a painted terminal area whose pixels do not depend on the
 /// pointer: the area left of the scrollbar strip, minus the window resize zones
 /// whose hover changes the cursor icon.
@@ -4275,6 +4599,19 @@ fn counts_as_user_action(input_sent: bool, exited: bool) -> bool {
     input_sent && !exited
 }
 
+/// Whether this frame belongs to an IME composition for shortcut purposes.
+/// A Commit closes the visual preedit, but it must still suppress a matching
+/// chord action in that same frame; the chord events are removed separately.
+fn ime_shortcuts_blocked(was_composing: bool, events: &[Event]) -> bool {
+    was_composing
+        || events.iter().any(|event| {
+            matches!(
+                event,
+                Event::Ime(egui::ImeEvent::Preedit { text, .. }) if !text.is_empty()
+            ) || matches!(event, Event::Ime(egui::ImeEvent::Commit(_)))
+        })
+}
+
 /// Fold this pass's IME events into the preedit flag.
 ///
 /// A non-empty preedit opens composition; an empty preedit, a commit, or a
@@ -4307,6 +4644,49 @@ fn placeholder_fill(tokens: &Tokens, material: Material) -> Color32 {
     } else {
         Color32::from_rgba_unmultiplied(tokens.bg.r(), tokens.bg.g(), tokens.bg.b(), alpha)
     }
+}
+
+/// One pre-paint semantic input action: encode first, hand the generated bytes
+/// to Session, then reconcile the view to live. Preedit, pointer bookkeeping,
+/// shortcuts and any other event producing no bytes cannot reach this path.
+fn write_encoded_input(
+    tab: &mut Tab,
+    events: &[Event],
+    modifiers: Modifiers,
+    shift_enter_newline: bool,
+) -> bool {
+    let Some(session) = tab.session.as_ref() else {
+        return false;
+    };
+    let Some(bytes) =
+        tab.view
+            .encode_input(events, modifiers, session.term_modes(), shift_enter_newline)
+    else {
+        return false;
+    };
+    write_terminal_bytes(tab, &bytes)
+}
+
+/// Hand real, already encoded bytes to the live terminal, then reconcile its
+/// view. The formatters remain independent; no synthetic bytes are generated.
+fn write_terminal_bytes(tab: &mut Tab, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let Some(session) = tab.session.as_ref() else {
+        return false;
+    };
+    session.write(bytes);
+    tab.view.input_written(session);
+    tab.user_acted = true;
+    tab.last_input_at = Some(Instant::now());
+    tab.line_submitted = completes_line(bytes);
+    true
+}
+
+fn write_formatted_paste(tab: &mut Tab, text: &str, bracketed: bool) -> bool {
+    let bytes = format_paste(text, bracketed);
+    write_terminal_bytes(tab, &bytes)
 }
 
 /// Input events that belong to a terminal session. Pointer/titlebar/window
@@ -4695,6 +5075,91 @@ fn ensure_default_profile(config: &mut Config) {
         .unwrap_or_default();
 }
 
+/// Apply the same detected-profile merge and default-profile repair to each
+/// external load, whether its snapshot came from a notification or a retry.
+fn normalize_external_config(config: &mut Config) {
+    let mut detected = detect_profiles();
+    #[cfg(target_os = "windows")]
+    detected.extend(platform::wsl_profiles());
+    config.profiles = merge_profiles(
+        std::mem::take(&mut config.profiles),
+        detected,
+        &config.hidden_profiles,
+    );
+    ensure_default_profile(config);
+}
+
+/// Load one selected path; `Config::load_from` intentionally supplies defaults
+/// and recovery handling only for the file actually selected.
+fn load_startup_config(path: &Path) -> Config {
+    Config::load_from(path)
+}
+
+fn save_config_to_path(config: &Config, path: &Path) -> anyhow::Result<()> {
+    config.save_to(path)
+}
+
+/// Reload exactly the selected file. Removal, malformed input and read errors
+/// return control to `config_changed`, which retains all live Settings values.
+fn load_external_config(path: &Path) -> anyhow::Result<Config> {
+    Config::try_load_from(path)
+}
+
+fn is_own_config_save(file_exists: bool, loaded: &Config, last_saved: Option<&Config>) -> bool {
+    file_exists && last_saved.is_some_and(|saved| saved == loaded)
+}
+
+/// Persist a valid local edit unless a real external edit is still deferred.
+/// The caller updates its last-saved snapshot only after this returns true.
+fn persist_current_config(
+    config: &Config,
+    path: &Path,
+    pending_reload: Option<&PendingConfigReload>,
+) -> anyhow::Result<bool> {
+    if pending_reload.is_some() {
+        // The external writer won the race. Do not let a stale in-memory
+        // debounce replace its file before the shared reload path sees it.
+        log::debug!("deferring to an external config change; skipping local save");
+        return Ok(false);
+    }
+    // An empty name only exists while its text field is being edited. Keep
+    // the last valid file rather than persisting an invalid profile.
+    if config.has_empty_profile_name() {
+        log::debug!("skipping config save while a profile name is empty");
+        return Ok(false);
+    }
+    save_config_to_path(config, path)?;
+    Ok(true)
+}
+
+/// Read one real watcher notification. A matching own-save snapshot is not an
+/// external reload and must not block Settings' next local save. Other valid
+/// snapshots are cached once; read or parse failures retry after deferral ends.
+fn prepare_config_reload(
+    path: PathBuf,
+    last_saved: Option<&Config>,
+) -> Option<PendingConfigReload> {
+    let mut config = match load_external_config(&path) {
+        Ok(config) => config,
+        Err(_) => return Some(PendingConfigReload { path, config: None }),
+    };
+    if is_own_config_save(path.exists(), &config, last_saved) {
+        return None;
+    }
+    normalize_external_config(&mut config);
+    if is_own_config_save(path.exists(), &config, last_saved) {
+        return None;
+    }
+    Some(PendingConfigReload {
+        path,
+        config: Some(config),
+    })
+}
+
+fn config_reload_blocked(settings_active: bool, save_pending: bool) -> bool {
+    settings_active || save_pending
+}
+
 fn cell_pixel(value: u32) -> u16 {
     u16::try_from(value.clamp(1, u32::from(u16::MAX))).unwrap_or(u16::MAX)
 }
@@ -5058,78 +5523,45 @@ fn cycle_search(current: usize, total: usize, forward: bool) -> usize {
     }
 }
 
-/// Lines to scroll so a match returned in viewport coordinates becomes
-/// visible. Positive scrolls into history, negative toward newer output.
-fn search_scroll_delta(row: i32, rows: usize) -> Option<i32> {
-    if rows == 0 {
-        return None;
-    }
-    if row < 0 {
-        Some(row.saturating_neg())
-    } else if row >= i32::try_from(rows).unwrap_or(i32::MAX) {
-        let last = i32::try_from(rows.saturating_sub(1)).unwrap_or(i32::MAX);
-        Some(last.saturating_sub(row))
-    } else {
-        None
-    }
+/// Forward navigation resumes at the previous hit's exclusive end; reverse
+/// navigation resumes at its start. Kept generic so the direction contract can
+/// be tested without manufacturing private terminal reflow generations.
+fn search_origin<T>(hit: Option<(T, T)>, forward: bool) -> Option<T> {
+    hit.map(|(start, end)| if forward { end } else { start })
 }
 
-fn count_substring(haystack: &str, needle: &str, case_sensitive: bool) -> usize {
-    let haystack: Vec<char> = haystack.chars().collect();
-    let needle: Vec<char> = needle.chars().collect();
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return 0;
-    }
-
-    let mut count = 0;
-    let mut index = 0;
-    while index + needle.len() <= haystack.len() {
-        let matched = needle.iter().enumerate().all(|(offset, wanted)| {
-            let got = haystack[index + offset];
-            if case_sensitive {
-                got == *wanted
-            } else {
-                got.eq_ignore_ascii_case(wanted)
-            }
-        });
-        if matched {
-            count += 1;
-            index += needle.len();
-        } else {
-            index += 1;
-        }
-    }
-    count
-}
-
-/// Non-overlapping match count across every visible row, mirroring the
-/// highlight semantics in `terminal::paint_search`.
-fn count_visible_matches(
-    snapshot: &illness_term::Snapshot,
-    query: &str,
+fn search_state(
+    query: String,
     case_sensitive: bool,
-) -> usize {
-    if query.is_empty() || snapshot.cols == 0 {
-        return 0;
+    regex: bool,
+    active: Option<SearchHit>,
+) -> SearchState {
+    SearchState {
+        query,
+        case_sensitive,
+        regex,
+        active,
+        ..SearchState::default()
     }
-    snapshot
-        .cells
-        .chunks(snapshot.cols)
-        .take(snapshot.rows)
-        .map(|cells| {
-            let row: String = cells
-                .iter()
-                .map(|cell| {
-                    if cell.flags.contains(CellFlags::WIDE_CHAR_SPACER) {
-                        ' '
-                    } else {
-                        cell.ch
-                    }
-                })
-                .collect();
-            count_substring(&row, query, case_sensitive)
-        })
-        .sum()
+}
+
+fn invalid_search_state(
+    query: String,
+    case_sensitive: bool,
+    regex: bool,
+    error: String,
+) -> SearchState {
+    SearchState {
+        query,
+        case_sensitive,
+        regex,
+        error: Some(error),
+        ..SearchState::default()
+    }
+}
+
+fn count_visible_matches(snapshot: &illness_term::Snapshot, search: &SearchSpec) -> usize {
+    find_visible_matches(snapshot, search).len()
 }
 
 fn zoom_size(size: f32, delta: f32) -> f32 {
@@ -5684,72 +6116,200 @@ enum Shortcut {
     Paste,
 }
 
-/// Shortcuts to execute for this frame's events.
-///
-/// Key repeats are skipped so holding a chord performs its action once. The
-/// repeat events are still consumed by `handle_shortcuts` and never reach the
-/// shell as text or control keys.
-fn pressed_shortcuts(events: &[Event]) -> Vec<Shortcut> {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Key {
-                key,
-                pressed: true,
-                repeat: false,
-                modifiers,
-                ..
-            } => shortcut_for(*key, *modifiers),
-            _ => None,
-        })
-        .collect()
+/// Remove matching key presses and return the initial, non-repeat actions.
+/// Repeats and composition-time chords are consumed without executing, so they
+/// cannot reach the terminal as control letters. `None` means no chord matched.
+fn take_shortcuts(
+    events: &mut Vec<Event>,
+    bindings: &std::collections::BTreeMap<String, String>,
+    composing: bool,
+) -> Option<Vec<Shortcut>> {
+    let mut consumed = false;
+    let mut actions = Vec::new();
+    events.retain(|event| {
+        let Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        let Some(shortcut) = shortcut_for(*key, *modifiers, bindings) else {
+            return true;
+        };
+        consumed = true;
+        if !repeat && !composing {
+            actions.push(shortcut);
+        }
+        false
+    });
+    consumed.then_some(actions)
 }
 
-/// Map a key press to an app shortcut. Exact modifier matching keeps Ctrl+Shift
-/// shortcuts from being swallowed by their Ctrl-only relatives.
-///
-/// Plain Ctrl+C is intentionally absent: the terminal owns it (interrupt), so it
-/// must always reach the shell even when a mouse selection is lingering.
-///
-/// `Ctrl+Insert` and `Shift+Insert` are the legacy Windows console aliases for
-/// copy and paste. `Shift+Insert` carries no Ctrl, so it is handled before the
-/// Ctrl requirement below.
-fn shortcut_for(key: Key, modifiers: Modifiers) -> Option<Shortcut> {
+fn shortcut_action(action_id: &str) -> Option<Shortcut> {
+    match action_id {
+        "new-tab" => Some(Shortcut::NewTab),
+        "close-tab" => Some(Shortcut::CloseTab),
+        "next-tab" => Some(Shortcut::NextTab),
+        "prev-tab" => Some(Shortcut::PrevTab),
+        "select-tab-1" => Some(Shortcut::SelectTab(0)),
+        "select-tab-2" => Some(Shortcut::SelectTab(1)),
+        "select-tab-3" => Some(Shortcut::SelectTab(2)),
+        "select-tab-4" => Some(Shortcut::SelectTab(3)),
+        "select-tab-5" => Some(Shortcut::SelectTab(4)),
+        "select-tab-6" => Some(Shortcut::SelectTab(5)),
+        "select-tab-7" => Some(Shortcut::SelectTab(6)),
+        "select-tab-8" => Some(Shortcut::SelectTab(7)),
+        "select-tab-9" => Some(Shortcut::SelectTab(8)),
+        "palette" => Some(Shortcut::Palette),
+        "search" => Some(Shortcut::Search),
+        "settings" => Some(Shortcut::Settings),
+        "zoom-in" => Some(Shortcut::ZoomIn),
+        "zoom-out" => Some(Shortcut::ZoomOut),
+        "zoom-reset" => Some(Shortcut::ZoomReset),
+        "copy" => Some(Shortcut::Copy),
+        "paste" => Some(Shortcut::Paste),
+        _ => None,
+    }
+}
+
+/// Canonical name shared with `illness_core::parse_chord`.
+fn shortcut_key_name(key: Key) -> Option<&'static str> {
+    match key {
+        Key::ArrowUp => Some("up"),
+        Key::ArrowDown => Some("down"),
+        Key::ArrowLeft => Some("left"),
+        Key::ArrowRight => Some("right"),
+        Key::Enter => Some("enter"),
+        Key::Escape => Some("escape"),
+        Key::Tab => Some("tab"),
+        Key::Space => Some("space"),
+        Key::Backspace => Some("backspace"),
+        Key::Insert => Some("insert"),
+        Key::Delete => Some("delete"),
+        Key::Home => Some("home"),
+        Key::End => Some("end"),
+        Key::PageUp => Some("page-up"),
+        Key::PageDown => Some("page-down"),
+        Key::Comma => Some(","),
+        Key::Minus => Some("-"),
+        Key::Equals => Some("="),
+        Key::Plus => Some("plus"),
+        Key::Period => Some("."),
+        Key::Semicolon => Some(";"),
+        Key::Slash => Some("/"),
+        Key::Backslash => Some("\\"),
+        Key::Quote => Some("'"),
+        Key::Backtick => Some("`"),
+        Key::OpenBracket => Some("["),
+        Key::CloseBracket => Some("]"),
+        Key::Num0 => Some("0"),
+        Key::Num1 => Some("1"),
+        Key::Num2 => Some("2"),
+        Key::Num3 => Some("3"),
+        Key::Num4 => Some("4"),
+        Key::Num5 => Some("5"),
+        Key::Num6 => Some("6"),
+        Key::Num7 => Some("7"),
+        Key::Num8 => Some("8"),
+        Key::Num9 => Some("9"),
+        Key::A => Some("a"),
+        Key::B => Some("b"),
+        Key::C => Some("c"),
+        Key::D => Some("d"),
+        Key::E => Some("e"),
+        Key::F => Some("f"),
+        Key::G => Some("g"),
+        Key::H => Some("h"),
+        Key::I => Some("i"),
+        Key::J => Some("j"),
+        Key::K => Some("k"),
+        Key::L => Some("l"),
+        Key::M => Some("m"),
+        Key::N => Some("n"),
+        Key::O => Some("o"),
+        Key::P => Some("p"),
+        Key::Q => Some("q"),
+        Key::R => Some("r"),
+        Key::S => Some("s"),
+        Key::T => Some("t"),
+        Key::U => Some("u"),
+        Key::V => Some("v"),
+        Key::W => Some("w"),
+        Key::X => Some("x"),
+        Key::Y => Some("y"),
+        Key::Z => Some("z"),
+        Key::F1 => Some("f1"),
+        Key::F2 => Some("f2"),
+        Key::F3 => Some("f3"),
+        Key::F4 => Some("f4"),
+        Key::F5 => Some("f5"),
+        Key::F6 => Some("f6"),
+        Key::F7 => Some("f7"),
+        Key::F8 => Some("f8"),
+        Key::F9 => Some("f9"),
+        Key::F10 => Some("f10"),
+        Key::F11 => Some("f11"),
+        Key::F12 => Some("f12"),
+        Key::F13 => Some("f13"),
+        Key::F14 => Some("f14"),
+        Key::F15 => Some("f15"),
+        Key::F16 => Some("f16"),
+        Key::F17 => Some("f17"),
+        Key::F18 => Some("f18"),
+        Key::F19 => Some("f19"),
+        Key::F20 => Some("f20"),
+        Key::F21 => Some("f21"),
+        Key::F22 => Some("f22"),
+        Key::F23 => Some("f23"),
+        Key::F24 => Some("f24"),
+        _ => None,
+    }
+}
+
+/// Resolve a chord through Config's stable action ids. Modifier sets are exact.
+/// Legacy console aliases and Ctrl+Shift+Plus remain separate from custom maps.
+fn shortcut_for(
+    key: Key,
+    modifiers: Modifiers,
+    bindings: &std::collections::BTreeMap<String, String>,
+) -> Option<Shortcut> {
+    let ctrl = modifiers.ctrl || modifiers.command;
     if key == Key::Insert && modifiers.shift_only() {
         return Some(Shortcut::Paste);
     }
-
-    let ctrl = modifiers.ctrl || modifiers.command;
-    if !ctrl || modifiers.alt {
-        return None;
+    if key == Key::Insert && ctrl && !modifiers.alt && !modifiers.shift {
+        return Some(Shortcut::Copy);
     }
-    let shift = modifiers.shift;
-
-    match key {
-        Key::T if shift => Some(Shortcut::NewTab),
-        Key::W if shift => Some(Shortcut::CloseTab),
-        Key::P if shift => Some(Shortcut::Palette),
-        Key::F if shift => Some(Shortcut::Search),
-        Key::C if shift => Some(Shortcut::Copy),
-        Key::V if shift => Some(Shortcut::Paste),
-        Key::Insert if !shift => Some(Shortcut::Copy),
-        Key::Tab if shift => Some(Shortcut::PrevTab),
-        Key::Tab => Some(Shortcut::NextTab),
-        Key::Comma if !shift => Some(Shortcut::Settings),
-        Key::Equals | Key::Plus => Some(Shortcut::ZoomIn),
-        Key::Minus => Some(Shortcut::ZoomOut),
-        Key::Num0 if !shift => Some(Shortcut::ZoomReset),
-        Key::Num1 if !shift => Some(Shortcut::SelectTab(0)),
-        Key::Num2 if !shift => Some(Shortcut::SelectTab(1)),
-        Key::Num3 if !shift => Some(Shortcut::SelectTab(2)),
-        Key::Num4 if !shift => Some(Shortcut::SelectTab(3)),
-        Key::Num5 if !shift => Some(Shortcut::SelectTab(4)),
-        Key::Num6 if !shift => Some(Shortcut::SelectTab(5)),
-        Key::Num7 if !shift => Some(Shortcut::SelectTab(6)),
-        Key::Num8 if !shift => Some(Shortcut::SelectTab(7)),
-        Key::Num9 if !shift => Some(Shortcut::SelectTab(8)),
-        _ => None,
+    if key == Key::Plus && ctrl && !modifiers.alt && modifiers.shift {
+        return Some(Shortcut::ZoomIn);
     }
+
+    let mut chord = String::new();
+    if ctrl {
+        chord.push_str("ctrl+");
+    }
+    if modifiers.alt {
+        chord.push_str("alt+");
+    }
+    if modifiers.shift {
+        chord.push_str("shift+");
+    }
+    chord.push_str(shortcut_key_name(key)?);
+
+    // Catalog order makes conflicting user chords deterministic and avoids
+    // executing two actions for one key press.
+    illness_core::binding_actions()
+        .iter()
+        .find(|action| {
+            bindings
+                .get(action.id())
+                .is_some_and(|bound| *bound == chord)
+        })
+        .and_then(|action| shortcut_action(action.id()))
 }
 
 #[cfg(test)]
@@ -5850,6 +6410,290 @@ mod tests {
             vec![4242, 5151],
             "an exited shell is still terminated; a skipped one would orphan"
         );
+    }
+
+    fn live_tab(id: u64) -> TabEntry {
+        let mut tab = Tab::pending(id, &Profile::default(), None);
+        tab.session = Some(Session::without_pty(20, 5, Some(4242)));
+        TabEntry::Terminal(Box::new(tab))
+    }
+
+    #[test]
+    fn live_tab_close_requests_confirmation_without_removing_the_session() {
+        let mut tabs = vec![live_tab(41)];
+        let mut active = 0;
+        let mut overlays = OverlayState::default();
+
+        let outcome = IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0);
+
+        assert_eq!(tabs.len(), 1, "the first close request removed a live tab");
+        let TabEntry::Terminal(tab) = &tabs[0] else {
+            panic!("the live terminal tab was replaced");
+        };
+        assert_eq!(tab.id, 41);
+        assert!(
+            tab.session
+                .as_ref()
+                .is_some_and(|session| !session.is_exited()),
+            "the pending confirmation lost its live session"
+        );
+        assert_eq!(active, 0);
+        assert_eq!(overlays.kind, OverlayKind::ConfirmCloseTab(41));
+        assert_eq!(
+            outcome,
+            TabCloseOutcome::Unchanged,
+            "the last live terminal must not emit a window-close transition"
+        );
+    }
+
+    fn exited_tab(id: u64) -> TabEntry {
+        let mut tab = Tab::pending(id, &Profile::default(), None);
+        let session = Session::without_pty(20, 5, Some(4242));
+        session.mark_exited();
+        tab.session = Some(session);
+        TabEntry::Terminal(Box::new(tab))
+    }
+
+    fn terminal_ids(tabs: &[TabEntry]) -> Vec<u64> {
+        tabs.iter()
+            .filter_map(|entry| match entry {
+                TabEntry::Terminal(tab) => Some(tab.id),
+                TabEntry::Settings => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn exited_tab_close_remains_immediate() {
+        let mut tabs = vec![exited_tab(9)];
+        let mut active = 0;
+        let mut overlays = OverlayState::default();
+
+        let outcome = IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0);
+
+        assert_eq!(outcome, TabCloseOutcome::Removed { close_window: true });
+        assert!(tabs.is_empty());
+        assert_eq!(overlays.kind, OverlayKind::None);
+    }
+
+    #[test]
+    fn unattached_tab_close_remains_immediate() {
+        let mut tabs = vec![TabEntry::Terminal(Box::new(Tab::pending(
+            10,
+            &Profile::default(),
+            None,
+        )))];
+        let mut active = 0;
+        let mut overlays = OverlayState::default();
+
+        let outcome = IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0);
+
+        assert_eq!(outcome, TabCloseOutcome::Removed { close_window: true });
+        assert!(tabs.is_empty());
+        assert_eq!(overlays.kind, OverlayKind::None);
+    }
+
+    #[test]
+    fn confirmed_tab_close_targets_stable_id_after_reorder() {
+        let mut tabs = vec![live_tab(11), live_tab(22), TabEntry::Settings];
+        let mut active = 1;
+        let mut overlays = OverlayState::default();
+        assert_eq!(
+            IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 1),
+            TabCloseOutcome::Unchanged
+        );
+        assert_eq!(overlays.kind, OverlayKind::ConfirmCloseTab(22));
+
+        tabs.swap(0, 1);
+        active = 1;
+        let outcome = IllnessApp::confirm_close_tab(&mut tabs, &mut active, &mut overlays, 22);
+
+        assert_eq!(
+            outcome,
+            TabCloseOutcome::Removed {
+                close_window: false
+            }
+        );
+        assert_eq!(terminal_ids(&tabs), vec![11]);
+        assert!(matches!(tabs.last(), Some(TabEntry::Settings)));
+        assert_eq!(active, 0, "closing before the active tab shifts it left");
+        assert_eq!(overlays.kind, OverlayKind::None);
+    }
+
+    #[test]
+    fn last_live_tab_closes_window_only_after_confirmation() {
+        let mut tabs = vec![live_tab(41)];
+        let mut active = 0;
+        let mut overlays = OverlayState::default();
+        assert_eq!(
+            IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0),
+            TabCloseOutcome::Unchanged
+        );
+        assert_eq!(tabs.len(), 1);
+
+        let outcome = IllnessApp::confirm_close_tab(&mut tabs, &mut active, &mut overlays, 41);
+
+        assert_eq!(outcome, TabCloseOutcome::Removed { close_window: true });
+        assert!(tabs.is_empty());
+        assert_eq!(active, 0);
+        assert_eq!(overlays.kind, OverlayKind::None);
+    }
+
+    #[test]
+    fn cancelled_tab_close_preserves_the_same_live_session() {
+        let mut tabs = vec![live_tab(11), live_tab(22)];
+        let mut active = 0;
+        let mut overlays = OverlayState::default();
+        IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0);
+        let session = match &tabs[0] {
+            TabEntry::Terminal(tab) => tab.session.as_ref().expect("live fixture session"),
+            TabEntry::Settings => unreachable!(),
+        };
+        let session_identity: *const Session = session;
+
+        assert!(IllnessApp::cancel_close_tab(&mut overlays, 11));
+
+        assert_eq!(terminal_ids(&tabs), vec![11, 22]);
+        let TabEntry::Terminal(tab) = &tabs[0] else {
+            unreachable!()
+        };
+        let preserved = tab.session.as_ref().expect("cancelled session");
+        assert!(std::ptr::eq(preserved, session_identity));
+        assert!(!preserved.is_exited());
+        assert_eq!(active, 0);
+        assert_eq!(overlays.kind, OverlayKind::None);
+    }
+
+    #[test]
+    fn accesskit_tab_confirmation_commits_after_card_closes() {
+        use egui::accesskit::{Action as NativeAction, ActionRequest, Role, TreeId};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        fonts::install(&ctx);
+        let tokens = Tokens::default();
+        let mut config = Config::default();
+        let mut overlays = OverlayState {
+            kind: OverlayKind::ConfirmCloseTab(11),
+            ..Default::default()
+        };
+        let mut draw = |events: Vec<egui::Event>| {
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0))),
+                    events,
+                    ..Default::default()
+                },
+                |_| {
+                    actions =
+                        overlays::show(&ctx, &mut overlays, &tokens, &mut config, &[], &[], 2);
+                },
+            );
+            let native_update = output.platform_output.accesskit_update.take();
+            output.drop_without_applying_deltas();
+            (actions, native_update)
+        };
+
+        let _ = draw(Vec::new());
+        let (_, initial_update) = draw(Vec::new());
+        let target_node = initial_update
+            .and_then(|update| {
+                update.nodes.into_iter().find_map(|(id, node)| {
+                    (node.role() == Role::Button && node.label() == Some("Close Tab")).then_some(id)
+                })
+            })
+            .expect("real native Close Tab node");
+        let (actions, _) = draw(vec![egui::Event::AccessKitActionRequest(ActionRequest {
+            action: NativeAction::Click,
+            target_tree: TreeId::ROOT,
+            target_node,
+            data: None,
+        })]);
+        drop(draw);
+
+        let tab_id = match actions.as_slice() {
+            [Action::ConfirmCloseTab(id)] => *id,
+            other => panic!("unexpected native close actions: {other:?}"),
+        };
+        assert_eq!(overlays.kind, OverlayKind::ConfirmCloseTab(tab_id));
+        let mut tabs = vec![live_tab(11), live_tab(22)];
+        let mut active = 0;
+        let other_session = match &tabs[1] {
+            TabEntry::Terminal(tab) => {
+                tab.session.as_ref().expect("other live session") as *const Session
+            }
+            TabEntry::Settings => unreachable!(),
+        };
+
+        let outcome = IllnessApp::confirm_close_tab(&mut tabs, &mut active, &mut overlays, tab_id);
+
+        assert_eq!(
+            outcome,
+            TabCloseOutcome::Removed {
+                close_window: false
+            }
+        );
+        assert_eq!(terminal_ids(&tabs), vec![22]);
+        assert_eq!(active, 0);
+        let TabEntry::Terminal(other) = &tabs[0] else {
+            unreachable!()
+        };
+        let preserved = other.session.as_ref().expect("preserved live session");
+        assert!(std::ptr::eq(preserved, other_session));
+        assert!(!preserved.is_exited());
+    }
+
+    #[test]
+    fn duplicate_tab_close_actions_cannot_affect_a_newer_pending_tab() {
+        let mut tabs = vec![live_tab(11), live_tab(22)];
+        let mut active = 0;
+        let mut overlays = OverlayState::default();
+        IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0);
+        assert_eq!(
+            IllnessApp::confirm_close_tab(&mut tabs, &mut active, &mut overlays, 11),
+            TabCloseOutcome::Removed {
+                close_window: false
+            }
+        );
+        IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0);
+        assert_eq!(overlays.kind, OverlayKind::ConfirmCloseTab(22));
+
+        assert_eq!(
+            IllnessApp::confirm_close_tab(&mut tabs, &mut active, &mut overlays, 11),
+            TabCloseOutcome::Unchanged
+        );
+        assert!(!IllnessApp::cancel_close_tab(&mut overlays, 11));
+
+        assert_eq!(terminal_ids(&tabs), vec![22]);
+        assert_eq!(overlays.kind, OverlayKind::ConfirmCloseTab(22));
+        let TabEntry::Terminal(tab) = &tabs[0] else {
+            unreachable!()
+        };
+        assert!(!tab.session.as_ref().expect("newer session").is_exited());
+    }
+
+    #[test]
+    fn tab_close_requests_and_actions_preserve_window_confirmation() {
+        let mut tabs = vec![live_tab(11), live_tab(22)];
+        let mut active = 0;
+        let mut overlays = OverlayState {
+            kind: OverlayKind::ConfirmClose,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0),
+            TabCloseOutcome::Unchanged
+        );
+        assert_eq!(
+            IllnessApp::confirm_close_tab(&mut tabs, &mut active, &mut overlays, 11),
+            TabCloseOutcome::Unchanged
+        );
+        assert!(!IllnessApp::cancel_close_tab(&mut overlays, 11));
+
+        assert_eq!(terminal_ids(&tabs), vec![11, 22]);
+        assert_eq!(overlays.kind, OverlayKind::ConfirmClose);
     }
 
     #[test]
@@ -5986,6 +6830,144 @@ mod tests {
     }
 
     #[test]
+    fn reload_success_and_error() {
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "illness-app-reload-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("create isolated config directory");
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "font_size = 21.0\n").expect("write valid config");
+        let config = load_external_config(&path).expect("reload valid external config");
+        assert_eq!(config.font_size, 21.0);
+
+        std::fs::write(&path, "font_size = [\n").expect("write malformed config");
+        assert!(load_external_config(&path).is_err());
+        assert_eq!(
+            config.font_size, 21.0,
+            "the live value remains owned by the caller"
+        );
+
+        std::fs::remove_file(&path).expect("remove external config");
+        assert!(
+            load_external_config(&path).is_err(),
+            "removal is an unavailable external file, not permission to reset live Settings"
+        );
+        assert_eq!(
+            config.font_size, 21.0,
+            "removal leaves live values untouched"
+        );
+        let defaults = Config::default();
+        assert!(config_reload_blocked(true, false));
+        assert!(config_reload_blocked(false, true));
+        assert!(!config_reload_blocked(false, false));
+
+        let edited = Config {
+            font_size: 23.0,
+            ..config.clone()
+        };
+        assert!(
+            is_own_config_save(true, &config, Some(&config)),
+            "a delayed notification for our bytes must not erase newer live edits"
+        );
+        assert!(!is_own_config_save(true, &edited, Some(&config)));
+        assert!(
+            !is_own_config_save(false, &defaults, Some(&defaults)),
+            "removal is external even when defaults equal the last saved values"
+        );
+        assert_ne!(edited, config);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn own_save_notification_allows_next_edit_without_weakening_external_guard() {
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "illness-repeat-settings-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("nested").join("settings-repeat.toml");
+        let mut first = Config {
+            theme: "Light".to_owned(),
+            ..Config::default()
+        };
+        normalize_external_config(&mut first);
+        save_config_to_path(&first, &path).expect("save the first real Settings edit");
+        let mut second = first.clone();
+        second.theme = "Nord".to_owned();
+
+        let notification = prepare_config_reload(path.clone(), Some(&first));
+        assert!(
+            persist_current_config(&second, &path, notification.as_ref())
+                .expect("the repeat-edit save should not return a write error"),
+            "an own-save notification must not block the next Settings edit"
+        );
+        assert_eq!(
+            load_external_config(&path)
+                .expect("read the persisted second edit")
+                .theme,
+            "Nord"
+        );
+
+        let external = Config {
+            font_size: 21.0,
+            ..second.clone()
+        };
+        save_config_to_path(&external, &path).expect("write a real external edit");
+        let external_notification = prepare_config_reload(path.clone(), Some(&second));
+        let mut newer_local = second;
+        newer_local.font_size = 26.0;
+        assert!(
+            !persist_current_config(&newer_local, &path, external_notification.as_ref())
+                .expect("a deferred external edit is not a write error"),
+            "a genuinely external update must still prevent a stale local overwrite"
+        );
+        assert_eq!(
+            load_external_config(&path)
+                .expect("the deferred external contents remain on disk")
+                .font_size,
+            21.0
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selected_config_path_is_used_for_real_loading_and_saving() {
+        static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "illness-selected-config-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        let path = dir.join("nested").join("custom.toml");
+        let mut config = Config {
+            font_size: 22.0,
+            ..Config::default()
+        };
+        save_config_to_path(&config, &path).expect("save the selected real path");
+        assert_eq!(load_startup_config(&path).font_size, 22.0);
+
+        config.font_size = 26.0;
+        save_config_to_path(&config, &path).expect("shutdown-style save to selected path");
+        assert_eq!(
+            Config::try_load_from(&path)
+                .expect("written readback")
+                .font_size,
+            26.0
+        );
+        assert!(
+            save_config_to_path(&config, &dir).is_err(),
+            "a real destination error must keep the shutdown save result false"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn save_debounce_waits_or_flushes_on_pointer_release() {
         let mut debounce = SaveDebounce::default();
         assert!(!debounce.take_due(1.0, false));
@@ -6009,75 +6991,202 @@ mod tests {
 
     #[test]
     fn shortcut_table_matches_the_spec() {
-        assert_eq!(shortcut_for(Key::T, ctrl_shift()), Some(Shortcut::NewTab));
-        assert_eq!(shortcut_for(Key::W, ctrl_shift()), Some(Shortcut::CloseTab));
-        assert_eq!(shortcut_for(Key::Tab, ctrl()), Some(Shortcut::NextTab));
+        let bindings = &Config::default().keybindings;
         assert_eq!(
-            shortcut_for(Key::Tab, ctrl_shift()),
+            shortcut_for(Key::T, ctrl_shift(), bindings),
+            Some(Shortcut::NewTab)
+        );
+        assert_eq!(
+            shortcut_for(Key::W, ctrl_shift(), bindings),
+            Some(Shortcut::CloseTab)
+        );
+        assert_eq!(
+            shortcut_for(Key::Tab, ctrl(), bindings),
+            Some(Shortcut::NextTab)
+        );
+        assert_eq!(
+            shortcut_for(Key::Tab, ctrl_shift(), bindings),
             Some(Shortcut::PrevTab)
         );
         assert_eq!(
-            shortcut_for(Key::Num1, ctrl()),
+            shortcut_for(Key::Num1, ctrl(), bindings),
             Some(Shortcut::SelectTab(0))
         );
         assert_eq!(
-            shortcut_for(Key::Num9, ctrl()),
+            shortcut_for(Key::Num9, ctrl(), bindings),
             Some(Shortcut::SelectTab(8))
         );
-        assert_eq!(shortcut_for(Key::P, ctrl_shift()), Some(Shortcut::Palette));
-        assert_eq!(shortcut_for(Key::F, ctrl_shift()), Some(Shortcut::Search));
-        assert_eq!(shortcut_for(Key::Comma, ctrl()), Some(Shortcut::Settings));
-        assert_eq!(shortcut_for(Key::Equals, ctrl()), Some(Shortcut::ZoomIn));
         assert_eq!(
-            shortcut_for(Key::Plus, ctrl_shift()),
+            shortcut_for(Key::P, ctrl_shift(), bindings),
+            Some(Shortcut::Palette)
+        );
+        assert_eq!(
+            shortcut_for(Key::F, ctrl_shift(), bindings),
+            Some(Shortcut::Search)
+        );
+        assert_eq!(
+            shortcut_for(Key::Comma, ctrl(), bindings),
+            Some(Shortcut::Settings)
+        );
+        assert_eq!(
+            shortcut_for(Key::Equals, ctrl(), bindings),
             Some(Shortcut::ZoomIn)
         );
-        assert_eq!(shortcut_for(Key::Minus, ctrl()), Some(Shortcut::ZoomOut));
-        assert_eq!(shortcut_for(Key::Num0, ctrl()), Some(Shortcut::ZoomReset));
-        assert_eq!(shortcut_for(Key::C, ctrl_shift()), Some(Shortcut::Copy));
-        assert_eq!(shortcut_for(Key::V, ctrl_shift()), Some(Shortcut::Paste));
-        // Legacy Windows console aliases: Ctrl+Insert copies, Shift+Insert
-        // pastes, and Shift+Insert needs no Ctrl.
-        assert_eq!(shortcut_for(Key::Insert, ctrl()), Some(Shortcut::Copy));
-        assert_eq!(shortcut_for(Key::Insert, shift()), Some(Shortcut::Paste));
-        assert_eq!(shortcut_for(Key::Insert, Modifiers::default()), None);
-        assert_eq!(shortcut_for(Key::Insert, ctrl_shift()), None);
+        assert_eq!(
+            shortcut_for(Key::Plus, ctrl_shift(), bindings),
+            Some(Shortcut::ZoomIn)
+        );
+        assert_eq!(
+            shortcut_for(Key::Minus, ctrl(), bindings),
+            Some(Shortcut::ZoomOut)
+        );
+        assert_eq!(
+            shortcut_for(Key::Num0, ctrl(), bindings),
+            Some(Shortcut::ZoomReset)
+        );
+        assert_eq!(
+            shortcut_for(Key::C, ctrl_shift(), bindings),
+            Some(Shortcut::Copy)
+        );
+        assert_eq!(
+            shortcut_for(Key::V, ctrl_shift(), bindings),
+            Some(Shortcut::Paste)
+        );
+        // Legacy Windows console aliases remain independent of custom chords.
+        assert_eq!(
+            shortcut_for(Key::Insert, ctrl(), bindings),
+            Some(Shortcut::Copy)
+        );
+        assert_eq!(
+            shortcut_for(Key::Insert, shift(), bindings),
+            Some(Shortcut::Paste)
+        );
+        assert_eq!(
+            shortcut_for(Key::Insert, Modifiers::default(), bindings),
+            None
+        );
+        assert_eq!(shortcut_for(Key::Insert, ctrl_shift(), bindings), None);
     }
 
     #[test]
     fn ctrl_c_always_reaches_the_shell() {
+        let bindings = &Config::default().keybindings;
         // Even with a lingering mouse selection, Ctrl+C is the terminal's
         // interrupt, not a copy. Ctrl+Shift+C remains the copy chord.
-        assert_eq!(shortcut_for(Key::C, ctrl()), None);
-        assert_eq!(shortcut_for(Key::C, ctrl_shift()), Some(Shortcut::Copy));
-        assert_eq!(shortcut_for(Key::T, ctrl()), None);
+        assert_eq!(shortcut_for(Key::C, ctrl(), bindings), None);
+        assert_eq!(
+            shortcut_for(Key::C, ctrl_shift(), bindings),
+            Some(Shortcut::Copy)
+        );
+        assert_eq!(shortcut_for(Key::T, ctrl(), bindings), None);
         assert_eq!(
             shortcut_for(
                 Key::T,
                 Modifiers {
                     alt: true,
                     ..ctrl_shift()
-                }
+                },
+                bindings
             ),
             None
         );
     }
 
     #[test]
-    fn held_shortcuts_execute_once() {
-        let key = |repeat| Event::Key {
-            key: Key::T,
+    fn held_shortcut_consumed() {
+        let bindings = &Config::default().keybindings;
+        let copy = |repeat| Event::Key {
+            key: Key::C,
             physical_key: None,
             pressed: true,
             repeat,
             modifiers: ctrl_shift(),
         };
-        let events = [key(false), key(true)];
-
+        let mut events = vec![copy(false), copy(true), copy(true)];
         assert_eq!(
-            pressed_shortcuts(&events),
-            vec![Shortcut::NewTab],
-            "only the initial press executes; the repeat is ignored"
+            take_shortcuts(&mut events, bindings, false),
+            Some(vec![Shortcut::Copy]),
+            "only the initial press copies"
+        );
+        assert!(events.is_empty(), "repeats cannot encode 0x03");
+
+        let mut repeats = vec![copy(true)];
+        assert_eq!(
+            take_shortcuts(&mut repeats, bindings, false),
+            Some(Vec::new())
+        );
+        assert!(
+            repeats.is_empty(),
+            "a held chord is consumed without an action"
+        );
+
+        let mut ordinary = vec![Event::Text("abc".to_string())];
+        assert_eq!(take_shortcuts(&mut ordinary, bindings, false), None);
+        assert_eq!(ordinary, vec![Event::Text("abc".to_string())]);
+    }
+
+    #[test]
+    fn custom_binding() {
+        let mut config = Config::default();
+        config
+            .keybindings
+            .insert("new-tab".to_string(), "ctrl+alt+t".to_string());
+        config
+            .keybindings
+            .insert("palette".to_string(), "ctrl+wat".to_string());
+        // Exact stable ids, not map iteration order, resolve a conflict.
+        config
+            .keybindings
+            .insert("copy".to_string(), "ctrl+alt+x".to_string());
+        config
+            .keybindings
+            .insert("close-tab".to_string(), "ctrl+alt+x".to_string());
+        let bindings = &config.keybindings;
+        let ctrl_alt = Modifiers {
+            alt: true,
+            ..ctrl()
+        };
+        assert_eq!(
+            shortcut_for(Key::T, ctrl_alt, bindings),
+            Some(Shortcut::NewTab)
+        );
+        assert_eq!(shortcut_for(Key::T, ctrl_shift(), bindings), None);
+        assert_eq!(
+            shortcut_for(
+                Key::T,
+                Modifiers {
+                    shift: true,
+                    ..ctrl_alt
+                },
+                bindings
+            ),
+            None
+        );
+        assert_eq!(
+            shortcut_for(Key::X, ctrl_alt, bindings),
+            Some(Shortcut::CloseTab)
+        );
+        assert_eq!(
+            shortcut_for(Key::V, ctrl_shift(), bindings),
+            Some(Shortcut::Paste),
+            "one invalid chord leaves every other action usable"
+        );
+
+        let key = |repeat| Event::Key {
+            key: Key::T,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: ctrl_alt,
+        };
+        let mut events = vec![key(true), key(true)];
+        assert_eq!(
+            take_shortcuts(&mut events, bindings, false),
+            Some(Vec::new())
+        );
+        assert!(
+            events.is_empty(),
+            "custom Ctrl+T repeats cannot encode 0x14"
         );
     }
 
@@ -6128,14 +7237,6 @@ mod tests {
     }
 
     #[test]
-    fn count_substring_is_non_overlapping() {
-        assert_eq!(count_substring("aaaa", "aa", true), 2);
-        assert_eq!(count_substring("AbcABC", "abc", false), 2);
-        assert_eq!(count_substring("AbcABC", "abc", true), 0);
-        assert_eq!(count_substring("anything", "", false), 0);
-    }
-
-    #[test]
     fn count_visible_matches_reads_rows() {
         let mut snapshot = illness_term::Snapshot::empty(4, 2);
         for (index, ch) in ['a', 'b', 'a', 'b', 'a', 'a', 'a', 'b']
@@ -6144,8 +7245,10 @@ mod tests {
         {
             snapshot.cells[index].ch = ch;
         }
-        assert_eq!(count_visible_matches(&snapshot, "ab", false), 3);
-        assert_eq!(count_visible_matches(&snapshot, "aa", false), 1);
+        let ab = SearchSpec::new("ab", false, false).expect("literal search");
+        let aa = SearchSpec::new("aa", false, false).expect("literal search");
+        assert_eq!(count_visible_matches(&snapshot, &ab), 3);
+        assert_eq!(count_visible_matches(&snapshot, &aa), 1);
     }
 
     #[test]
@@ -7113,21 +8216,167 @@ mod tests {
     }
 
     #[test]
+    fn search_navigation() {
+        let previous = LastSearch {
+            query: "Alpha".to_string(),
+            case_sensitive: false,
+            regex: true,
+            active: None,
+            invalid: false,
+        };
+        assert!(previous.matches("Alpha", false, true));
+        assert!(!previous.matches("Alpha", true, true));
+        assert!(!previous.matches("Alpha", false, false));
+        assert!(!previous.matches("Beta", false, true));
+        assert_eq!(search_origin(Some((3, 9)), true), Some(9));
+        assert_eq!(search_origin(Some((3, 9)), false), Some(3));
+        assert_eq!(search_origin::<usize>(None, true), None);
+    }
+
+    #[test]
+    fn search_state_preserves_regex_and_clears_invalid_matches() {
+        let request = SearchRequest {
+            query: "a.c".to_string(),
+            forward: true,
+            case_sensitive: true,
+            regex: true,
+        };
+        let state = search_state(
+            request.query.clone(),
+            request.case_sensitive,
+            request.regex,
+            None,
+        );
+        assert_eq!(state.query, request.query);
+        assert!(state.case_sensitive);
+        assert!(
+            state.regex,
+            "regex must reach terminal paint, not only navigation"
+        );
+        assert_eq!(state.active, None);
+        assert!(state.matches.is_empty());
+        assert_eq!(state.error, None);
+
+        let error = SearchSpec::new("[", request.case_sensitive, request.regex)
+            .expect_err("invalid regular expression");
+        let invalid = invalid_search_state(
+            "[".to_string(),
+            request.case_sensitive,
+            request.regex,
+            error.clone(),
+        );
+        assert!(invalid.regex);
+        assert_eq!(invalid.error, Some(error));
+        assert!(
+            invalid.matches.is_empty(),
+            "invalid regex cannot retain old highlights"
+        );
+        assert_eq!(
+            invalid.active, None,
+            "invalid regex cannot retain a navigation origin"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn search_navigation_uses_real_anchors_and_public_reveal() {
+        let session = Session::spawn(
+            SpawnSpec {
+                program: "powershell.exe".to_string(),
+                args: vec![
+                    "-NoLogo".to_string(),
+                    "-NoProfile".to_string(),
+                    "-NonInteractive".to_string(),
+                    "-Command".to_string(),
+                    "'alpha','beta alpha','third','fourth','fifth','sixth' | ForEach-Object { [Console]::WriteLine($_) }".to_string(),
+                ],
+                ..SpawnSpec::default()
+            },
+            GridSize::new(20, 3),
+            (8, 16),
+            Arc::new(|| {}),
+        ).expect("spawn real search terminal");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut drained = false;
+        while Instant::now() < deadline {
+            match session.events().recv_timeout(Duration::from_millis(100)) {
+                Ok(SessionEvent::Exit) => {
+                    drained = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        if !drained {
+            session.shutdown();
+            panic!("real terminal did not drain its output before the deadline");
+        }
+
+        let spec = SearchSpec::new("alpha", true, false).expect("literal search");
+        let first = session.search(&spec, true, None).expect("first real hit");
+        let second = session
+            .search(&spec, true, Some(first.end))
+            .expect("exclusive-end origin");
+        assert!(second.start.line > first.start.line);
+        assert_eq!(
+            session.search(&spec, false, Some(second.start)),
+            Some(first)
+        );
+        let before = session.snapshot();
+        assert!(
+            before.history_size > 0,
+            "fixture must have history to reveal"
+        );
+
+        let mut view = TerminalView::default();
+        let after = view
+            .reveal_search_hit(&session, &before, first)
+            .expect("the first hit was offscreen before reveal");
+        let visible_top = i32::try_from(after.history_size).expect("history fits i32")
+            - i32::try_from(after.display_offset).expect("display offset fits i32");
+        assert!(first.start.line >= visible_top);
+        assert!(first.start.line < visible_top + i32::try_from(after.rows).expect("rows fit i32"));
+        assert_eq!(
+            view.scroll_target,
+            i32::try_from(after.display_offset).unwrap_or(i32::MAX)
+        );
+
+        session.resize(GridSize::new(12, 3), (8, 16));
+        assert_eq!(
+            session.search(&spec, true, Some(first.end)),
+            session.search(&spec, true, None),
+            "reflow invalidates app-owned origins through the real Session contract"
+        );
+        session.shutdown();
+    }
+
+    #[test]
+    fn invalid_regex_keeps_the_live_query() {
+        let query = "[".to_string();
+        let error = SearchSpec::new(&query, false, true)
+            .expect_err("an invalid regex must not be compiled literally");
+        let mut overlays = OverlayState::default();
+        overlays.search.clone_from(&query);
+        overlays.regex = true;
+        overlays.set_toast(format!("Invalid regex: {error}"));
+        assert_eq!(overlays.search, query);
+        assert!(
+            overlays
+                .toast
+                .as_deref()
+                .is_some_and(|toast| toast.contains("Invalid regex"))
+        );
+    }
+
+    #[test]
     fn search_counter_wraps_in_both_directions() {
         assert_eq!(cycle_search(1, 3, true), 2);
         assert_eq!(cycle_search(3, 3, true), 1);
         assert_eq!(cycle_search(1, 3, false), 3);
         assert_eq!(cycle_search(2, 3, false), 1);
         assert_eq!(cycle_search(1, 0, true), 0);
-    }
-
-    #[test]
-    fn search_scrolls_toward_offscreen_matches() {
-        assert_eq!(search_scroll_delta(2, 10), None);
-        assert_eq!(search_scroll_delta(-5, 10), Some(5));
-        assert_eq!(search_scroll_delta(12, 10), Some(-3));
-        assert_eq!(search_scroll_delta(10, 10), Some(-1));
-        assert_eq!(search_scroll_delta(0, 0), None);
     }
 
     #[test]
@@ -7858,6 +9107,266 @@ mod tests {
         )))];
         assert!(terminal_tab_mut(&mut tabs, 4).is_some());
         assert!(terminal_tab_mut(&mut tabs, 5).is_none());
+    }
+
+    #[test]
+    fn stale_native_text_selection_cannot_mutate_another_tab() {
+        use egui::accesskit::{
+            Action, ActionData, ActionRequest, Role, TextPosition, TextSelection, TreeId,
+        };
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        fonts::install(&ctx);
+        let config = Config::default();
+        let theme = Theme::by_name(&config.theme);
+        let tokens = tokens_for(theme, ctx.pixels_per_point());
+        let mut atlas = GlyphAtlas::new(
+            &ctx,
+            fonts::CASCADIA_MONO,
+            config.font_size,
+            ctx.pixels_per_point(),
+        );
+        atlas.set_line_height(config.line_height);
+        let make_tab = |id, text: &str| {
+            let mut tab = Tab::pending(id, &Profile::default(), None);
+            let session = Session::without_pty(40, 8, None);
+            session.feed_for_test(text.as_bytes());
+            tab.session = Some(session);
+            Box::new(tab)
+        };
+        let mut tabs = [make_tab(41, "A界 alpha"), make_tab(42, "B-local terminal")];
+
+        // Select the real tab entering the unchanged production draw. No ID is
+        // guessed: both the terminal target and UTF-8 TextRun come from egui's
+        // published native tree, and the same A request is replayed after a
+        // selected-tab switch.
+        let mut draw = |active: usize, events| {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 540.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::no_frame().show(ctx, |ui| {
+                        let _ = draw_active_terminal_grid(
+                            ui,
+                            &mut tabs[active],
+                            TerminalGridStyle {
+                                theme,
+                                config: &config,
+                                tokens: &tokens,
+                                material: config.material,
+                            },
+                            &mut atlas,
+                            None,
+                        );
+                    });
+                },
+            );
+            let selected = tabs[active]
+                .session
+                .as_ref()
+                .and_then(Session::selection_to_string);
+            (output, selected)
+        };
+
+        let (mut first, _) = draw(0, Vec::new());
+        let update = first
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("the real terminal publishes an enabled native tree");
+        first.textures_delta.clear();
+        let terminal_id = update
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Terminal)
+            .map(|(id, _)| *id)
+            .expect("real Terminal node");
+        let text_run_id = update
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == Role::TextRun
+                    && node
+                        .value()
+                        .is_some_and(|text| text.starts_with("A界 alpha"))
+            })
+            .map(|(id, _)| *id)
+            .expect("real nonempty UTF-8 terminal TextRun");
+        let request = ActionRequest {
+            action: Action::SetTextSelection,
+            target_tree: TreeId::ROOT,
+            target_node: terminal_id,
+            data: Some(ActionData::SetTextSelection(TextSelection {
+                anchor: TextPosition {
+                    node: text_run_id,
+                    character_index: 0,
+                },
+                focus: TextPosition {
+                    node: text_run_id,
+                    character_index: 4,
+                },
+            })),
+        };
+
+        let (mut accepted, a_selection) =
+            draw(0, vec![Event::AccessKitActionRequest(request.clone())]);
+        accepted.platform_output.accesskit_update.take();
+        accepted.textures_delta.clear();
+        assert_eq!(
+            a_selection.as_deref(),
+            Some("A界 a"),
+            "tab A accepts its own genuine native scalar-indexed selection",
+        );
+
+        let (mut replayed, b_selection) = draw(1, vec![Event::AccessKitActionRequest(request)]);
+        replayed.platform_output.accesskit_update.take();
+        replayed.textures_delta.clear();
+        assert_eq!(
+            b_selection, None,
+            "tab A's stale native request must not select text in newly active tab B",
+        );
+    }
+
+    #[test]
+    fn encoded_input_returns_to_live_but_preedit_and_mouse_do_not() {
+        for events in [
+            vec![Event::Text("x".to_string())],
+            vec![Event::Ime(egui::ImeEvent::Commit("你".to_string()))],
+            vec![Event::Paste("exit\r".to_string())],
+        ] {
+            let session = Session::without_pty(20, 5, None);
+            session.selection_set_viewport(
+                illness_term::SelectionType::Simple,
+                (0, 0),
+                illness_term::Side::Left,
+                (3, 0),
+                illness_term::Side::Left,
+                0,
+            );
+            assert!(
+                !session.snapshot().selection.is_empty(),
+                "selection fixture must be real"
+            );
+            let mut tab = Tab::pending(7, &Profile::default(), None);
+            tab.session = Some(session);
+            tab.view.scroll_target = 7;
+
+            assert!(write_encoded_input(
+                &mut tab,
+                &events,
+                Modifiers::default(),
+                true,
+            ));
+            assert!(
+                tab.session
+                    .as_ref()
+                    .expect("live session")
+                    .snapshot()
+                    .selection
+                    .is_empty(),
+                "input clears a real selection"
+            );
+            assert_eq!(tab.view.scroll_target, 0, "actual bytes snap to live once");
+            assert!(tab.user_acted);
+        }
+
+        let preedit = Event::Ime(egui::ImeEvent::Preedit {
+            text: "ni".to_string(),
+            active_range_chars: None,
+        });
+        let mouse = Event::PointerButton {
+            pos: Pos2::ZERO,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::default(),
+        };
+        for event in [preedit, mouse] {
+            let session = Session::without_pty(20, 5, None);
+            session.selection_set_viewport(
+                illness_term::SelectionType::Simple,
+                (0, 0),
+                illness_term::Side::Left,
+                (3, 0),
+                illness_term::Side::Left,
+                0,
+            );
+            let mut tab = Tab::pending(7, &Profile::default(), None);
+            tab.session = Some(session);
+            tab.view.scroll_target = 7;
+            assert!(!write_encoded_input(
+                &mut tab,
+                &[event],
+                Modifiers::default(),
+                true,
+            ));
+            assert_eq!(tab.view.scroll_target, 7);
+            assert!(!tab.user_acted);
+            assert!(
+                !tab.session
+                    .as_ref()
+                    .expect("live session")
+                    .snapshot()
+                    .selection
+                    .is_empty(),
+                "bookkeeping preserves selection"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_pastes_return_live_and_shortcut_repeat_stays_consumed() {
+        let mut ordinary = Tab::pending(11, &Profile::default(), None);
+        ordinary.session = Some(Session::without_pty(20, 5, None));
+        ordinary.view.scroll_target = 9;
+        assert!(write_formatted_paste(&mut ordinary, "ordinary", false));
+        assert_eq!(ordinary.view.scroll_target, 0);
+        assert!(ordinary.user_acted);
+
+        let bindings = &Config::default().keybindings;
+        let key = |repeat| Event::Key {
+            key: Key::V,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: ctrl_shift(),
+        };
+        let mut events = vec![key(false), key(true)];
+        let shortcuts = take_shortcuts(&mut events, bindings, false)
+            .expect("terminal Ctrl+Shift+V is an application shortcut");
+        assert_eq!(shortcuts, vec![Shortcut::Paste]);
+        assert!(events.is_empty(), "repeat must never become another paste");
+
+        let mut shortcut = Tab::pending(12, &Profile::default(), None);
+        shortcut.session = Some(Session::without_pty(20, 5, None));
+        shortcut.view.scroll_target = 8;
+        for action in shortcuts {
+            match action {
+                Shortcut::Paste => {
+                    assert!(write_formatted_paste(
+                        &mut shortcut,
+                        "shortcut paste",
+                        false,
+                    ));
+                }
+                other => panic!("unexpected shortcut: {other:?}"),
+            }
+        }
+        assert_eq!(
+            shortcut.view.scroll_target, 0,
+            "shortcut paste snaps exactly once"
+        );
+        assert!(shortcut.user_acted);
+
+        shortcut.view.scroll_target = 8;
+        assert!(!write_formatted_paste(&mut shortcut, "", false));
+        assert_eq!(
+            shortcut.view.scroll_target, 8,
+            "empty writes do not snap the viewport"
+        );
     }
 
     #[test]
@@ -8627,6 +10136,37 @@ mod tests {
         assert!(!recorded_motion(true, false));
         assert!(!recorded_motion(false, true));
         assert!(!recorded_motion(false, false));
+    }
+
+    #[test]
+    fn ime_shortcut_gate() {
+        let chord = |repeat| Event::Key {
+            key: Key::C,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: ctrl_shift(),
+        };
+        let commit = Event::Ime(egui::ImeEvent::Commit("你".to_string()));
+        assert!(ime_shortcuts_blocked(false, std::slice::from_ref(&commit)));
+        assert!(ime_shortcuts_blocked(true, &[]));
+        assert!(!ime_shortcuts_blocked(
+            false,
+            &[Event::Text("ordinary".to_string())]
+        ));
+
+        let bindings = &Config::default().keybindings;
+        let mut events = vec![chord(false), chord(true), commit.clone()];
+        assert_eq!(
+            take_shortcuts(&mut events, bindings, true),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            events,
+            vec![commit],
+            "both chord presses are removed, not the Commit"
+        );
+        assert!(terminal_input_allowed(false, false, false, false));
     }
 
     #[test]

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -5,6 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::keybindings::{default_keybindings, deserialize_keybindings};
 use crate::profiles::Profile;
 use crate::theme::Theme;
 
@@ -64,6 +66,13 @@ pub struct Config {
     pub padding: f32,
     pub default_profile: String,
     pub copy_on_select: bool,
+    /// Configured primary chords, keyed by stable application action ID.
+    /// Legacy Ctrl+Insert/Shift+Insert aliases stay separate in input handling.
+    #[serde(
+        default = "default_keybindings",
+        deserialize_with = "deserialize_keybindings"
+    )]
+    pub keybindings: BTreeMap<String, String>,
     /// Shift+Enter sends ESC + CR so TUIs insert a newline instead of
     /// submitting. `false` sends a plain CR, exactly like Enter. Missing in
     /// older configs means enabled.
@@ -103,6 +112,7 @@ impl Default for Config {
             padding: 8.0,
             default_profile: String::new(),
             copy_on_select: false,
+            keybindings: default_keybindings(),
             shift_enter_newline: true,
             inherit_cwd: true,
             profiles: Vec::new(),
@@ -121,6 +131,18 @@ impl Config {
     /// defaults.
     pub fn load() -> Self {
         Self::load_from(&Self::path())
+    }
+
+    /// Load an external edit without replacing failures with defaults.
+    ///
+    /// The caller retains its live configuration when this returns an error.
+    /// Unlike startup loading, this never creates a recovery backup.
+    pub fn try_load_from(path: &Path) -> Result<Self> {
+        let contents = std::fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        let config = toml::from_str::<Self>(&contents)
+            .with_context(|| format!("failed to parse {}", path.display()))?;
+        Ok(config.sanitized().deduplicated())
     }
 
     /// Load from an explicit path. Useful for tests and portable installs.
@@ -754,5 +776,156 @@ mod tests {
         }
         .sanitized();
         assert_eq!(named.font_family, "CaskaydiaCove Nerd Font");
+    }
+
+    fn expected_default_bindings() -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from(
+            [
+                ("new-tab", "ctrl+shift+t"),
+                ("close-tab", "ctrl+shift+w"),
+                ("next-tab", "ctrl+tab"),
+                ("prev-tab", "ctrl+shift+tab"),
+                ("select-tab-1", "ctrl+1"),
+                ("select-tab-2", "ctrl+2"),
+                ("select-tab-3", "ctrl+3"),
+                ("select-tab-4", "ctrl+4"),
+                ("select-tab-5", "ctrl+5"),
+                ("select-tab-6", "ctrl+6"),
+                ("select-tab-7", "ctrl+7"),
+                ("select-tab-8", "ctrl+8"),
+                ("select-tab-9", "ctrl+9"),
+                ("palette", "ctrl+shift+p"),
+                ("search", "ctrl+shift+f"),
+                ("settings", "ctrl+,"),
+                ("zoom-in", "ctrl+="),
+                ("zoom-out", "ctrl+-"),
+                ("zoom-reset", "ctrl+0"),
+                ("copy", "ctrl+shift+c"),
+                ("paste", "ctrl+shift+v"),
+            ]
+            .map(|(action, chord)| (action.to_string(), chord.to_string())),
+        )
+    }
+
+    #[test]
+    fn default_bindings_unchanged() {
+        assert_eq!(Config::default().keybindings, expected_default_bindings());
+
+        let parsed: Config = toml::from_str("theme = \"Nord\"\n").expect("older config");
+        assert_eq!(
+            parsed.keybindings,
+            expected_default_bindings(),
+            "omitting the table must preserve every existing shortcut"
+        );
+    }
+
+    #[test]
+    fn unknown_action_preserves_valid_entries() {
+        let parsed: Config = toml::from_str(
+            r#"
+[keybindings]
+copy = "Ctrl+Alt+C"
+new-tab = "alt+right"
+paste = "ctrl+wat"
+unknown-action = "ctrl+u"
+"#,
+        )
+        .expect("valid entries survive unknown actions and chords");
+
+        assert_eq!(
+            parsed.keybindings.get("copy").map(String::as_str),
+            Some("ctrl+alt+c")
+        );
+        assert_eq!(
+            parsed.keybindings.get("new-tab").map(String::as_str),
+            Some("alt+right")
+        );
+        assert_eq!(
+            parsed.keybindings.get("paste").map(String::as_str),
+            Some("ctrl+shift+v")
+        );
+        assert!(!parsed.keybindings.contains_key("unknown-action"));
+        assert_eq!(parsed.keybindings.len(), 21);
+    }
+
+    #[test]
+    fn invalid_binding_values_are_isolated() {
+        let parsed: Config = toml::from_str(
+            r#"
+theme = "Nord"
+
+[keybindings]
+copy = "Ctrl+Alt+C"
+paste = 17
+close-tab = false
+new-tab = [ "ctrl", "t" ]
+"#,
+        )
+        .expect("one malformed entry must not reject the whole config");
+
+        assert_eq!(parsed.theme, "Nord");
+        assert_eq!(
+            parsed.keybindings.get("copy").map(String::as_str),
+            Some("ctrl+alt+c")
+        );
+        assert_eq!(
+            parsed.keybindings.get("paste").map(String::as_str),
+            Some("ctrl+shift+v")
+        );
+        assert_eq!(
+            parsed.keybindings.get("close-tab").map(String::as_str),
+            Some("ctrl+shift+w")
+        );
+        assert_eq!(
+            parsed.keybindings.get("new-tab").map(String::as_str),
+            Some("ctrl+shift+t")
+        );
+    }
+
+    #[test]
+    fn external_config_errors_are_returned_without_resetting_live_values() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        std::fs::write(&path, "font_size = 18.0\n").expect("write valid config");
+        let live = Config::try_load_from(&path).expect("load valid external edit");
+        assert_eq!(live.font_size, 18.0);
+
+        std::fs::write(&path, "font_size = [\n").expect("write malformed external edit");
+        assert!(Config::try_load_from(&path).is_err());
+        assert_eq!(live.font_size, 18.0);
+        assert!(
+            !path.with_extension("toml.bak").exists(),
+            "reload errors must not create startup recovery backups"
+        );
+
+        std::fs::remove_file(&path).expect("remove external config");
+        assert!(
+            Config::try_load_from(&path).is_err(),
+            "a removed file is a failed reload, not permission to reset live values"
+        );
+        assert_eq!(live.font_size, 18.0);
+        assert_eq!(
+            Config::load_from(&path),
+            Config::default(),
+            "initial startup fallback remains unchanged"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn profile_args_roundtrip() {
+        let dir = temp_dir();
+        let path = dir.join("config.toml");
+        let mut profile = sample_profile("PowerShell");
+        profile.args = vec!["-NoLogo".to_string(), "argument with spaces".to_string()];
+        let config = Config {
+            profiles: vec![profile],
+            ..Config::default()
+        };
+        config.save_to(&path).expect("save profile arguments");
+
+        let loaded = Config::try_load_from(&path).expect("reload profile arguments");
+        assert_eq!(loaded.profiles[0].args, ["-NoLogo", "argument with spaces"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

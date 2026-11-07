@@ -19,16 +19,16 @@ use illness_term::snapshot::CellFlags;
 
 use crate::design::{self, Tokens};
 use crate::glyph::{GlyphAtlas, SoftGlyph};
-use crate::terminal::{
-    SearchState, cell_colors, dim, find_matches, glyph_style, row_text, selection_ranges,
-};
+use crate::terminal::{SearchState, cell_colors, dim, glyph_style, selection_ranges};
 
 /// Refuse allocations that would exceed common GPU texture limits; the
 /// caller falls back to the mesh path.
 const MAX_SURFACE_DIMENSION: f32 = 8_192.0;
 const MAX_SURFACE_PIXELS: usize = 36_000_000;
-/// Alpha used for search highlights, matching the mesh path.
-const SEARCH_ALPHA: u8 = 96;
+/// Alpha used for search highlights, matching every render path.
+pub(crate) const SEARCH_ALPHA: u8 = 96;
+/// Stronger accent for the active hit without introducing another theme token.
+pub(crate) const ACTIVE_SEARCH_ALPHA: u8 = 160;
 
 /// Everything needed to render or fingerprint one terminal surface.
 #[derive(Clone, Copy)]
@@ -135,7 +135,6 @@ pub fn render_surface(
         );
         paint_search(
             &mut surface,
-            snapshot,
             spec,
             origin_x,
             origin_y,
@@ -277,8 +276,8 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
         match spec.search {
             Some(search) => {
                 true.hash(&mut hasher);
-                search.query.hash(&mut hasher);
-                search.case_sensitive.hash(&mut hasher);
+                search.matches.hash(&mut hasher);
+                search.active_span.hash(&mut hasher);
             }
             None => false.hash(&mut hasher),
         }
@@ -368,8 +367,8 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
 ///
 /// The overlay key covers the solid quads and the inverted block-caret glyph:
 /// selection spans, search matches, the cursor cell/kind/colour, and every
-/// cell's wide-char flag (it decides selection and caret widths). Cell
-/// characters are folded in because search highlights follow the text.
+/// cell's wide-char flag (it decides selection and caret widths). Search
+/// changes enter through the already projected spans, not raw cell text.
 pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> (u64, u64) {
     let mut glyph = FastHasher::new();
     let mut overlay = FastHasher::new();
@@ -385,8 +384,8 @@ pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) ->
     match spec.search {
         Some(search) => {
             true.hash(&mut overlay);
-            search.query.hash(&mut overlay);
-            search.case_sensitive.hash(&mut overlay);
+            search.matches.hash(&mut overlay);
+            search.active_span.hash(&mut overlay);
         }
         None => false.hash(&mut overlay),
     }
@@ -422,8 +421,6 @@ pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) ->
         let flags = CellFlags::from_bits_truncate(cell.flags.bits() & glyph_flags.bits());
         flags.bits().hash(&mut glyph);
 
-        // Search highlights are derived from the rendered row text.
-        cell.ch.hash(&mut overlay);
         let overlay_bits = CellFlags::from_bits_truncate(cell.flags.bits() & overlay_flags.bits());
         overlay_bits.bits().hash(&mut overlay);
     }
@@ -580,7 +577,6 @@ fn paint_selection(
 #[allow(clippy::too_many_arguments)]
 fn paint_search(
     surface: &mut Surface,
-    snapshot: &Snapshot,
     spec: &SurfaceSpec<'_>,
     origin_x: i32,
     origin_y: i32,
@@ -590,21 +586,31 @@ fn paint_search(
     let Some(search) = spec.search else {
         return;
     };
-    if search.query.is_empty() {
-        return;
-    }
     let color = rgb(spec.tokens.accent);
-    for row in 0..spec.rows {
-        let text = row_text(snapshot, row, spec.cols);
-        for (start, end) in find_matches(&text, &search.query, search.case_sensitive) {
-            if start >= end {
-                continue;
-            }
-            let x0 = origin_x + start as i32 * cell_width;
-            let x1 = origin_x + end as i32 * cell_width;
-            let y0 = origin_y + row as i32 * cell_height;
-            surface.blend_rect(x0, y0, x1, y0 + cell_height, color, SEARCH_ALPHA);
+    let mut paint_span = |span: illness_term::CellSpan, alpha| {
+        if span.row >= spec.rows {
+            return;
         }
+        let start = span.start_col.min(spec.cols);
+        let end = span.end_col.min(spec.cols);
+        if start >= end {
+            return;
+        }
+        let x0 = origin_x + start as i32 * cell_width;
+        let x1 = origin_x + end as i32 * cell_width;
+        let y0 = origin_y + span.row as i32 * cell_height;
+        surface.blend_rect(x0, y0, x1, y0 + cell_height, color, alpha);
+    };
+    for span in search
+        .matches
+        .iter()
+        .copied()
+        .filter(|span| Some(*span) != search.active_span)
+    {
+        paint_span(span, SEARCH_ALPHA);
+    }
+    if let Some(active) = search.active_span {
+        paint_span(active, ACTIVE_SEARCH_ALPHA);
     }
 }
 
@@ -1105,6 +1111,20 @@ mod tests {
         }
     }
 
+    fn pixel_rgb(image: &ColorImage, x: usize, y: usize) -> [u8; 3] {
+        let pixel = image.pixels[y * image.size[0] + x];
+        [pixel.r(), pixel.g(), pixel.b()]
+    }
+
+    fn blended_rgb(base: [u8; 3], tint: [u8; 3], alpha: u8) -> [u8; 3] {
+        let alpha = u32::from(alpha);
+        let inverse = 255 - alpha;
+        std::array::from_fn(|channel| {
+            ((u32::from(tint[channel]) * alpha + u32::from(base[channel]) * inverse + 127) / 255)
+                as u8
+        })
+    }
+
     #[test]
     fn render_surface_composites_text_and_material_alpha() {
         let ctx = egui::Context::default();
@@ -1165,6 +1185,169 @@ mod tests {
             colors.len() > 8,
             "expected text/background variety, got {} colors",
             colors.len()
+        );
+    }
+
+    #[test]
+    fn soft_wide_highlight() {
+        let ctx = egui::Context::default();
+        let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let width = metrics.width_px as usize;
+        let height = metrics.height_px as usize;
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(
+                (metrics.width_px * 4) as f32,
+                (metrics.height_px * 2) as f32,
+            ),
+        );
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.material = Material::Solid;
+        spec.text = false;
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cells[0].ch = 'a';
+        snapshot.cells[1].ch = '界';
+        snapshot.cells[1].flags = CellFlags::WIDE_CHAR;
+        snapshot.cells[2].flags = CellFlags::WIDE_CHAR_SPACER;
+        snapshot.cells[3].ch = 'a';
+        let search = SearchState {
+            query: "a界".to_string(),
+            case_sensitive: true,
+            matches: std::sync::Arc::from([illness_term::CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 3,
+            }]),
+            ..SearchState::default()
+        };
+        spec.search = Some(&search);
+
+        let wide = render_surface(&mut atlas, &snapshot, &spec).expect("wide search surface");
+        let base = rgb(design::color(theme.bg));
+        let tint = rgb(tokens.accent);
+        let normal = blended_rgb(base, tint, SEARCH_ALPHA);
+        for col in 0..3 {
+            assert_eq!(
+                pixel_rgb(&wide, col * width + width / 2, height / 2),
+                normal,
+                "a wide match must cover its lead and spacer cells"
+            );
+        }
+        assert_eq!(pixel_rgb(&wide, 3 * width + width / 2, height / 2), base);
+
+        let narrow_search = SearchState {
+            query: "a".to_string(),
+            matches: std::sync::Arc::from([illness_term::CellSpan {
+                row: 0,
+                start_col: 3,
+                end_col: 4,
+            }]),
+            ..search.clone()
+        };
+        spec.search = Some(&narrow_search);
+        let narrow = render_surface(&mut atlas, &snapshot, &spec).expect("narrow search surface");
+        assert_eq!(pixel_rgb(&narrow, width / 2, height / 2), base);
+        assert_eq!(
+            pixel_rgb(&narrow, 3 * width + width / 2, height / 2),
+            normal,
+            "a one-cell match must not paint an extra cell"
+        );
+    }
+
+    #[test]
+    fn soft_active_hit_change_repaints_and_invalidates_fill_keys() {
+        const ACTIVE_ALPHA: u8 = 160;
+
+        let ctx = egui::Context::default();
+        let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let width = metrics.width_px as usize;
+        let height = metrics.height_px as usize;
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(
+                (metrics.width_px * 4) as f32,
+                (metrics.height_px * 2) as f32,
+            ),
+        );
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.material = Material::Solid;
+        spec.text = false;
+        spec.fills = true;
+        let spans = [
+            illness_term::CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 2,
+            },
+            illness_term::CellSpan {
+                row: 0,
+                start_col: 2,
+                end_col: 4,
+            },
+        ];
+        let search = SearchState {
+            query: "AAAA".to_string(),
+            case_sensitive: true,
+            matches: std::sync::Arc::from(spans),
+            active_span: Some(spans[0]),
+            ..SearchState::default()
+        };
+        spec.search = Some(&search);
+        let mut snapshot = Snapshot::empty(4, 2);
+        for cell in &mut snapshot.cells[0..4] {
+            cell.ch = 'A';
+        }
+
+        let first = render_surface(&mut atlas, &snapshot, &spec).expect("first active surface");
+        let first_key = fingerprint(&snapshot, &spec);
+        let (first_glyph, first_overlay) = group_fingerprints(&snapshot, &spec);
+        let second_search = SearchState {
+            active_span: Some(spans[1]),
+            ..search.clone()
+        };
+        spec.search = Some(&second_search);
+        let second = render_surface(&mut atlas, &snapshot, &spec).expect("second active surface");
+        let second_key = fingerprint(&snapshot, &spec);
+        let (second_glyph, second_overlay) = group_fingerprints(&snapshot, &spec);
+
+        assert_ne!(
+            first.pixels, second.pixels,
+            "active-only changes must repaint"
+        );
+        assert_ne!(
+            first_key, second_key,
+            "fills-owned active changes must invalidate"
+        );
+        assert_eq!(
+            first_glyph, second_glyph,
+            "active fills must not rebuild glyphs"
+        );
+        assert_ne!(
+            first_overlay, second_overlay,
+            "the GPU overlay key must follow the active hit"
+        );
+        assert_eq!(dirty_bands(&first, &second), vec![(0, height)]);
+
+        let base = rgb(design::color(theme.bg));
+        let tint = rgb(tokens.accent);
+        // The active fill replaces (rather than duplicates) the ordinary fill.
+        assert_eq!(
+            pixel_rgb(&first, width / 2, height / 2),
+            blended_rgb(base, tint, ACTIVE_ALPHA)
+        );
+        assert_eq!(
+            pixel_rgb(&second, width / 2, height / 2),
+            blended_rgb(base, tint, SEARCH_ALPHA)
+        );
+        assert_eq!(
+            pixel_rgb(&second, 3 * width + width / 2, height / 2),
+            blended_rgb(base, tint, ACTIVE_ALPHA)
         );
     }
 
@@ -1233,6 +1416,7 @@ mod tests {
         let search = SearchState {
             query: "A".to_string(),
             case_sensitive: false,
+            ..SearchState::default()
         };
         spec.search = Some(&search);
         assert_eq!(before, fingerprint(&snapshot, &spec));

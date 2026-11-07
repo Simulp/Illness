@@ -451,16 +451,23 @@ impl QueryShared {
         self.partial_written = false;
     }
 
-    /// Write whatever the child accepts from `pending`, updating the partial-write flag.
-    fn flush(&mut self, writer: &mut impl Write) {
-        if self.abort_owed && !self.write_abort(writer) {
-            return;
-        }
+    /// Write queued replies, returning whether later input may follow them.
+    fn flush(&mut self, writer: &mut impl Write) -> bool {
         self.drop_stale_pending();
-        flush_replies(writer, &mut self.pending, &mut self.partial_written);
+        if self.abort_owed && !self.write_abort(writer) {
+            return false;
+        }
+        if flush_replies(writer, &mut self.pending, &mut self.partial_written) {
+            self.pending.clear();
+            self.pending_since = None;
+            self.abort_owed = true;
+            self.abort_written = 0;
+            return false;
+        }
         if self.pending.is_empty() {
             self.pending_since = None;
         }
+        !self.abort_owed && self.pending.is_empty()
     }
 
     /// Drop a reply that has been waiting longer than [`PENDING_REPLY_STALE_AFTER`].
@@ -569,6 +576,19 @@ impl QueryShared {
     }
 }
 
+/// Preserve reply order before forwarding one caller-owned input buffer.
+fn write_after_replies(
+    state: &mut QueryShared,
+    writer: &mut impl Write,
+    buf: &[u8],
+) -> io::Result<usize> {
+    if state.flush(writer) {
+        writer.write(buf)
+    } else {
+        Ok(0)
+    }
+}
+
 /// Queue replies and write what the child accepts right now.
 ///
 /// Kept for the write-path unit tests; production code goes through
@@ -624,7 +644,12 @@ fn abort_pending(pending: &mut Vec<u8>, partial_written: bool) {
 /// `partial_written` is set as soon as a write accepts only part of the buffer and
 /// cleared once nothing is left, so a later abort knows whether the child is
 /// mid-sequence.
-fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>, partial_written: &mut bool) {
+/// Returns whether an I/O error abandoned a reply after a partial write.
+fn flush_replies(
+    writer: &mut impl Write,
+    pending: &mut Vec<u8>,
+    partial_written: &mut bool,
+) -> bool {
     let mut retried = false;
     while !pending.is_empty() {
         match writer.write(pending) {
@@ -633,7 +658,7 @@ fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>, partial_written
                     "terminal query replies are not being read; keeping {} bytes",
                     pending.len()
                 );
-                return;
+                return false;
             }
             Ok(written) => {
                 let written = written.min(pending.len());
@@ -648,7 +673,7 @@ fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>, partial_written
                         "short terminal query reply write; keeping {} bytes",
                         pending.len()
                     );
-                    return;
+                    return false;
                 }
                 *partial_written = false;
             }
@@ -659,18 +684,20 @@ fn flush_replies(writer: &mut impl Write, pending: &mut Vec<u8>, partial_written
                         "terminal query reply write interrupted twice; keeping {} bytes",
                         pending.len()
                     );
-                    return;
+                    return false;
                 }
                 retried = true;
             }
             Err(error) => {
                 log::debug!("failed to answer terminal query: {error}");
+                let abandoned_partial = *partial_written;
                 abort_pending(pending, *partial_written);
                 *partial_written = false;
-                return;
+                return abandoned_partial;
             }
         }
     }
+    false
 }
 
 /// Reader half: scans each chunk and answers from the shared writer.
@@ -717,18 +744,20 @@ impl<P: EventedPty> Write for QueryWriter<P> {
         // otherwise never get it, and a keystroke would jump ahead of the tail.
         // Fresh replies always precede input; a reply that went stale during an
         // idle is dropped by `flush` instead of arriving with the keystroke.
-        {
-            let mut state = lock(&self.state);
-            state.flush(pty.writer());
-        }
-        pty.writer().write(buf)
+        let mut state = lock(&self.state);
+        write_after_replies(&mut state, pty.writer(), buf)
     }
 
     fn flush(&mut self) -> io::Result<()> {
         let mut pty = lock(&self.pty);
         {
             let mut state = lock(&self.state);
-            state.flush(pty.writer());
+            if !state.flush(pty.writer()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "terminal query replies are still pending",
+                ));
+            }
         }
         pty.writer().flush()
     }
@@ -1421,6 +1450,54 @@ mod tests {
     }
 
     #[test]
+    fn stale_partial_reply_writes_its_terminator_before_input() {
+        let (mut state, _reporting, _generation) = new_shared();
+        let mut writer = MockWriter {
+            accept: Some(2),
+            ..MockWriter::default()
+        };
+        state.queue(&mut writer, XTVERSION_REPLY.as_bytes());
+        assert!(state.partial_written);
+        state.backdate_pending_for_test(PENDING_REPLY_STALE_AFTER + Duration::from_secs(1));
+
+        writer.accept = None;
+        assert!(state.flush(&mut writer));
+        assert_eq!(
+            writer.written,
+            [&XTVERSION_REPLY.as_bytes()[..2], STRING_TERMINATOR].concat()
+        );
+        assert!(!state.abort_owed_for_test());
+        assert!(state.pending_for_test().is_empty());
+    }
+
+    #[test]
+    fn retained_reply_blocks_following_input_until_it_is_written() {
+        let (mut state, _reporting, _generation) = new_shared();
+        let mut writer = MockWriter {
+            accept: Some(2),
+            ..MockWriter::default()
+        };
+        state.queue(&mut writer, XTVERSION_REPLY.as_bytes());
+        writer.accept = Some(0);
+
+        assert_eq!(
+            write_after_replies(&mut state, &mut writer, b"input").unwrap(),
+            0
+        );
+        assert_eq!(writer.written, XTVERSION_REPLY.as_bytes()[..2]);
+
+        writer.accept = None;
+        assert_eq!(
+            write_after_replies(&mut state, &mut writer, b"input").unwrap(),
+            5
+        );
+        assert_eq!(
+            writer.written,
+            [XTVERSION_REPLY.as_bytes(), b"input"].concat()
+        );
+    }
+
+    #[test]
     fn bounded_pending_buffer_is_unchanged_by_staleness_tracking() {
         let (mut state, _reporting, _generation) = new_shared();
         let mut writer = MockWriter {
@@ -1568,6 +1645,23 @@ mod tests {
             pending.is_empty(),
             "no terminator for bytes the child never saw"
         );
+    }
+
+    #[test]
+    fn io_error_abort_is_not_lost_when_pending_ages_out() {
+        let (mut state, _reporting, _generation) = new_shared();
+        state.pending.extend_from_slice(b"\x1bP>|Illness");
+        state.pending_since = Some(Instant::now());
+        state.partial_written = true;
+        state.flush(&mut FailingWriter);
+        assert!(state.abort_owed_for_test());
+        assert!(state.pending_for_test().is_empty());
+
+        state.backdate_pending_for_test(PENDING_REPLY_STALE_AFTER + Duration::from_secs(1));
+        let mut writer = MockWriter::default();
+        state.flush(&mut writer);
+        assert_eq!(writer.written, STRING_TERMINATOR);
+        assert!(!state.abort_owed_for_test());
     }
 
     #[test]

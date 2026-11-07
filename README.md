@@ -107,7 +107,8 @@ Want the installer instead of a toolchain? Skip to [Windows installer](#windows-
 - **Window and tabs.** Frameless winit/egui host, native caption buttons, profile accents, a real
   tab strip. Drag a tab to reorder it: it follows the pointer, leaves a landing slot, autoscrolls
   an overflowing strip, and activates on drop. Escape cancels; dropping outside the titlebar
-  restores the original order.
+  restores the original order. OSC-derived tab titles can fall back to an installed Nerd Font for
+  icons without changing the terminal font or its GlyphAtlas fallback order.
 - **Settings as a tab.** Right-aligned dropdowns, an editable shell profile list, an installed-font
   picker, background controls, and toggles that persist to `config.toml`.
 - **Materials.** Solid by default; Mica or Acrylic in Settings, with Solid as the fallback whenever
@@ -120,9 +121,13 @@ Want the installer instead of a toolchain? Skip to [Windows installer](#windows-
   drawn on the GPU from a grayscale mask (plus color emoji), with the CPU grayscale compositor as a
   fallback. Neutral antialiasing, no ClearType fringing. Wide cells, combining marks,
   underline/strikethrough, OSC 8 hyperlinks, every cursor shape, full xterm key and mouse encoding,
-  bracketed paste, IME commit, focus reporting and DECSCUSR.
-- **Power tools.** Command palette, inline search, and seven themes (Illness Dark, Campbell, One
-  Half Dark, Nord, Gruvbox Dark, Solarized Dark, Light). 10,000 lines of scrollback with a real
+  bracketed paste, in-grid IME composition, focus reporting and DECSCUSR. Keyboard input, paste and
+  IME commits return a scrolled-back view to live and clear its selection; preedit and pointer
+  bookkeeping do not. Shell output alone does not pull a scrolled-back view to the bottom.
+- **Power tools.** Command palette, literal or regular-expression search through scrollback, and
+  seven themes (Illness Dark, Campbell, One Half Dark, Nord, Gruvbox Dark, Solarized Dark, Light).
+  Light keeps secondary text distinct, with a contrast ratio of at least 4.5:1 on its main, card and
+  sunken surfaces. 10,000 lines of scrollback with a real
   draggable scrollbar, word/line selection, and a shell lifecycle that closes finished tabs and
   turns an instantly-failing profile into a Restart / Settings / Close recovery card. Keys typed
   while a shell starts are buffered and delivered when it attaches.
@@ -139,6 +144,83 @@ Want the installer instead of a toolchain? Skip to [Windows installer](#windows-
 | Scroll | Mouse wheel, or drag the scrollbar |
 
 Plain `Ctrl+C` always interrupts the shell, selection or not: the terminal owns it.
+
+Closing a terminal tab with an attached, non-exited shell asks for confirmation, even when that
+shell is idle. The request stays tied to the original tab; cancelling keeps the same shell and its
+terminal history intact. This tab-level guard is separate from the configurable window-close
+confirmation.
+
+### Search
+
+Search is literal and case-insensitive by default. **Match Case** (`Alt+C`) makes it case-sensitive;
+**Regular Expression** (`Alt+R`) compiles the query as a Rust regular expression instead of escaping
+it literally. Matches in the viewport are highlighted as you type, using the full cell width of wide
+characters. The counter's total is the number of visible matches, not every match in scrollback.
+`Enter` and `Shift+Enter` navigate next and back through the terminal grid and retained scrollback,
+revealing and distinctly highlighting the active match, and wrapping at either end. An invalid
+regular expression reports its parser error and shows `0/0`; it does not fall back to a literal
+search or leave an older expression's highlights behind.
+
+### Keybindings
+
+Settings exposes the 21 application shortcuts below. A chord has one non-modifier key plus any
+combination of `Ctrl`, `Alt` and `Shift`; modifier order and letter case do not matter. Valid edits
+apply immediately, and leaving an invalid edit keeps the saved binding and reports the problem.
+`Control`, `Cmd` and `Command` are aliases for `Ctrl`; `Option` is an alias for `Alt`.
+
+Keys can be ASCII letters or digits, `F1` through `F24`, `up`, `down`, `left`, `right`, `enter`,
+`escape`, `tab`, `space`, `backspace`, `insert`, `delete`, `home`, `end`, `page-up`, `page-down`,
+`plus`, or one of `,`, `-`, `=`, `.`, `;`, `/`, `\`, `'`, `` ` ``, `[` and `]`. Named-key aliases
+are `return`, `esc`, `arrowup`, `arrowdown`, `arrowleft`, `arrowright`, `spacebar`, `del`, `pageup`,
+`pagedown`, `comma`, `minus`, `equal`, `equals`, `period`, `semicolon`, `slash`, `backslash`,
+`quote`, `backtick`, `open-bracket` and `close-bracket`. The `+` key is spelled `plus`.
+
+The TOML keys are stable action IDs. This is the complete default map, and also the syntax to use
+for overrides in `config.toml`:
+
+```toml
+[keybindings]
+new-tab = "ctrl+shift+t"
+close-tab = "ctrl+shift+w"
+next-tab = "ctrl+tab"
+prev-tab = "ctrl+shift+tab"
+select-tab-1 = "ctrl+1"
+select-tab-2 = "ctrl+2"
+select-tab-3 = "ctrl+3"
+select-tab-4 = "ctrl+4"
+select-tab-5 = "ctrl+5"
+select-tab-6 = "ctrl+6"
+select-tab-7 = "ctrl+7"
+select-tab-8 = "ctrl+8"
+select-tab-9 = "ctrl+9"
+palette = "ctrl+shift+p"
+search = "ctrl+shift+f"
+settings = "ctrl+,"
+zoom-in = "ctrl+="
+zoom-out = "ctrl+-"
+zoom-reset = "ctrl+0"
+copy = "ctrl+shift+c"
+paste = "ctrl+shift+v"
+```
+
+`Ctrl+Insert` and `Shift+Insert` remain copy and paste aliases independently of that map. Plain
+`Ctrl+C` is not configurable as Copy: it still goes to the shell.
+
+### IME and accessibility
+
+Where the host IME supports composition, preedit text is UI-rendered in the terminal grid at the
+cursor, outside the cached GlyphAtlas terminal cells. Preedit is only a local preview; no composition
+bytes go to the PTY. Committed text is encoded once as terminal input, and the resulting terminal
+cells use GlyphAtlas. During composition, including its commit frame, matching application chords
+are consumed without running their actions; the commit still gets through.
+
+When accessibility is activated, the native host supplies an AccessKit tree. The visible terminal
+is a read-only **Terminal** node with **TextRun** children for its rows. It supports focus and text
+selection requests, mapping selections back to terminal cells, including wide and combining
+characters. Terminal and text-run IDs are scoped to their tab, so a stale selection request from one
+tab cannot change another. Text runs expose character lengths as UTF-8 bytes together with
+cell-aligned geometry. This is output navigation, not an editable text control, and it does not
+provide live-region announcements for new shell output.
 
 ## Dosage
 
@@ -275,11 +357,39 @@ clean them.
 
 ## Side effects
 
-Configuration lives at `%APPDATA%\illness\config.toml` and is written on exit. Profiles are detected
-from the installed shells: PowerShell 7, Windows PowerShell, Command Prompt and WSL.
+Configuration lives at `%APPDATA%\illness\config.toml`. Valid Settings edits apply immediately and
+are saved after a short debounce, with another save on exit. Profiles are detected from the installed
+shells: PowerShell 7, Windows PowerShell, Command Prompt and WSL.
 
-A config file that cannot be read or parsed is copied to `config.toml.bak` before Illness falls
-back to defaults, so a hand-edited typo will not eat your theme and profiles.
+### Profile arguments
+
+The profile editor takes **one argument per line**. Spaces, including leading and trailing spaces,
+stay inside that argument; there is no shell-style quoting or splitting. Do not add quotes merely to
+group spaces—the editor does not strip them. An entirely empty field means no arguments. Otherwise
+blank lines are empty arguments, including a final empty argument after a trailing newline; a CR
+from CRLF pasted input is not included.
+
+Profile edits, including executable and argument changes, apply to newly spawned sessions; they do
+not retrofit already-running shells.
+
+### External changes and reloads
+
+Illness watches `config.toml` for external edits. A valid reload applies the same settings as the
+Settings UI: theme, font and line height, materials and background, padding, copy-on-select,
+keybindings, Shift+Enter behavior, cursor blinking and the configurable window-close confirmation
+update in place. Opening a tab without an explicit profile uses the current default-profile choice.
+Every newly spawned session captures its selected profile, folder inheritance, cursor style and
+scrollback; reload does not restart existing shells, change their initial cursor style or resize
+their retained history.
+
+An external change waits while Settings is the active tab or a local Settings save is pending, so
+it cannot clobber an in-progress edit. Removing the file, making it unreadable or leaving invalid
+TOML reports a reload error and preserves the current configuration and pending edits. External
+reload failures do not reset to defaults or create a backup; a later valid change can be loaded.
+
+At startup, an existing config file that cannot be read or parsed makes Illness fall back to defaults.
+Illness tries to preserve that file as `config.toml.bak` and never replaces an earlier backup; a
+missing config simply starts with defaults.
 
 ## Contraindications
 

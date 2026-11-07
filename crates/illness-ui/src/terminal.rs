@@ -10,9 +10,9 @@ use egui::{
 use illness_core::{Config, CursorKind, Material, Theme};
 use illness_term::snapshot::CellFlags;
 use illness_term::{
-    Color, GridSize, Key, KeyInput, KeyModes, Mods, MouseButton, MousePhase, SelectionSpan,
-    SelectionType, Session, Side, Snapshot, SnapshotCell, TermModes, encode_key, encode_mouse,
-    encode_paste,
+    CellSpan, Color, GridSize, Key, KeyInput, KeyModes, Mods, MouseButton, MousePhase, SearchHit,
+    SearchSpec, SelectionSpan, SelectionType, Session, Side, Snapshot, SnapshotCell, TermModes,
+    encode_key, encode_mouse, encode_paste, find_visible_matches,
 };
 
 use crate::design::{self, Tokens};
@@ -20,6 +20,8 @@ use crate::glyph::{CellMetrics, GlyphAtlas, GlyphStyle};
 use crate::gpu::GpuText;
 use crate::soft::{self, SurfaceSpec};
 
+/// Kitty keyboard protocol flag 1: disambiguate escape codes.
+const KITTY_DISAMBIGUATE: u8 = 1;
 /// Kitty keyboard protocol flag 8: report every key, including typed text, as CSI-u.
 const KITTY_REPORT_ALL_KEYS: u8 = 8;
 
@@ -113,18 +115,61 @@ impl ResizeDebounce {
     }
 }
 
-/// Seconds to wait before compositing, or `None` to render now.
-///
-/// Only coalesce inside the first half of the measured display interval. That
-/// removes the render/skip cadence at 75 Hz without ever delaying a changed
-/// frame by more than half a refresh.
-pub(crate) fn coalesce_delay(elapsed: f64, frame_dt: f64) -> Option<f64> {
-    let interval = frame_dt.clamp(1.0 / 240.0, 1.0 / 24.0);
-    let half = interval * 0.5;
-    if elapsed >= 0.0 && elapsed < half {
-        Some((half - elapsed).max(0.001))
-    } else {
-        None
+/// Local viewport wheel state. Discrete devices retain a fractional notch;
+/// point devices retain sub-row travel independently of that quantum.
+#[derive(Debug, Default)]
+struct WheelScroll {
+    line_phase: f32,
+    point_phase: f32,
+}
+
+impl WheelScroll {
+    fn push(&mut self, unit: MouseWheelUnit, delta: f32, rows: usize) -> i32 {
+        if !delta.is_finite() {
+            return 0;
+        }
+        match unit {
+            MouseWheelUnit::Line | MouseWheelUnit::Page => {
+                let notches = match unit {
+                    MouseWheelUnit::Line => delta,
+                    MouseWheelUnit::Page => delta * rows as f32 / 3.0,
+                    MouseWheelUnit::Point => unreachable!(),
+                };
+                self.line_phase += notches;
+                let whole = self.line_phase.round() as i32;
+                self.line_phase -= whole as f32;
+                whole.saturating_mul(3)
+            }
+            MouseWheelUnit::Point => {
+                self.point_phase += delta;
+                let whole = (self.point_phase / 50.0).trunc() as i32;
+                self.point_phase -= whole as f32 * 50.0;
+                whole
+            }
+        }
+    }
+
+    fn push_events(&mut self, events: &[Event], rows: usize) -> i32 {
+        let mut lines = 0_i32;
+        for event in events {
+            if let Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } = event
+                && !modifiers.ctrl
+                && !modifiers.command
+            {
+                lines = lines.saturating_add(self.push(*unit, delta.y, rows));
+            }
+        }
+        lines
+    }
+
+    fn clear(&mut self) {
+        self.line_phase = 0.0;
+        self.point_phase = 0.0;
     }
 }
 
@@ -760,6 +805,16 @@ pub enum TerminalAction {
     Bell,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalFocusState {
+    /// The terminal currently owns keyboard input.
+    pub active: bool,
+    /// Focus moved to the terminal this pass, rather than an unrelated widget.
+    pub activated: bool,
+    /// An accessibility action targeting this response was consumed.
+    pub consumed: bool,
+}
+
 pub struct TerminalResponse {
     pub response: egui::Response,
     pub actions: Vec<TerminalAction>,
@@ -774,12 +829,660 @@ pub struct TerminalResponse {
     /// user action: it must not hide the startup recovery card or count as use,
     /// and it never sets [`Self::input_sent`].
     pub motion_sent: bool,
+    /// Complete current terminal text and coordinates for the native host.
+    pub accessibility: TerminalAccessSnapshot,
+    /// Actual focus ownership and native-action consumption for the app to
+    /// reconcile explicitly; it must not infer these from pointer hover.
+    pub focus: TerminalFocusState,
+}
+
+const MAX_ACCESS_CHARS_PER_RUN: usize = 255;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TerminalGridPosition {
+    row: usize,
+    col: usize,
+    side: Side,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AccessCharacter {
+    byte_start: usize,
+    byte_len: u8,
+    ch: char,
+    start: TerminalGridPosition,
+    end: TerminalGridPosition,
+    zero_width: bool,
+    newline: bool,
+}
+
+#[derive(Debug, Default)]
+struct AccessRow {
+    text: Arc<str>,
+    characters: Arc<[AccessCharacter]>,
+}
+
+#[derive(Debug, Default)]
+struct AccessDocument {
+    text: Arc<str>,
+    rows: Arc<[AccessRow]>,
+}
+
+/// Host-facing terminal accessibility data. Text is shared with the native
+/// AccessKit projection, so returning this every frame does not rebuild or
+/// duplicate the viewport text.
+#[derive(Debug, Clone, Default)]
+pub struct TerminalAccessSnapshot {
+    pub text: Arc<str>,
+    pub row: usize,
+    pub col: usize,
+    pub preedit: Arc<str>,
+    pub preedit_active_range: Option<std::ops::Range<usize>>,
+    pub focused: bool,
+    document: Arc<AccessDocument>,
+    selection: Option<(TerminalGridPosition, TerminalGridPosition)>,
+    display_offset: usize,
+}
+
+fn push_access_character(
+    text: &mut String,
+    characters: &mut Vec<AccessCharacter>,
+    ch: char,
+    start: TerminalGridPosition,
+    end: TerminalGridPosition,
+    zero_width: bool,
+    newline: bool,
+) {
+    characters.push(AccessCharacter {
+        byte_start: text.len(),
+        byte_len: ch.len_utf8() as u8,
+        ch,
+        start,
+        end,
+        zero_width,
+        newline,
+    });
+    text.push(ch);
+}
+
+impl AccessDocument {
+    fn from_grid_text(text: &str) -> Self {
+        let source_rows = text.split('\n').collect::<Vec<_>>();
+        let mut rows = Vec::with_capacity(source_rows.len());
+        for (row_index, source) in source_rows.iter().enumerate() {
+            let mut row_text = String::with_capacity(source.len() + 1);
+            let mut characters = Vec::with_capacity(source.chars().count() + 1);
+            for (col, ch) in source.chars().enumerate() {
+                let position = TerminalGridPosition {
+                    row: row_index,
+                    col,
+                    side: Side::Left,
+                };
+                push_access_character(
+                    &mut row_text,
+                    &mut characters,
+                    ch,
+                    position,
+                    TerminalGridPosition {
+                        side: Side::Right,
+                        ..position
+                    },
+                    false,
+                    false,
+                );
+            }
+            if row_index + 1 < source_rows.len() {
+                let position = characters.last().map_or(
+                    TerminalGridPosition {
+                        row: row_index,
+                        col: 0,
+                        side: Side::Left,
+                    },
+                    |character| character.end,
+                );
+                push_access_character(
+                    &mut row_text,
+                    &mut characters,
+                    '\n',
+                    position,
+                    position,
+                    true,
+                    true,
+                );
+            }
+            rows.push(AccessRow {
+                text: Arc::from(row_text),
+                characters: Arc::from(characters),
+            });
+        }
+        Self {
+            text: Arc::from(text),
+            rows: Arc::from(rows),
+        }
+    }
+
+    fn from_snapshot(snapshot: &Snapshot) -> Self {
+        if snapshot.cols == 0 || snapshot.rows == 0 {
+            return Self::default();
+        }
+        let mut document_text = String::new();
+        let mut rows = Vec::with_capacity(snapshot.rows);
+        for row in 0..snapshot.rows {
+            let mut row_text = String::with_capacity(snapshot.cols + 1);
+            let mut characters = Vec::with_capacity(snapshot.cols + 1);
+            let mut content_end = snapshot.cols;
+            while content_end > 0 {
+                let cell = &snapshot.cells[row * snapshot.cols + content_end - 1];
+                if cell.ch == ' ' && snapshot.zero_width(cell).is_empty() {
+                    content_end -= 1;
+                } else {
+                    break;
+                }
+            }
+            for col in 0..content_end {
+                let cell = &snapshot.cells[row * snapshot.cols + col];
+                if cell
+                    .flags
+                    .intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let width = if cell.flags.contains(CellFlags::WIDE_CHAR) {
+                    2
+                } else {
+                    1
+                };
+                let start = TerminalGridPosition {
+                    row,
+                    col,
+                    side: Side::Left,
+                };
+                let end = TerminalGridPosition {
+                    row,
+                    col: (col + width - 1).min(snapshot.cols - 1),
+                    side: Side::Right,
+                };
+                push_access_character(
+                    &mut row_text,
+                    &mut characters,
+                    cell.ch,
+                    start,
+                    end,
+                    false,
+                    false,
+                );
+                for &mark in snapshot.zero_width(cell) {
+                    push_access_character(
+                        &mut row_text,
+                        &mut characters,
+                        mark,
+                        start,
+                        end,
+                        true,
+                        false,
+                    );
+                }
+            }
+            if row + 1 < snapshot.rows {
+                let position = characters.last().map_or(
+                    TerminalGridPosition {
+                        row,
+                        col: 0,
+                        side: Side::Left,
+                    },
+                    |character| character.end,
+                );
+                push_access_character(
+                    &mut row_text,
+                    &mut characters,
+                    '\n',
+                    position,
+                    position,
+                    true,
+                    true,
+                );
+            }
+            document_text.push_str(&row_text);
+            rows.push(AccessRow {
+                text: Arc::from(row_text),
+                characters: Arc::from(characters),
+            });
+        }
+        Self {
+            text: Arc::from(document_text),
+            rows: Arc::from(rows),
+        }
+    }
+}
+
+impl TerminalAccessSnapshot {
+    pub fn from_grid(text: String, row: usize, col: usize, preedit: String, focused: bool) -> Self {
+        let document = Arc::new(AccessDocument::from_grid_text(&text));
+        Self {
+            text: document.text.clone(),
+            row,
+            col,
+            preedit: Arc::from(preedit),
+            preedit_active_range: None,
+            focused,
+            document,
+            selection: None,
+            display_offset: 0,
+        }
+    }
+
+    fn from_terminal_grid(snapshot: &Snapshot, preedit: &str, focused: bool) -> Self {
+        Self::from_terminal_parts(
+            snapshot,
+            &Arc::new(AccessDocument::from_snapshot(snapshot)),
+            preedit,
+            focused,
+        )
+    }
+
+    fn from_terminal_parts(
+        snapshot: &Snapshot,
+        document: &Arc<AccessDocument>,
+        preedit: &str,
+        focused: bool,
+    ) -> Self {
+        let selection = match (snapshot.selection.first(), snapshot.selection.last()) {
+            (Some(first), Some(last)) => Some((
+                TerminalGridPosition {
+                    row: first.start.0,
+                    col: first.start.1,
+                    side: Side::Left,
+                },
+                TerminalGridPosition {
+                    row: last.end.0,
+                    col: last.end.1,
+                    side: Side::Right,
+                },
+            )),
+            _ => None,
+        };
+        Self {
+            text: document.text.clone(),
+            row: snapshot.cursor.row,
+            col: snapshot.cursor.col,
+            preedit: Arc::from(preedit),
+            preedit_active_range: None,
+            focused,
+            document: Arc::clone(document),
+            selection,
+            display_offset: snapshot.display_offset,
+        }
+    }
+
+    fn native_grid_selection(
+        &self,
+        parent: egui::Id,
+        selection: egui::accesskit::TextSelection,
+    ) -> Option<(TerminalGridPosition, TerminalGridPosition)> {
+        let mut anchor = native_text_coordinate(self, parent, selection.anchor)?;
+        let mut focus = native_text_coordinate(self, parent, selection.focus)?;
+        if anchor > focus {
+            std::mem::swap(&mut anchor, &mut focus);
+        }
+        Some((
+            grid_before_character(self, anchor),
+            grid_after_character(self, focus),
+        ))
+    }
+}
+
+fn access_run_id(parent: egui::Id, row: usize, chunk: usize) -> egui::accesskit::NodeId {
+    parent
+        .with(("terminal-access-row", row, chunk))
+        .accesskit_id()
+}
+
+impl AccessRow {
+    fn content_len(&self) -> usize {
+        self.characters
+            .iter()
+            .position(|character| character.newline)
+            .unwrap_or(self.characters.len())
+    }
+
+    fn end_position(&self, row: usize) -> TerminalGridPosition {
+        self.characters.last().map_or(
+            TerminalGridPosition {
+                row,
+                col: 0,
+                side: Side::Left,
+            },
+            |character| character.end,
+        )
+    }
+}
+
+fn native_text_coordinate(
+    access: &TerminalAccessSnapshot,
+    parent: egui::Id,
+    position: egui::accesskit::TextPosition,
+) -> Option<(usize, usize)> {
+    for (row_index, row) in access.document.rows.iter().enumerate() {
+        let chunks = row
+            .characters
+            .len()
+            .max(1)
+            .div_ceil(MAX_ACCESS_CHARS_PER_RUN);
+        for chunk in 0..chunks {
+            if position.node != access_run_id(parent, row_index, chunk) {
+                continue;
+            }
+            let start = chunk * MAX_ACCESS_CHARS_PER_RUN;
+            let end = (start + MAX_ACCESS_CHARS_PER_RUN).min(row.characters.len());
+            if position.character_index <= end - start {
+                return Some((row_index, start + position.character_index));
+            }
+            return None;
+        }
+    }
+    None
+}
+
+fn grid_before_character(
+    access: &TerminalAccessSnapshot,
+    (row, character): (usize, usize),
+) -> TerminalGridPosition {
+    let Some(row_data) = access.document.rows.get(row) else {
+        return TerminalGridPosition {
+            row: 0,
+            col: 0,
+            side: Side::Left,
+        };
+    };
+    row_data
+        .characters
+        .get(character)
+        .map_or_else(|| row_data.end_position(row), |character| character.start)
+}
+
+fn grid_after_character(
+    access: &TerminalAccessSnapshot,
+    (row, character): (usize, usize),
+) -> TerminalGridPosition {
+    let Some(row_data) = access.document.rows.get(row) else {
+        return TerminalGridPosition {
+            row: 0,
+            col: 0,
+            side: Side::Left,
+        };
+    };
+    character
+        .checked_sub(1)
+        .and_then(|index| row_data.characters.get(index))
+        .map_or_else(
+            || grid_before_character(access, (row, character)),
+            |character| character.end,
+        )
+}
+
+fn grid_to_text_position(
+    parent: egui::Id,
+    access: &TerminalAccessSnapshot,
+    position: TerminalGridPosition,
+) -> egui::accesskit::TextPosition {
+    let Some(row) = access.document.rows.get(position.row) else {
+        return egui::accesskit::TextPosition {
+            node: access_run_id(parent, 0, 0),
+            character_index: 0,
+        };
+    };
+    let content_len = row.content_len();
+    let scalar = match position.side {
+        Side::Left => row
+            .characters
+            .iter()
+            .take(content_len)
+            .position(|character| character.start.col >= position.col)
+            .unwrap_or(content_len),
+        Side::Right => row
+            .characters
+            .iter()
+            .take(content_len)
+            .position(|character| character.end.col >= position.col)
+            .map_or(content_len, |index| (index + 1).min(content_len)),
+    };
+    let chunk = if scalar > 0 && scalar.is_multiple_of(MAX_ACCESS_CHARS_PER_RUN) {
+        scalar / MAX_ACCESS_CHARS_PER_RUN - 1
+    } else {
+        scalar / MAX_ACCESS_CHARS_PER_RUN
+    };
+    egui::accesskit::TextPosition {
+        node: access_run_id(parent, position.row, chunk),
+        character_index: scalar - chunk * MAX_ACCESS_CHARS_PER_RUN,
+    }
+}
+
+fn access_text_selection(
+    parent: egui::Id,
+    access: &TerminalAccessSnapshot,
+) -> egui::accesskit::TextSelection {
+    let caret = TerminalGridPosition {
+        row: access.row.min(access.document.rows.len().saturating_sub(1)),
+        col: access.col,
+        side: Side::Left,
+    };
+    let (anchor, focus) = access.selection.unwrap_or((caret, caret));
+    egui::accesskit::TextSelection {
+        anchor: grid_to_text_position(parent, access, anchor),
+        focus: grid_to_text_position(parent, access, focus),
+    }
+}
+
+fn consume_accessibility_requests(
+    ui: &Ui,
+    response: &egui::Response,
+    session: &Session,
+    access: &TerminalAccessSnapshot,
+) -> bool {
+    use egui::accesskit::{Action, ActionData};
+
+    let mut consumed = false;
+    ui.ctx().input_mut(|input| {
+        input.consume_accesskit_action_requests(response.id, |request| {
+            match request.action {
+                Action::Focus => {
+                    // egui Memory reconciles this existing response ID. Do not
+                    // request it again: that would restart an active IME.
+                    consumed = true;
+                    true
+                }
+                Action::SetTextSelection => {
+                    consumed = true;
+                    if let Some(ActionData::SetTextSelection(selection)) = request.data
+                        && let Some((anchor, focus)) =
+                            access.native_grid_selection(response.id, selection)
+                    {
+                        if anchor == focus {
+                            session.clear_selection();
+                        } else {
+                            session.selection_set_viewport(
+                                SelectionType::Simple,
+                                (anchor.col, anchor.row),
+                                anchor.side,
+                                (focus.col, focus.row),
+                                focus.side,
+                                access.display_offset,
+                            );
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+    });
+    consumed
+}
+
+fn publish_accessibility(
+    ui: &mut Ui,
+    response: &egui::Response,
+    grid_rect: Rect,
+    metrics: &CellMetrics,
+    access: &TerminalAccessSnapshot,
+) {
+    use egui::accesskit::{Action, Rect as AccessRect, Role, TextDirection};
+
+    let ppp = ui.pixels_per_point();
+    let native = |points: f32| f64::from(points * ppp);
+    let parent_selection =
+        (!access.document.rows.is_empty()).then(|| access_text_selection(response.id, access));
+    let Some(()) = ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(Role::Terminal);
+        builder.set_label("Terminal");
+        builder.set_read_only();
+        builder.add_action(Action::Focus);
+        builder.add_action(Action::SetTextSelection);
+        builder.set_bounds(AccessRect {
+            x0: native(response.rect.left()),
+            y0: native(response.rect.top()),
+            x1: native(response.rect.right()),
+            y1: native(response.rect.bottom()),
+        });
+        if let Some(selection) = parent_selection {
+            builder.set_text_selection(selection);
+        }
+        if !access.preedit.is_empty() {
+            builder.set_description(format!("IME composition: {}", access.preedit));
+        }
+    }) else {
+        return;
+    };
+
+    for (row_index, row) in access.document.rows.iter().enumerate() {
+        let chunks = row
+            .characters
+            .len()
+            .max(1)
+            .div_ceil(MAX_ACCESS_CHARS_PER_RUN);
+        for chunk in 0..chunks {
+            let char_start = chunk * MAX_ACCESS_CHARS_PER_RUN;
+            let char_end = (char_start + MAX_ACCESS_CHARS_PER_RUN).min(row.characters.len());
+            let characters = &row.characters[char_start..char_end];
+            let byte_start = characters
+                .first()
+                .map_or(row.text.len(), |character| character.byte_start);
+            let byte_end = characters.last().map_or(byte_start, |character| {
+                character.byte_start + usize::from(character.byte_len)
+            });
+            let run_id = response.id.with(("terminal-access-row", row_index, chunk));
+            let child_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .scope_id(run_id)
+                    .max_rect(response.rect)
+                    .accessibility_parent(response.id),
+            );
+            child_ui.ctx().accesskit_node_builder(run_id, |builder| {
+                builder.set_role(Role::TextRun);
+                builder.set_text_direction(TextDirection::LeftToRight);
+                builder.set_value(row.text[byte_start..byte_end].to_string());
+                builder.set_character_lengths(
+                    characters
+                        .iter()
+                        .map(|character| character.byte_len)
+                        .collect::<Vec<_>>(),
+                );
+
+                let run_left = characters.first().map_or_else(
+                    || native(grid_rect.left()) as f32,
+                    |character| {
+                        let column = character.start.col
+                            + usize::from(character.newline && character.start.side == Side::Right);
+                        native(grid_rect.left() + column as f32 * metrics.width) as f32
+                    },
+                );
+                let mut run_right = run_left;
+                let mut positions = Vec::with_capacity(characters.len());
+                let mut widths = Vec::with_capacity(characters.len());
+                let mut word_starts = Vec::new();
+                let mut previous_word = false;
+                for (index, character) in characters.iter().enumerate() {
+                    let column = character.start.col
+                        + usize::from(character.newline && character.start.side == Side::Right);
+                    let x = native(grid_rect.left() + column as f32 * metrics.width) as f32;
+                    let columns = if character.zero_width {
+                        0
+                    } else {
+                        character.end.col.saturating_sub(character.start.col) + 1
+                    };
+                    let width = columns as f32 * metrics.width * ppp;
+                    positions.push(x - run_left);
+                    widths.push(width);
+                    run_right = run_right.max(x + width);
+                    let word = !character.newline
+                        && (character.ch.is_alphanumeric() || character.ch == '_');
+                    if word && !previous_word {
+                        word_starts.push(index as u8);
+                    }
+                    previous_word = word;
+                }
+                let top = native(grid_rect.top() + row_index as f32 * metrics.height) as f32;
+                let bottom =
+                    native(grid_rect.top() + (row_index as f32 + 1.0) * metrics.height) as f32;
+                builder.set_bounds(AccessRect {
+                    x0: f64::from(run_left),
+                    y0: f64::from(top),
+                    x1: f64::from(run_right),
+                    y1: f64::from(bottom),
+                });
+                builder.set_character_positions(positions);
+                builder.set_character_widths(widths);
+                builder.set_word_starts(word_starts);
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SearchState {
     pub query: String,
     pub case_sensitive: bool,
+    pub regex: bool,
+    pub active: Option<SearchHit>,
+    /// The same canonical visible matches used by paint and the result count.
+    pub matches: std::sync::Arc<[CellSpan]>,
+    /// Viewport-local projection of `active`, withheld while its origin is
+    /// off-screen. Kept separate so navigation retains its absolute anchor.
+    pub active_span: Option<CellSpan>,
+    /// Invalid regex, if compilation failed. Invalid patterns never fall back
+    /// to literal highlighting or retain a previous valid pattern's matches.
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchCacheKey {
+    query: String,
+    case_sensitive: bool,
+    regex: bool,
+}
+
+impl SearchCacheKey {
+    fn matches(&self, state: &SearchState) -> bool {
+        self.query == state.query
+            && self.case_sensitive == state.case_sensitive
+            && self.regex == state.regex
+    }
+}
+
+#[derive(Debug, Default)]
+struct CachedGrid {
+    source: Option<Arc<Snapshot>>,
+    row_texts: Arc<[Arc<str>]>,
+    document: Arc<AccessDocument>,
+    search_key: Option<SearchCacheKey>,
+    matches: Arc<[CellSpan]>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct GridProjection {
+    row_texts: Arc<[Arc<str>]>,
+    document: Arc<AccessDocument>,
 }
 
 #[derive(Debug, Default)]
@@ -834,6 +1537,7 @@ pub struct TerminalView {
     grid_rect: Option<Rect>,
     grid_metrics: Option<CellMetrics>,
     grid_cells: Option<(usize, usize)>,
+    grid_cache: CachedGrid,
     /// Mouse-reporting modes seen on the previous frame; a change drops the
     /// stale hover dedupe.
     observed_mouse: Option<MouseModes>,
@@ -846,6 +1550,10 @@ pub struct TerminalView {
     scrollback: bool,
     blink_epoch: f64,
     wheel_accum: f32,
+    wheel_scroll: WheelScroll,
+    expected_display_offset: Option<i32>,
+    ime_preview: ImePreview,
+    previous_text_edit_owner: Option<egui::Id>,
     selecting: bool,
     /// Scrollbar drag state; freezes the thumb/track geometry for the drag.
     scrollbar_grab: Option<ScrollbarGrab>,
@@ -858,7 +1566,6 @@ pub struct TerminalView {
     soft_image: SoftImage,
     soft_size: Option<[usize; 2]>,
     soft_key: Option<u64>,
-    soft_last_render: f64,
     /// Logical rect the cached surface was composed for. Held during a
     /// debounced resize so the old pixels are painted instead of re-rendering.
     soft_rect: Option<Rect>,
@@ -880,6 +1587,18 @@ pub struct TerminalView {
 }
 
 impl TerminalView {
+    fn reconcile_accessibility_focus(&self, ui: &Ui, response: &egui::Response) {
+        let requested = ui.input(|input| {
+            input.has_accesskit_action_request(response.id, egui::accesskit::Action::Focus)
+        });
+        if requested && let Some(owner) = self.previous_text_edit_owner {
+            // egui Memory already handled the request before this pass. Restore
+            // the actual foreign editor instead of stealing keyboard and IME
+            // state from search merely because the AT targeted the grid.
+            ui.ctx().memory_mut(|memory| memory.request_focus(owner));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn show(
         &mut self,
@@ -893,6 +1612,13 @@ impl TerminalView {
         material: Material,
     ) -> TerminalResponse {
         let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        self.reconcile_accessibility_focus(ui, &response);
+        let terminal_typing = response.has_focus() && !ui.ctx().text_edit_focused();
+        if terminal_typing {
+            ui.input(|input| update_ime_preview(&mut self.ime_preview, &input.events));
+        } else {
+            self.ime_preview.clear();
+        }
         let ppp = ui.ctx().pixels_per_point();
         let rect = soft::snap_rect(response.rect, ppp);
         let metrics = atlas.metrics();
@@ -901,6 +1627,18 @@ impl TerminalView {
         let first_layout = self.last_layout.is_none();
 
         if target_cols == 0 || target_rows == 0 || metrics.width <= 0.0 || metrics.height <= 0.0 {
+            let accessibility = TerminalAccessSnapshot::from_grid(
+                String::new(),
+                0,
+                0,
+                self.ime_preview.text.clone(),
+                response.has_focus(),
+            );
+            let focus = TerminalFocusState {
+                active: response.has_focus(),
+                activated: response.gained_focus(),
+                consumed: false,
+            };
             return TerminalResponse {
                 response,
                 actions: Vec::new(),
@@ -908,6 +1646,8 @@ impl TerminalView {
                 rows: target_rows,
                 input_sent: false,
                 motion_sent: false,
+                accessibility,
+                focus,
             };
         }
 
@@ -963,7 +1703,7 @@ impl TerminalView {
         // While a resize is debounced, paint the snapshot and grid that the
         // session actually has so cells, selection, and search stay aligned.
         let snapshot_started = Instant::now();
-        let snapshot = session.snapshot();
+        let snapshot = Arc::new(session.snapshot());
         let snapshot_time = snapshot_started.elapsed();
         if snapshot_time.as_millis() > 4 && log::log_enabled!(log::Level::Debug) {
             log::debug!(
@@ -977,6 +1717,16 @@ impl TerminalView {
         self.observe_mouse_modes(snapshot.modes);
         let (cols, rows) = (snapshot.cols, snapshot.rows);
         if cols == 0 || rows == 0 {
+            let accessibility = TerminalAccessSnapshot::from_terminal_grid(
+                &snapshot,
+                &self.ime_preview.text,
+                response.has_focus(),
+            );
+            let focus = TerminalFocusState {
+                active: response.has_focus(),
+                activated: response.gained_focus(),
+                consumed: false,
+            };
             return TerminalResponse {
                 response,
                 actions: Vec::new(),
@@ -984,6 +1734,8 @@ impl TerminalView {
                 rows,
                 input_sent: false,
                 motion_sent: false,
+                accessibility,
+                focus,
             };
         }
         let grid_rect = Rect::from_min_size(
@@ -998,9 +1750,17 @@ impl TerminalView {
 
         let origin = grid_rect.min;
         let selection = selection_ranges(&snapshot, cols, rows);
-        let row_texts: Vec<String> = (0..rows)
-            .map(|row| row_text(&snapshot, row, cols))
-            .collect();
+        let projection = self.project_grid(&snapshot);
+        let mut accessibility = TerminalAccessSnapshot::from_terminal_parts(
+            &snapshot,
+            &projection.document,
+            &self.ime_preview.text,
+            response.has_focus(),
+        );
+        accessibility
+            .preedit_active_range
+            .clone_from(&self.ime_preview.active_range_chars);
+        let row_texts = projection.row_texts;
 
         let blinking = config.cursor_blink && snapshot.cursor.blinking;
         let show_cursor =
@@ -1047,11 +1807,12 @@ impl TerminalView {
             paint_selection(&painter, &selection, origin, &metrics, tokens);
             paint_search(
                 &painter,
-                &row_texts,
                 search.as_ref(),
                 origin,
                 &metrics,
                 tokens,
+                cols,
+                rows,
             );
             paint_cells(
                 &painter, atlas, &snapshot, theme, origin, &metrics, cols, rows, ppp, caret_cell,
@@ -1066,6 +1827,14 @@ impl TerminalView {
         {
             painter.add(frame.into_shape(content_rect));
         }
+        paint_ime_preview(
+            &painter,
+            &self.ime_preview,
+            &snapshot,
+            origin,
+            &metrics,
+            &spec,
+        );
         if blinking && snapshot.cursor.visible {
             // Wake up when the cursor needs to flip.
             let phase = blink_phase(now - self.blink_epoch);
@@ -1085,9 +1854,15 @@ impl TerminalView {
         let ctrl = mods.ctrl || mods.command;
         let mouse_mode = self.mouse_mode(mods.shift);
 
-        self.ime_pos = pointer
-            .and_then(|pos| Self::cell_at(pos, grid_rect, &metrics, (cols, rows)))
-            .map(|(row, col)| cell_rect(origin, &metrics, row, col).min);
+        self.ime_pos = Some(
+            cell_rect(
+                origin,
+                &metrics,
+                snapshot.cursor.row.min(rows - 1),
+                snapshot.cursor.col.min(cols - 1),
+            )
+            .min,
+        );
         if !self.ime_allowed {
             ui.ctx()
                 .send_viewport_cmd(ViewportCommand::IMEAllowed(true));
@@ -1114,7 +1889,7 @@ impl TerminalView {
 
         let mut actions = Vec::new();
 
-        if response.clicked() || response.drag_started() {
+        if (response.clicked() || response.drag_started()) && !ui.ctx().text_edit_focused() {
             response.request_focus();
         }
 
@@ -1280,6 +2055,7 @@ impl TerminalView {
                         // Apply the full delta exactly once here; the easing
                         // path is skipped for a drag frame.
                         if frame.delta != 0 {
+                            self.record_commanded_scroll(display_offset, frame.delta);
                             session.scroll(frame.delta);
                             ui.ctx().request_repaint();
                         }
@@ -1348,11 +2124,17 @@ impl TerminalView {
         let mut motion_sent = false;
         let wheel = wheel_notches(ui, rows);
         if !ctrl && response.hovered() && wheel != 0.0 {
-            self.wheel_accum += wheel;
-            let whole = self.wheel_accum.trunc();
-            self.wheel_accum -= whole;
-            let notches = whole as i32;
-            if notches != 0 && self.modes.mouse_reporting && !mods.shift {
+            let reports_to_child = self.modes.mouse_reporting && !mods.shift;
+            let reports_arrows = self.modes.alternate_screen && !self.modes.mouse_reporting;
+            let notches = if reports_to_child || reports_arrows {
+                self.wheel_accum += wheel;
+                let whole = self.wheel_accum.trunc();
+                self.wheel_accum -= whole;
+                whole as i32
+            } else {
+                0
+            };
+            if notches != 0 && reports_to_child {
                 let (row, col) = pointer
                     .and_then(|pos| Self::cell_at_clamped(pos, grid_rect, &metrics, (cols, rows)))
                     .unwrap_or((0, 0));
@@ -1365,7 +2147,7 @@ impl TerminalView {
                     session.write(&report);
                 }
                 input_sent = true;
-            } else if notches != 0 && self.modes.alternate_screen && !self.modes.mouse_reporting {
+            } else if notches != 0 && reports_arrows {
                 let count = notches.unsigned_abs().saturating_mul(3);
                 let key = if notches > 0 { Key::Up } else { Key::Down };
                 // Same encoder-facing modes as `encode_input`: the live session
@@ -1379,10 +2161,11 @@ impl TerminalView {
                     session.write(&bytes);
                 }
                 input_sent = true;
-            } else if notches != 0 {
-                self.scroll_target = apply_wheel(self.scroll_target, notches);
+            } else if !reports_to_child && !reports_arrows {
+                let lines = ui.input(|input| self.wheel_scroll.push_events(&input.events, rows));
                 self.scroll_target = self
                     .scroll_target
+                    .saturating_add(lines)
                     .clamp(0, i32::try_from(snapshot.history_size).unwrap_or(i32::MAX));
             }
         }
@@ -1489,8 +2272,18 @@ impl TerminalView {
         // frame, so skipping it on the first focused frame would leave arrows
         // navigating focus for that pass.
         ui.memory_mut(|m| m.set_focus_lock_filter(response.id, grid_focus_lock_filter()));
+        publish_accessibility(ui, &response, grid_rect, &metrics, &accessibility);
+        let consumed = consume_accessibility_requests(ui, &response, session, &accessibility);
         self.record_frame();
+        let focused = ui.ctx().memory(|memory| memory.focused());
+        self.previous_text_edit_owner =
+            focused.filter(|id| *id != response.id && ui.ctx().text_edit_focused());
 
+        let focus = TerminalFocusState {
+            active: response.has_focus(),
+            activated: response.gained_focus(),
+            consumed,
+        };
         TerminalResponse {
             response,
             actions,
@@ -1498,6 +2291,8 @@ impl TerminalView {
             rows,
             input_sent,
             motion_sent,
+            accessibility,
+            focus,
         }
     }
 
@@ -1529,13 +2324,28 @@ impl TerminalView {
         self.frame_last = Some(now);
     }
 
+    fn adopt_uncommanded_growth(&mut self, current: i32) {
+        if let Some(expected) = self.expected_display_offset
+            && current > expected
+        {
+            self.scroll_target = self.scroll_target.saturating_add(current - expected);
+        }
+        self.expected_display_offset = Some(current);
+    }
+
+    fn record_commanded_scroll(&mut self, current: i32, delta: i32) {
+        self.expected_display_offset = Some(current.saturating_add(delta).max(0));
+    }
+
     fn animate_scroll(&mut self, ui: &Ui, session: &Session, snapshot: &Snapshot) {
         let history = i32::try_from(snapshot.history_size).unwrap_or(i32::MAX);
-        self.scroll_target = self.scroll_target.clamp(0, history);
         let current = i32::try_from(snapshot.display_offset).unwrap_or(i32::MAX);
+        self.adopt_uncommanded_growth(current);
+        self.scroll_target = self.scroll_target.clamp(0, history);
         let diff = self.scroll_target - current;
         if diff != 0 {
             let step = (diff.abs() / 3).max(1) * diff.signum();
+            self.record_commanded_scroll(current, step);
             session.scroll(step);
             ui.ctx().request_repaint();
         }
@@ -1556,44 +2366,32 @@ impl TerminalView {
         let needs_render =
             self.soft_key != Some(key) || self.soft_size != size || self.soft_texture.0.is_none();
         if needs_render {
-            let now = ui.ctx().input(|input| input.time);
-            let frame_dt = f64::from(frame_interval(ui));
-            // Defer only inside half a refresh; rendering on every changed
-            // fingerprint lets vsync pace the app at 75 Hz.
-            if self.soft_texture.0.is_some()
-                && let Some(delay) = coalesce_delay(now - self.soft_last_render, frame_dt)
-            {
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs_f64(delay));
-            } else {
-                let started = Instant::now();
-                match soft::render_surface(atlas, snapshot, spec) {
-                    Some(image) => {
-                        let render_time = started.elapsed();
-                        self.soft_key = Some(key);
-                        self.soft_size = Some(image.size);
-                        self.soft_rect = Some(spec.rect);
-                        self.soft_last_render = now;
-                        let stats = self.upload_soft(ui.ctx(), image);
-                        if log::log_enabled!(log::Level::Debug) {
-                            log::debug!(
-                                "soft surface {}x{} render {:?} upload {:?} bands {} bytes {}",
-                                self.soft_size.map_or(0, |size| size[0]),
-                                self.soft_size.map_or(0, |size| size[1]),
-                                render_time,
-                                stats.elapsed,
-                                stats.bands,
-                                stats.bytes
-                            );
-                        }
+            let started = Instant::now();
+            match soft::render_surface(atlas, snapshot, spec) {
+                Some(image) => {
+                    let render_time = started.elapsed();
+                    self.soft_key = Some(key);
+                    self.soft_size = Some(image.size);
+                    self.soft_rect = Some(spec.rect);
+                    let stats = self.upload_soft(ui.ctx(), image);
+                    if log::log_enabled!(log::Level::Debug) {
+                        log::debug!(
+                            "soft surface {}x{} render {:?} upload {:?} bands {} bytes {}",
+                            self.soft_size.map_or(0, |size| size[0]),
+                            self.soft_size.map_or(0, |size| size[1]),
+                            render_time,
+                            stats.elapsed,
+                            stats.bands,
+                            stats.bytes
+                        );
                     }
-                    None => {
-                        self.soft_key = None;
-                        self.soft_size = None;
-                        self.soft_rect = None;
-                        self.soft_texture.0 = None;
-                        self.soft_image = SoftImage(None);
-                    }
+                }
+                None => {
+                    self.soft_key = None;
+                    self.soft_size = None;
+                    self.soft_rect = None;
+                    self.soft_texture.0 = None;
+                    self.soft_image = SoftImage(None);
                 }
             }
         }
@@ -2013,7 +2811,7 @@ impl TerminalView {
         response: &egui::Response,
         session: &Session,
         snapshot: &Snapshot,
-        row_texts: &[String],
+        row_texts: &[Arc<str>],
         grid_rect: Rect,
         metrics: &CellMetrics,
         grid: (usize, usize),
@@ -2152,7 +2950,7 @@ impl TerminalView {
                     2 => SelectionType::Semantic,
                     _ => SelectionType::Lines,
                 };
-                session.selection_clear();
+                session.clear_selection();
                 session.selection_start(kind, col, row, Side::Left);
                 self.selecting = true;
             }
@@ -2318,6 +3116,7 @@ impl TerminalView {
             .any(|event| matches!(event, Event::Text(_) | Event::Ime(ImeEvent::Commit(_))));
         let modes = encoder_modes(modes, shift_enter_newline);
         let mut bytes = Vec::new();
+        let mut encoded_text_keys = 0_usize;
 
         for event in events {
             match event {
@@ -2328,11 +3127,14 @@ impl TerminalView {
                     ..
                 } => {
                     let mods = key_mods(modifiers);
+                    let alt_gr_text = mods.ctrl && mods.alt && has_text;
                     if let Some(key) = map_key(*key) {
                         bytes.extend_from_slice(&encode_key(KeyInput::new(key, mods, None), modes));
-                    } else if mods.ctrl
-                        && (!mods.alt || !has_text)
-                        && let Some(ch) = printable_char(*key)
+                    } else if let Some(ch) = printable_char(*key)
+                        && ((mods.ctrl && (!mods.alt || !has_text))
+                            || (modes.kitty_keyboard & KITTY_DISAMBIGUATE != 0
+                                && (mods.shift || mods.ctrl || mods.alt)
+                                && !alt_gr_text))
                     {
                         // Ctrl+Alt is AltGr on many layouts. When it produces a
                         // text event, that event carries the composed
@@ -2342,6 +3144,7 @@ impl TerminalView {
                             KeyInput::new(Key::Char(ch), mods, None),
                             modes,
                         ));
+                        encoded_text_keys += 1;
                     } else if !has_text
                         && !mods.ctrl
                         && !mods.alt
@@ -2354,7 +3157,8 @@ impl TerminalView {
                     }
                 }
                 Event::Text(text) => {
-                    if modifiers.ctrl && !modifiers.alt {
+                    if encoded_text_keys > 0 {
+                        encoded_text_keys -= 1;
                         continue;
                     }
                     // Flag 8 must see ordinary characters as CSI-u too. A plain keypress
@@ -2382,6 +3186,106 @@ impl TerminalView {
         }
 
         if bytes.is_empty() { None } else { Some(bytes) }
+    }
+
+    fn project_grid(&mut self, snapshot: &Arc<Snapshot>) -> GridProjection {
+        let same_grid = self.grid_cache.source.as_ref().is_some_and(|source| {
+            Arc::ptr_eq(source, snapshot) || same_text_grid(source, snapshot)
+        });
+        let reflowed = !same_grid
+            && self
+                .grid_cache
+                .source
+                .as_ref()
+                .is_some_and(|source| source.cols != snapshot.cols);
+        if !same_grid {
+            self.grid_cache.row_texts = (0..snapshot.rows)
+                .map(|row| Arc::<str>::from(row_text(snapshot, row, snapshot.cols)))
+                .collect();
+            self.grid_cache.document = Arc::new(AccessDocument::from_snapshot(snapshot));
+            self.grid_cache.source = Some(snapshot.clone());
+        }
+
+        let query_changed = match (&self.grid_cache.search_key, self.search.as_ref()) {
+            (Some(cached), Some(search)) => !cached.matches(search),
+            (None, None) => false,
+            _ => true,
+        };
+        if query_changed || !same_grid {
+            let (matches, error) = match self.search.as_ref() {
+                Some(search) if !search.query.is_empty() => {
+                    match SearchSpec::new(&search.query, search.case_sensitive, search.regex) {
+                        Ok(spec) => (Arc::from(find_visible_matches(snapshot, &spec)), None),
+                        Err(error) => (Arc::from(Vec::<CellSpan>::new()), Some(error)),
+                    }
+                }
+                _ => (Arc::from(Vec::<CellSpan>::new()), None),
+            };
+            self.grid_cache.matches = matches;
+            self.grid_cache.error = error;
+            self.grid_cache.search_key = self.search.as_ref().map(|search| SearchCacheKey {
+                query: search.query.clone(),
+                case_sensitive: search.case_sensitive,
+                regex: search.regex,
+            });
+        }
+        if let Some(search) = self.search.as_mut() {
+            if query_changed || reflowed {
+                search.active = None;
+            }
+            search.matches = self.grid_cache.matches.clone();
+            search.error.clone_from(&self.grid_cache.error);
+            search.active_span = search.active.as_ref().and_then(|hit| {
+                visible_active_span(
+                    (hit.start.line, hit.start.column),
+                    (hit.end.line, hit.end.column),
+                    snapshot,
+                    &search.matches,
+                )
+            });
+        }
+        GridProjection {
+            row_texts: self.grid_cache.row_texts.clone(),
+            document: self.grid_cache.document.clone(),
+        }
+    }
+
+    fn snap_live_state(&mut self) {
+        self.scroll_target = 0;
+        self.expected_display_offset = Some(0);
+        self.wheel_accum = 0.0;
+        self.wheel_scroll.clear();
+    }
+
+    /// Reconcile the viewport after actual keyboard/paste bytes were written.
+    /// The caller must not invoke this for IME preedit or mouse bookkeeping.
+    pub fn input_written(&mut self, session: &Session) {
+        session.clear_selection();
+        session.scroll_to_live();
+        self.snap_live_state();
+    }
+
+    /// Bring a full-grid search hit into view and return the post-scroll
+    /// snapshot when movement was required. The command is accounted for so a
+    /// subsequent shell-output snapshot cannot mistake it for grid growth.
+    pub fn reveal_search_hit(
+        &mut self,
+        session: &Session,
+        snapshot: &Snapshot,
+        hit: SearchHit,
+    ) -> Option<Snapshot> {
+        let history = i32::try_from(snapshot.history_size).unwrap_or(i32::MAX);
+        let current = i32::try_from(snapshot.display_offset).unwrap_or(i32::MAX);
+        self.record_commanded_scroll(current, 0);
+        self.scroll_target = current;
+        let target = search_reveal_target(hit.start.line, history, current, snapshot.rows)?;
+        if target == current {
+            return None;
+        }
+        self.record_commanded_scroll(current, target - current);
+        self.scroll_target = target;
+        session.scroll(target - current);
+        Some(session.snapshot())
     }
 
     /// Compute the grid size that fits inside `rect`, accounting for padding.
@@ -2436,6 +3340,54 @@ impl TerminalView {
         let clamped = pos.clamp(rect.min, rect.max);
         Self::cell_at(clamped, rect, metrics, grid)
     }
+}
+
+/// Project an absolute search hit without performing another text search.
+/// The candidate must already be present in this frame's canonical visible
+/// matches, which also rejects stale hits after terminal content changes.
+fn visible_active_span(
+    start: (i32, usize),
+    end: (i32, usize),
+    snapshot: &Snapshot,
+    visible_matches: &[CellSpan],
+) -> Option<CellSpan> {
+    if snapshot.rows == 0 || snapshot.cols == 0 {
+        return None;
+    }
+    let history = i32::try_from(snapshot.history_size).unwrap_or(i32::MAX);
+    let current = i32::try_from(snapshot.display_offset).unwrap_or(i32::MAX);
+    let row = start.0.checked_sub(history.checked_sub(current)?)?;
+    let row = usize::try_from(row).ok()?;
+    if row >= snapshot.rows {
+        return None;
+    }
+    let end_col = if start.0 == end.0 {
+        end.1
+    } else {
+        snapshot.cols
+    };
+    let candidate = CellSpan {
+        row,
+        start_col: start.1,
+        end_col: end_col.min(snapshot.cols),
+    };
+    visible_matches.contains(&candidate).then_some(candidate)
+}
+
+fn search_reveal_target(line: i32, history: i32, current: i32, rows: usize) -> Option<i32> {
+    if rows == 0 {
+        return None;
+    }
+    let row = line.checked_sub(history.checked_sub(current)?)?;
+    let rows = i32::try_from(rows).unwrap_or(i32::MAX);
+    let delta = if row < 0 {
+        row.saturating_neg()
+    } else if row >= rows {
+        rows.saturating_sub(1).saturating_sub(row)
+    } else {
+        return None;
+    };
+    Some(current.saturating_add(delta).clamp(0, history.max(0)))
 }
 
 /// Accumulate wheel notches into a scroll target. One notch is three lines.
@@ -2600,32 +3552,47 @@ fn paint_selection(
 
 fn paint_search(
     painter: &egui::Painter,
-    row_texts: &[String],
     search: Option<&SearchState>,
     origin: Pos2,
     metrics: &CellMetrics,
     tokens: &Tokens,
+    cols: usize,
+    rows: usize,
 ) {
     let Some(search) = search else {
         return;
     };
-    if search.query.is_empty() {
-        return;
-    }
-    let highlight = Color32::from_rgba_unmultiplied(
-        tokens.accent.r(),
-        tokens.accent.g(),
-        tokens.accent.b(),
-        96,
-    );
-    for (row, text) in row_texts.iter().enumerate() {
-        for (start, end) in find_matches(text, &search.query, search.case_sensitive) {
-            let rect = Rect::from_min_size(
-                cell_rect(origin, metrics, row, start).min,
-                vec2(metrics.width * (end - start) as f32, metrics.height),
-            );
-            painter.rect_filled(rect, 0.0, highlight);
+    let paint_span = |span: CellSpan, alpha| {
+        if span.row >= rows {
+            return;
         }
+        let start = span.start_col.min(cols);
+        let end = span.end_col.min(cols);
+        if start >= end {
+            return;
+        }
+        let rect = Rect::from_min_size(
+            cell_rect(origin, metrics, span.row, start).min,
+            vec2(metrics.width * (end - start) as f32, metrics.height),
+        );
+        let highlight = Color32::from_rgba_unmultiplied(
+            tokens.accent.r(),
+            tokens.accent.g(),
+            tokens.accent.b(),
+            alpha,
+        );
+        painter.rect_filled(rect, 0.0, highlight);
+    };
+    for span in search
+        .matches
+        .iter()
+        .copied()
+        .filter(|span| Some(*span) != search.active_span)
+    {
+        paint_span(span, soft::SEARCH_ALPHA);
+    }
+    if let Some(active) = search.active_span {
+        paint_span(active, soft::ACTIVE_SEARCH_ALPHA);
     }
 }
 
@@ -3064,6 +4031,19 @@ pub(crate) fn row_text(snapshot: &Snapshot, row: usize, cols: usize) -> String {
     text
 }
 
+fn same_text_grid(left: &Snapshot, right: &Snapshot) -> bool {
+    left.cols == right.cols
+        && left.rows == right.rows
+        && left.combining == right.combining
+        && left.cells.len() == right.cells.len()
+        && left.cells.iter().zip(&right.cells).all(|(left, right)| {
+            left.ch == right.ch
+                && left.flags == right.flags
+                && left.combining_start == right.combining_start
+                && left.combining_len == right.combining_len
+        })
+}
+
 fn frame_interval(ui: &Ui) -> f32 {
     ui.ctx()
         .input(|input| input.stable_dt)
@@ -3150,35 +4130,6 @@ fn is_url_terminator(ch: char) -> bool {
             ch,
             '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
         )
-}
-
-pub(crate) fn find_matches(text: &str, needle: &str, case_sensitive: bool) -> Vec<(usize, usize)> {
-    let haystack: Vec<char> = text.chars().collect();
-    let needle: Vec<char> = needle.chars().collect();
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i + needle.len() <= haystack.len() {
-        let matched = needle.iter().enumerate().all(|(offset, wanted)| {
-            let got = haystack[i + offset];
-            if case_sensitive {
-                got == *wanted
-            } else if got.is_ascii() && wanted.is_ascii() {
-                got.eq_ignore_ascii_case(wanted)
-            } else {
-                got.to_lowercase().eq(wanted.to_lowercase())
-            }
-        });
-        if matched {
-            out.push((i, i + needle.len()));
-            i += needle.len();
-        } else {
-            i += 1;
-        }
-    }
-    out
 }
 
 fn trim_selection(text: &str) -> String {
@@ -3302,6 +4253,75 @@ fn encoder_modes(modes: TermModes, shift_enter_newline: bool) -> KeyModes {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ImePreview {
+    text: String,
+    active_range_chars: Option<std::ops::Range<usize>>,
+}
+
+impl ImePreview {
+    fn clear(&mut self) {
+        self.text.clear();
+        self.active_range_chars = None;
+    }
+}
+
+fn update_ime_preview(preview: &mut ImePreview, events: &[Event]) {
+    for event in events {
+        match event {
+            Event::Ime(ImeEvent::Preedit {
+                text,
+                active_range_chars,
+            }) => {
+                preview.text.clear();
+                preview.text.push_str(text);
+                preview.active_range_chars.clone_from(active_range_chars);
+                if text.is_empty() {
+                    preview.active_range_chars = None;
+                }
+            }
+            Event::Ime(ImeEvent::Commit(_)) => preview.clear(),
+            _ => {}
+        }
+    }
+}
+
+/// Composition is painted outside the cached terminal surface and with the UI
+/// font pipeline, so CJK fallback glyphs never enter the terminal glyph atlas.
+fn paint_ime_preview(
+    painter: &egui::Painter,
+    preview: &ImePreview,
+    snapshot: &Snapshot,
+    origin: Pos2,
+    metrics: &CellMetrics,
+    spec: &SurfaceSpec<'_>,
+) {
+    if preview.text.is_empty() || snapshot.cols == 0 || snapshot.rows == 0 {
+        return;
+    }
+    let theme = spec.theme;
+    let font_size = spec.font_size;
+    let ppp = spec.ppp;
+    let rect = cell_rect(
+        origin,
+        metrics,
+        snapshot.cursor.row.min(snapshot.rows - 1),
+        snapshot.cursor.col.min(snapshot.cols - 1),
+    );
+    let font = egui::FontId::proportional((font_size.max(1.0) * ppp).round() / ppp.max(0.01));
+    let painted = painter.text(
+        rect.min,
+        egui::Align2::LEFT_TOP,
+        preview.text.as_str(),
+        font,
+        design::color(theme.fg),
+    );
+    painter.line_segment(
+        [painted.left_bottom(), painted.right_bottom()],
+        egui::Stroke::new((ppp.max(1.0) / ppp).max(0.5), design::color(theme.fg)),
+    );
+}
+
 /// Encode committed text one character at a time, for paths that must use key reports.
 fn encode_text_chars(bytes: &mut Vec<u8>, text: &str, mods: Mods, modes: KeyModes) {
     for ch in text.chars() {
@@ -3343,6 +4363,59 @@ mod tests {
             !should_reclaim_focus(grid, None, false, false),
             "a grid that never had focus and is not hovered stays passive"
         );
+    }
+
+    #[test]
+    fn native_focus_does_not_steal_from_previous_text_editor() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut editor_id: Option<egui::Id> = None;
+        let mut terminal_id: Option<egui::Id> = None;
+        let mut view = TerminalView::default();
+        for pass in 0..3 {
+            let input = if pass == 2 {
+                egui::RawInput {
+                    events: vec![Event::AccessKitActionRequest(ActionRequest {
+                        action: Action::Focus,
+                        target_tree: TreeId::ROOT,
+                        target_node: terminal_id.unwrap().accesskit_id(),
+                        data: None,
+                    })],
+                    ..Default::default()
+                }
+            } else {
+                egui::RawInput::default()
+            };
+            let mut output = ctx.run_ui(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let editor = ui.add(egui::TextEdit::singleline(&mut String::new()));
+                    editor_id = Some(editor.id);
+                    let terminal = ui.allocate_rect(
+                        Rect::from_min_size(pos2(0.0, 40.0), vec2(300.0, 100.0)),
+                        Sense::click(),
+                    );
+                    terminal_id = Some(terminal.id);
+                    if pass == 0 {
+                        editor.request_focus();
+                    }
+                    if pass == 1 {
+                        view.previous_text_edit_owner = editor_id;
+                    }
+                    if pass == 2 {
+                        view.reconcile_accessibility_focus(ui, &terminal);
+                        assert!(
+                            ui.ctx()
+                                .memory(|memory| memory.has_focus(editor_id.unwrap()))
+                        );
+                        assert!(!terminal.has_focus());
+                    }
+                });
+            });
+            let _ = output.platform_output.accesskit_update.take();
+            output.textures_delta.clear();
+        }
     }
 
     #[test]
@@ -3400,6 +4473,7 @@ mod tests {
                     seen_events = ui.ctx().input(|i| i.events.clone());
                 });
             });
+            let _ = output.platform_output.accesskit_update;
             output.textures_delta.clear();
             (grid.expect("the grid widget runs every pass"), seen_events)
         };
@@ -3452,6 +4526,92 @@ mod tests {
             width_px: 9,
             height_px: 18,
         }
+    }
+
+    #[test]
+    fn access_snapshot_from_grid_exposes_complete_text_and_caret() {
+        let access = TerminalAccessSnapshot::from_grid(
+            "abc\n你好".to_string(),
+            1,
+            1,
+            "预".to_string(),
+            true,
+        );
+        assert_eq!(access.text.as_ref(), "abc\n你好");
+        assert_eq!((access.row, access.col), (1, 1));
+        assert_eq!(access.preedit.as_ref(), "预");
+        assert!(access.focused);
+    }
+
+    #[test]
+    fn accessibility_uses_real_terminal_and_text_run_nodes() {
+        use egui::accesskit::Role;
+
+        let access =
+            TerminalAccessSnapshot::from_grid("abc\n你好".to_string(), 1, 1, String::new(), true);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut terminal_id = None;
+        let output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+                let response = ui.allocate_rect(rect, Sense::click());
+                terminal_id = Some(response.id);
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+                publish_accessibility(ui, &response, rect, &metrics(), &access);
+            });
+        });
+        let mut output = output;
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("an enabled accessibility tree");
+        output.textures_delta.clear();
+        let terminal_id = terminal_id.unwrap().accesskit_id();
+        let terminal = update
+            .nodes
+            .iter()
+            .find_map(|(id, node)| (*id == terminal_id).then_some(node))
+            .expect("the existing terminal response node");
+        assert_eq!(terminal.role(), Role::Terminal);
+        assert!(terminal.supports_action(egui::accesskit::Action::SetTextSelection));
+        let mut values = update
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::TextRun)
+            .map(|(_, node)| node.value().unwrap_or_default().to_string())
+            .collect::<Vec<_>>();
+        values.sort();
+        assert_eq!(values, ["abc\n".to_string(), "你好".to_string()]);
+    }
+
+    #[test]
+    fn native_text_positions_preserve_wide_cell_selection_geometry() {
+        let mut snapshot = Snapshot::empty(6, 1);
+        snapshot.cells[0].ch = 'a';
+        snapshot.cells[1].ch = '界';
+        snapshot.cells[1].flags = CellFlags::WIDE_CHAR;
+        snapshot.cells[2].flags = CellFlags::WIDE_CHAR_SPACER;
+        snapshot.cells[3].ch = 'e';
+        snapshot.cells[3].combining_len = 1;
+        snapshot.combining = vec!['\u{301}'];
+        let access = TerminalAccessSnapshot::from_terminal_grid(&snapshot, "", true);
+        assert_eq!(access.text.as_ref(), "a界e\u{301}");
+        let id = egui::Id::unique("terminal-grid");
+        let selection = egui::accesskit::TextSelection {
+            anchor: egui::accesskit::TextPosition {
+                node: access_run_id(id, 0, 0),
+                character_index: 1,
+            },
+            focus: egui::accesskit::TextPosition {
+                node: access_run_id(id, 0, 0),
+                character_index: 2,
+            },
+        };
+        let (anchor, focus) = access.native_grid_selection(id, selection).unwrap();
+        assert_eq!((anchor.row, anchor.col, anchor.side), (0, 1, Side::Left));
+        assert_eq!((focus.row, focus.col, focus.side), (0, 2, Side::Right));
     }
 
     #[test]
@@ -3580,6 +4740,213 @@ mod tests {
         assert_eq!(apply_wheel(0, 3), 9);
         assert_eq!(apply_wheel(9, -2), 3);
         assert_eq!(apply_wheel(1, -1), 0);
+    }
+
+    #[test]
+    fn wheel_rounding_is_independent_of_device_event_precision() {
+        let mut discrete = WheelScroll::default();
+        assert_eq!(discrete.push(MouseWheelUnit::Line, 1.0, 24), 3);
+        assert_eq!(discrete.push(MouseWheelUnit::Line, -1.0, 24), -3);
+
+        let mut high_resolution = WheelScroll::default();
+        assert_eq!(high_resolution.push(MouseWheelUnit::Line, 0.2, 24), 0);
+        assert_eq!(high_resolution.push(MouseWheelUnit::Line, 0.2, 24), 0);
+        assert_eq!(high_resolution.push(MouseWheelUnit::Line, 0.2, 24), 3);
+        assert_eq!(high_resolution.push(MouseWheelUnit::Line, -0.2, 24), -3);
+
+        // A clamped viewport does not reset the fractional wheel phase.
+        assert_eq!(high_resolution.push(MouseWheelUnit::Line, 0.2, 24), 3);
+    }
+
+    #[test]
+    fn pixel_scrolling_crosses_individual_rows_with_natural_sign() {
+        let mut wheel = WheelScroll::default();
+        assert_eq!(wheel.push(MouseWheelUnit::Point, 25.0, 24), 0);
+        assert_eq!(wheel.push(MouseWheelUnit::Point, 24.0, 24), 0);
+        assert_eq!(wheel.push(MouseWheelUnit::Point, 1.0, 24), 1);
+        assert_eq!(wheel.push(MouseWheelUnit::Point, -49.0, 24), 0);
+        assert_eq!(wheel.push(MouseWheelUnit::Point, -1.0, 24), -1);
+    }
+
+    #[test]
+    fn output_growth_moves_the_scroll_anchor_but_not_the_live_bottom() {
+        let mut view = TerminalView {
+            scroll_target: 7,
+            expected_display_offset: Some(7),
+            ..TerminalView::default()
+        };
+        view.adopt_uncommanded_growth(9);
+        assert_eq!(view.scroll_target, 9);
+        assert_eq!(view.expected_display_offset, Some(9));
+
+        view.record_commanded_scroll(9, -2);
+        assert_eq!(view.expected_display_offset, Some(7));
+        // One output row arrived with that command: only that row is adopted.
+        view.adopt_uncommanded_growth(8);
+        assert_eq!(view.scroll_target, 10);
+        assert_eq!(view.expected_display_offset, Some(8));
+
+        let mut live = TerminalView::default();
+        live.adopt_uncommanded_growth(0);
+        assert_eq!(live.scroll_target, 0);
+        assert_eq!(live.expected_display_offset, Some(0));
+    }
+
+    #[test]
+    fn input_snap_flushes_local_wheel_inertia_but_preedit_does_not() {
+        let mut view = TerminalView {
+            scroll_target: 12,
+            expected_display_offset: Some(12),
+            wheel_accum: 0.75,
+            wheel_scroll: WheelScroll {
+                line_phase: 0.4,
+                point_phase: 42.0,
+            },
+            ..TerminalView::default()
+        };
+        update_ime_preview(
+            &mut view.ime_preview,
+            &[Event::Ime(ImeEvent::Preedit {
+                text: "に".to_string(),
+                active_range_chars: Some(0..1),
+            })],
+        );
+        assert_eq!(view.scroll_target, 12);
+        assert_eq!(view.wheel_accum, 0.75);
+        view.snap_live_state();
+        assert_eq!(view.scroll_target, 0);
+        assert_eq!(view.expected_display_offset, Some(0));
+        assert_eq!(view.wheel_accum, 0.0);
+        assert_eq!(view.wheel_scroll.line_phase, 0.0);
+        assert_eq!(view.wheel_scroll.point_phase, 0.0);
+    }
+
+    #[test]
+    fn projected_search_is_cached_and_uses_wide_cell_geometry() {
+        let mut snapshot = Arc::new(Snapshot::empty(6, 1));
+        Arc::get_mut(&mut snapshot).unwrap().cells[0].ch = 'a';
+        Arc::get_mut(&mut snapshot).unwrap().cells[1].ch = '界';
+        Arc::get_mut(&mut snapshot).unwrap().cells[1].flags = CellFlags::WIDE_CHAR;
+        Arc::get_mut(&mut snapshot).unwrap().cells[2].flags = CellFlags::WIDE_CHAR_SPACER;
+        Arc::get_mut(&mut snapshot).unwrap().cells[3].ch = 'a';
+        let mut view = TerminalView {
+            search: Some(SearchState {
+                query: "a界".to_string(),
+                case_sensitive: true,
+                ..SearchState::default()
+            }),
+            ..TerminalView::default()
+        };
+        let first = view.project_grid(&snapshot);
+        assert_eq!(first.row_texts[0].as_ref(), "a界 a  ");
+        let first_matches = view.search.as_ref().unwrap().matches.clone();
+        assert_eq!(
+            first_matches.as_ref(),
+            &[illness_term::CellSpan {
+                row: 0,
+                start_col: 0,
+                end_col: 3,
+            }]
+        );
+
+        let mut repainted = (*snapshot).clone();
+        repainted.cursor.col = 3;
+        let repainted = Arc::new(repainted);
+        let second = view.project_grid(&repainted);
+        assert!(Arc::ptr_eq(&first.row_texts, &second.row_texts));
+        assert!(Arc::ptr_eq(
+            &first_matches,
+            &view.search.as_ref().unwrap().matches
+        ));
+
+        view.search.as_mut().unwrap().query = "界a".to_string();
+        let third = view.project_grid(&repainted);
+        assert!(Arc::ptr_eq(&first.row_texts, &third.row_texts));
+        assert!(!Arc::ptr_eq(
+            &first_matches,
+            &view.search.as_ref().unwrap().matches
+        ));
+        assert_eq!(view.search.as_ref().unwrap().matches[0].start_col, 1);
+        assert_eq!(view.search.as_ref().unwrap().matches[0].end_col, 4);
+
+        {
+            let search = view.search.as_mut().unwrap();
+            search.query = "[".to_string();
+            search.regex = true;
+        }
+        view.project_grid(&repainted);
+        assert!(view.search.as_ref().unwrap().matches.is_empty());
+        assert!(view.search.as_ref().unwrap().error.is_some());
+
+        {
+            let search = view.search.as_mut().unwrap();
+            search.query = "界".to_string();
+            search.regex = false;
+        }
+        view.project_grid(&repainted);
+        assert_eq!(view.search.as_ref().unwrap().matches.len(), 1);
+        assert_eq!(view.search.as_ref().unwrap().matches[0].start_col, 1);
+        assert_eq!(view.search.as_ref().unwrap().matches[0].end_col, 3);
+        assert_eq!(view.search.as_ref().unwrap().error, None);
+    }
+
+    #[test]
+    fn active_search_span_uses_the_reveal_projection_and_visible_match_geometry() {
+        let mut snapshot = Snapshot::empty(6, 24);
+        snapshot.history_size = 100;
+        snapshot.display_offset = 20;
+        let visible = [CellSpan {
+            row: 10,
+            start_col: 1,
+            end_col: 3,
+        }];
+
+        // This is the same absolute row that search_reveal_target already
+        // recognizes as visible: 90 - (100 - 20) == 10.
+        assert_eq!(
+            visible_active_span((90, 1), (90, 3), &snapshot, &visible),
+            Some(visible[0])
+        );
+        // Off-screen navigation retains its absolute SearchHit; only its
+        // viewport-local paint projection is withheld.
+        assert_eq!(
+            visible_active_span((60, 1), (60, 3), &snapshot, &visible),
+            None
+        );
+        assert_eq!(
+            visible_active_span((110, 1), (110, 3), &snapshot, &visible),
+            None
+        );
+        // A stale hit cannot paint over unrelated text after a snapshot edit.
+        assert_eq!(
+            visible_active_span((90, 2), (90, 4), &snapshot, &visible),
+            None
+        );
+    }
+
+    #[test]
+    fn active_search_span_covers_the_first_wrapped_row_without_crossing_rows() {
+        let mut snapshot = Snapshot::empty(6, 24);
+        snapshot.history_size = 100;
+        snapshot.display_offset = 20;
+        let visible = [CellSpan {
+            row: 10,
+            start_col: 2,
+            end_col: 6,
+        }];
+        assert_eq!(
+            visible_active_span((90, 2), (91, 1), &snapshot, &visible),
+            Some(visible[0])
+        );
+    }
+
+    #[test]
+    fn search_reveal_geometry_targets_full_grid_rows() {
+        assert_eq!(search_reveal_target(90, 100, 20, 24), None);
+        assert_eq!(search_reveal_target(60, 100, 20, 24), Some(40));
+        assert_eq!(search_reveal_target(110, 100, 20, 24), Some(13));
+        assert_eq!(search_reveal_target(0, 100, 0, 24), Some(100));
+        assert_eq!(search_reveal_target(110, 100, 20, 0), None);
     }
 
     #[test]
@@ -3858,15 +5225,6 @@ mod tests {
         assert_eq!(url_at(text, 6), Some("https://x.y".to_string()));
         assert_eq!(url_at(text, 17), None);
         assert_eq!(url_at(text, 16), Some("https://x.y".to_string()));
-    }
-
-    #[test]
-    fn search_finds_non_overlapping_matches() {
-        assert_eq!(find_matches("aaaa", "aa", true), vec![(0, 2), (2, 4)]);
-        assert_eq!(
-            find_matches("Hello hello", "HELLO", false),
-            vec![(0, 5), (6, 11)]
-        );
     }
 
     #[test]
@@ -5036,6 +6394,74 @@ mod tests {
     }
 
     #[test]
+    fn kitty_disambiguate_encodes_modified_text_once() {
+        let events = [
+            key_event(EguiKey::C, Modifiers::CTRL | Modifiers::SHIFT),
+            Event::Text("C".to_string()),
+        ];
+        let bytes = TerminalView::default().encode_input(
+            &events,
+            Modifiers::CTRL | Modifiers::SHIFT,
+            TermModes {
+                kitty_keyboard: 1,
+                ..TermModes::default()
+            },
+            true,
+        );
+        assert_eq!(bytes, Some(b"\x1b[99;6u".to_vec()));
+    }
+
+    #[test]
+    fn unmatched_ctrl_shift_text_is_not_swallowed() {
+        let events = [Event::Text("C".to_string())];
+        assert_eq!(
+            TerminalView::default().encode_input(
+                &events,
+                Modifiers::CTRL | Modifiers::SHIFT,
+                TermModes::default(),
+                true,
+            ),
+            Some(b"C".to_vec())
+        );
+    }
+
+    #[test]
+    fn ime_preview_is_transient_and_zero_length_input_yields_no_bytes() {
+        let mut preview = ImePreview::default();
+        let preedit = [
+            Event::Ime(ImeEvent::Preedit {
+                text: "ni".to_string(),
+                active_range_chars: Some(0..2),
+            }),
+            Event::Ime(ImeEvent::Preedit {
+                text: "に".to_string(),
+                active_range_chars: Some(0..1),
+            }),
+        ];
+        update_ime_preview(&mut preview, &preedit);
+        assert_eq!(preview.text, "に");
+        assert_eq!(preview.active_range_chars, Some(0..1));
+        assert_eq!(
+            encode_input_with(preedit.to_vec()),
+            None,
+            "composition is visible but never raw PTY input"
+        );
+
+        let commit = [Event::Ime(ImeEvent::Commit("日".to_string()))];
+        update_ime_preview(&mut preview, &commit);
+        assert_eq!(preview, ImePreview::default());
+        assert_eq!(
+            encode_input_with(commit.to_vec()),
+            Some("日".as_bytes().to_vec())
+        );
+
+        let empty = [Event::Ime(ImeEvent::Commit(String::new()))];
+        update_ime_preview(&mut preview, &empty);
+        assert_eq!(preview, ImePreview::default());
+        assert_eq!(encode_input_with(empty.to_vec()), None);
+    }
+
+    #[test]
     fn wheel_arrow_encoding_matches_encode_input_modes() {
         let modes = TermModes {
             app_cursor: true,
@@ -5130,17 +6556,54 @@ mod tests {
     }
 
     #[test]
-    fn coalescing_at_75_hz_defers_at_most_half_a_frame() {
-        let dt = 1.0 / 75.0;
-        assert_eq!(coalesce_delay(0.0, dt), Some(dt * 0.5));
-        assert!(
-            coalesce_delay(0.003, dt).is_some_and(|delay| delay < dt * 0.5),
-            "an early change waits only until the half-frame boundary"
+    fn changed_soft_surface_uploads_in_the_same_pass() {
+        let (ctx, mut atlas, theme, snapshot) = caret_fixture();
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let ppp = 1.0;
+        let rect = Rect::from_min_size(
+            Pos2::ZERO,
+            vec2(
+                metrics.width * snapshot.cols as f32,
+                metrics.height * snapshot.rows as f32,
+            ),
         );
-        assert_eq!(coalesce_delay(dt * 0.5, dt), None);
-        assert_eq!(coalesce_delay(dt, dt), None);
-        // A stall must not stretch the coalescing window past a display frame.
-        assert_eq!(coalesce_delay(0.0, 0.2), Some(1.0 / 48.0));
+        let spec = SurfaceSpec {
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            rect,
+            ppp,
+            padding: 0.0,
+            material: Material::Solid,
+            show_cursor: true,
+            search: None,
+            text: true,
+            fills: true,
+            theme,
+            tokens: &tokens,
+            font_size: 14.0,
+            line_height: 1.0,
+        };
+        let old = ctx.load_texture(
+            "old-terminal-frame",
+            ColorImage::filled([1, 1], Color32::BLACK),
+            TextureOptions::NEAREST,
+        );
+        let mut view = TerminalView {
+            soft_texture: SoftTexture(Some(old)),
+            ..TerminalView::default()
+        };
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let painter = ui.painter_at(rect);
+                assert!(view.paint_soft(ui, &painter, &mut atlas, &snapshot, &spec));
+            });
+        });
+        output.textures_delta.clear();
+        assert!(
+            view.soft_key.is_some(),
+            "a changed snapshot must not paint the old texture while coalescing"
+        );
     }
 
     #[test]
