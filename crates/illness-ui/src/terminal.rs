@@ -1273,15 +1273,44 @@ fn access_text_selection(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingSelection {
+    Clear,
+    Set {
+        anchor: TerminalGridPosition,
+        focus: TerminalGridPosition,
+    },
+}
+
 fn consume_accessibility_requests(
     ui: &Ui,
     response: &egui::Response,
     session: &Session,
     access: &TerminalAccessSnapshot,
 ) -> bool {
+    consume_accessibility_requests_with(ui, response, access, |pending| match pending {
+        PendingSelection::Clear => session.clear_selection(),
+        PendingSelection::Set { anchor, focus } => session.selection_set_viewport(
+            SelectionType::Simple,
+            (anchor.col, anchor.row),
+            anchor.side,
+            (focus.col, focus.row),
+            focus.side,
+            access.display_offset,
+        ),
+    })
+}
+
+fn consume_accessibility_requests_with(
+    ui: &Ui,
+    response: &egui::Response,
+    access: &TerminalAccessSnapshot,
+    mut apply_selection: impl FnMut(PendingSelection),
+) -> bool {
     use egui::accesskit::{Action, ActionData};
 
     let mut consumed = false;
+    let mut pending_selection = None;
     ui.ctx().input_mut(|input| {
         input.consume_accesskit_action_requests(response.id, |request| {
             match request.action {
@@ -1297,18 +1326,11 @@ fn consume_accessibility_requests(
                         && let Some((anchor, focus)) =
                             access.native_grid_selection(response.id, selection)
                     {
-                        if anchor == focus {
-                            session.clear_selection();
+                        pending_selection = Some(if anchor == focus {
+                            PendingSelection::Clear
                         } else {
-                            session.selection_set_viewport(
-                                SelectionType::Simple,
-                                (anchor.col, anchor.row),
-                                anchor.side,
-                                (focus.col, focus.row),
-                                focus.side,
-                                access.display_offset,
-                            );
-                        }
+                            PendingSelection::Set { anchor, focus }
+                        });
                     }
                     true
                 }
@@ -1316,6 +1338,11 @@ fn consume_accessibility_requests(
             }
         });
     });
+    // Event delivery can own the terminal lock while its repaint waker waits
+    // for this context. Never acquire that terminal lock under the input guard.
+    if let Some(pending) = pending_selection {
+        apply_selection(pending);
+    }
     consumed
 }
 
@@ -3111,9 +3138,21 @@ impl TerminalView {
         modes: TermModes,
         shift_enter_newline: bool,
     ) -> Option<Vec<u8>> {
-        let has_text = events
-            .iter()
-            .any(|event| matches!(event, Event::Text(_) | Event::Ime(ImeEvent::Commit(_))));
+        let mut has_text = false;
+        let mut has_text_event = false;
+        for event in events {
+            match event {
+                Event::Text(_) => {
+                    has_text = true;
+                    has_text_event = true;
+                }
+                Event::Ime(ImeEvent::Commit(_)) => has_text = true,
+                _ => {}
+            }
+            if has_text && has_text_event {
+                break;
+            }
+        }
         let modes = encoder_modes(modes, shift_enter_newline);
         let mut bytes = Vec::new();
         let mut encoded_text_keys = 0_usize;
@@ -3128,13 +3167,15 @@ impl TerminalView {
                 } => {
                     let mods = key_mods(modifiers);
                     let alt_gr_text = mods.ctrl && mods.alt && has_text;
+                    let shift_only_text = has_text_event && mods.shift && !mods.ctrl && !mods.alt;
                     if let Some(key) = map_key(*key) {
                         bytes.extend_from_slice(&encode_key(KeyInput::new(key, mods, None), modes));
                     } else if let Some(ch) = printable_char(*key)
                         && ((mods.ctrl && (!mods.alt || !has_text))
                             || (modes.kitty_keyboard & KITTY_DISAMBIGUATE != 0
                                 && (mods.shift || mods.ctrl || mods.alt)
-                                && !alt_gr_text))
+                                && !alt_gr_text
+                                && !shift_only_text))
                     {
                         // Ctrl+Alt is AltGr on many layouts. When it produces a
                         // text event, that event carries the composed
@@ -3150,6 +3191,11 @@ impl TerminalView {
                         && !mods.alt
                         && let Some(ch) = printable_char(*key)
                     {
+                        let ch = match (*key, mods.shift) {
+                            (EguiKey::Semicolon, true) => ':',
+                            (EguiKey::Equals, true) => '+',
+                            _ => ch,
+                        };
                         bytes.extend_from_slice(&encode_key(
                             KeyInput::new(Key::Char(ch), mods, None),
                             modes,
@@ -4612,6 +4658,223 @@ mod tests {
         let (anchor, focus) = access.native_grid_selection(id, selection).unwrap();
         assert_eq!((anchor.row, anchor.col, anchor.side), (0, 1, Side::Left));
         assert_eq!((focus.row, focus.col, focus.side), (0, 2, Side::Right));
+    }
+
+    fn apply_pending_selection_for_test(
+        state: &std::sync::Mutex<Option<(TerminalGridPosition, TerminalGridPosition)>>,
+        pending: PendingSelection,
+    ) {
+        let selected = match pending {
+            PendingSelection::Clear => None,
+            PendingSelection::Set { anchor, focus } => Some((anchor, focus)),
+        };
+        *state.lock().expect("fake terminal lock") = selected;
+    }
+
+    #[test]
+    fn accesskit_selection_does_not_deadlock_repaint_waker() {
+        use egui::accesskit::{
+            Action, ActionData, ActionRequest, TextPosition, TextSelection, TreeId,
+        };
+        use std::sync::{Mutex, mpsc};
+        use std::thread;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let access =
+            TerminalAccessSnapshot::from_grid("abcd".to_owned(), 0, 0, String::new(), true);
+        let state = Arc::new(Mutex::new(None));
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (attempt_tx, attempt_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        // Mirrors EventProxy::send_event: the PTY worker still owns the terminal
+        // lock when its repaint waker enters the same egui context.
+        let worker = {
+            let ctx = ctx.clone();
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                let state_guard = state.lock().expect("fake terminal lock");
+                locked_tx.send(()).expect("UI is listening");
+                attempt_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("UI attempted the selection");
+                ctx.request_repaint();
+                drop(state_guard);
+            })
+        };
+
+        let ui = {
+            let ctx = ctx.clone();
+            let access = access.clone();
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                let mut terminal_id = None;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+                        let response = ui.allocate_rect(rect, Sense::click());
+                        terminal_id = Some(response.id);
+                        publish_accessibility(ui, &response, rect, &metrics(), &access);
+                    });
+                });
+                let _ = output.platform_output.accesskit_update.take();
+                output.textures_delta.clear();
+
+                locked_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("PTY worker owns the terminal lock");
+                let run = access_run_id(terminal_id.unwrap(), 0, 0);
+                let action = Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetTextSelection,
+                    target_tree: TreeId::ROOT,
+                    target_node: terminal_id.unwrap().accesskit_id(),
+                    data: Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: TextPosition {
+                            node: run,
+                            character_index: 1,
+                        },
+                        focus: TextPosition {
+                            node: run,
+                            character_index: 3,
+                        },
+                    })),
+                });
+                let mut consumed = false;
+                let apply_state = Arc::clone(&state);
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events: vec![action],
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+                            let response = ui.allocate_rect(rect, Sense::click());
+                            assert_eq!(response.id, terminal_id.unwrap());
+                            publish_accessibility(ui, &response, rect, &metrics(), &access);
+                            consumed = consume_accessibility_requests_with(
+                                ui,
+                                &response,
+                                &access,
+                                |pending| {
+                                    attempt_tx.send(()).expect("repaint worker is listening");
+                                    apply_pending_selection_for_test(&apply_state, pending);
+                                },
+                            );
+                        });
+                    },
+                );
+                let _ = output.platform_output.accesskit_update.take();
+                output.textures_delta.clear();
+                let selected = *state.lock().expect("fake terminal lock");
+                done_tx
+                    .send((consumed, selected))
+                    .expect("test is listening");
+            })
+        };
+
+        let (consumed, selected) = match done_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(result) => {
+                worker.join().expect("repaint worker finishes");
+                ui.join().expect("UI worker finishes");
+                result
+            }
+            Err(error) => {
+                // Detach a deadlocked pre-fix pair instead of joining it forever.
+                drop(worker);
+                drop(ui);
+                panic!("selection/repaint lock cycle did not finish: {error}");
+            }
+        };
+        assert!(consumed);
+        assert_eq!(
+            selected,
+            Some((
+                TerminalGridPosition {
+                    row: 0,
+                    col: 1,
+                    side: Side::Left,
+                },
+                TerminalGridPosition {
+                    row: 0,
+                    col: 2,
+                    side: Side::Right,
+                },
+            ))
+        );
+    }
+
+    #[test]
+    fn accesskit_clear_selection_preserves_behavior() {
+        use egui::accesskit::{
+            Action, ActionData, ActionRequest, TextPosition, TextSelection, TreeId,
+        };
+        use std::sync::Mutex;
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let access = TerminalAccessSnapshot::from_grid("abc".to_owned(), 0, 0, String::new(), true);
+        let state = Mutex::new(Some((
+            TerminalGridPosition {
+                row: 0,
+                col: 0,
+                side: Side::Left,
+            },
+            TerminalGridPosition {
+                row: 0,
+                col: 2,
+                side: Side::Right,
+            },
+        )));
+        let mut terminal_id = None;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+                let response = ui.allocate_rect(rect, Sense::click());
+                terminal_id = Some(response.id);
+                publish_accessibility(ui, &response, rect, &metrics(), &access);
+            });
+        });
+        let _ = output.platform_output.accesskit_update.take();
+        output.textures_delta.clear();
+
+        let caret = TextPosition {
+            node: access_run_id(terminal_id.unwrap(), 0, 0),
+            character_index: 0,
+        };
+        let mut consumed = false;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events: vec![Event::AccessKitActionRequest(ActionRequest {
+                    action: Action::SetTextSelection,
+                    target_tree: TreeId::ROOT,
+                    target_node: terminal_id.unwrap().accesskit_id(),
+                    data: Some(ActionData::SetTextSelection(TextSelection {
+                        anchor: caret,
+                        focus: caret,
+                    })),
+                })],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let rect = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 100.0));
+                    let response = ui.allocate_rect(rect, Sense::click());
+                    publish_accessibility(ui, &response, rect, &metrics(), &access);
+                    consumed =
+                        consume_accessibility_requests_with(ui, &response, &access, |pending| {
+                            apply_pending_selection_for_test(&state, pending)
+                        });
+                });
+            },
+        );
+        let _ = output.platform_output.accesskit_update.take();
+        output.textures_delta.clear();
+        ctx.request_repaint();
+
+        assert!(consumed);
+        assert_eq!(*state.lock().expect("fake terminal lock"), None);
     }
 
     #[test]
@@ -6374,6 +6637,74 @@ mod tests {
             ]),
             Some(b"@".to_vec())
         );
+    }
+
+    #[test]
+    fn shift_only_semicolon_and_equals_without_text_emit_shifted_characters() {
+        let shifted = [EguiKey::Semicolon, EguiKey::Equals]
+            .map(|key| encode_input_with(vec![key_event(key, Modifiers::SHIFT)]));
+        assert_eq!(shifted, [Some(b":".to_vec()), Some(b"+".to_vec())]);
+
+        let plain = [EguiKey::Semicolon, EguiKey::Equals]
+            .map(|key| encode_input_with(vec![key_event(key, Modifiers::default())]));
+        assert_eq!(plain, [Some(b";".to_vec()), Some(b"=".to_vec())]);
+    }
+
+    #[test]
+    fn kitty_flag_one_shifted_semicolon_equals_emit_text_characters() {
+        let view = TerminalView::default();
+        let modes = TermModes {
+            kitty_keyboard: 1,
+            ..TermModes::default()
+        };
+        let encode = |key, modifiers, text: &str| {
+            view.encode_input(
+                &[key_event(key, modifiers), Event::Text(text.to_owned())],
+                modifiers,
+                modes,
+                true,
+            )
+        };
+        let actual = [
+            encode(EguiKey::Semicolon, Modifiers::SHIFT, ":"),
+            encode(EguiKey::Equals, Modifiers::SHIFT, "+"),
+            encode(EguiKey::A, Modifiers::SHIFT, "A"),
+            encode(EguiKey::Semicolon, Modifiers::CTRL, ";"),
+            encode(EguiKey::Equals, Modifiers::ALT, "="),
+            encode(EguiKey::Semicolon, Modifiers::default(), ";"),
+            encode(EguiKey::Equals, Modifiers::default(), "="),
+        ];
+        assert_eq!(
+            actual,
+            [
+                Some(b":".to_vec()),
+                Some(b"+".to_vec()),
+                Some(b"A".to_vec()),
+                Some(b"\x1b[59;5u".to_vec()),
+                Some(b"\x1b[61;3u".to_vec()),
+                Some(b";".to_vec()),
+                Some(b"=".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn kitty_flag_one_ime_commit_is_not_treated_as_paired_text() {
+        let events = [
+            key_event(EguiKey::Semicolon, Modifiers::SHIFT),
+            Event::Ime(ImeEvent::Commit("日".to_string())),
+        ];
+        let actual = TerminalView::default().encode_input(
+            &events,
+            Modifiers::SHIFT,
+            TermModes {
+                kitty_keyboard: 1,
+                ..TermModes::default()
+            },
+            true,
+        );
+        let expected = [b"\x1b[59;2u".as_slice(), "日".as_bytes()].concat();
+        assert_eq!(actual, Some(expected));
     }
 
     #[test]
