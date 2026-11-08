@@ -258,6 +258,10 @@ fn directory_argument(argument: &OsStr) -> Option<PathBuf> {
 }
 
 fn main() -> anyhow::Result<()> {
+    if let Some(status) = platform::console_bootstrap_entrypoint() {
+        std::process::exit(status);
+    }
+
     let startup = match parse_command_line(std::env::args_os().skip(1)) {
         Ok(startup) => startup,
         Err(message) => {

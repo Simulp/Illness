@@ -7,6 +7,7 @@
 
 use anyhow::{Context, Result};
 use illness_core::{Material, Rgb};
+use illness_term::SpawnSpec;
 use raw_window_handle::HasWindowHandle;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -62,6 +63,139 @@ const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 /// `ACCENT_DISABLED`: clears any previously applied accent policy.
 #[cfg(target_os = "windows")]
 const ACCENT_DISABLED: u32 = 0;
+
+pub const CONSOLE_BOOTSTRAP_FLAG: &str = "--console-bootstrap";
+
+/// Wrap a requested shell in this executable's pre-UI console bootstrap.
+///
+/// On non-Windows hosts there is no Win32 input mode to prepare, so the
+/// original launch specification is already complete.
+pub fn console_bootstrap_spec(spec: SpawnSpec, current_exe: &Path) -> SpawnSpec {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = current_exe;
+        spec
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let SpawnSpec {
+            program,
+            args: original_args,
+            cwd,
+            env,
+            scrollback,
+            cursor,
+        } = spec;
+        let mut args = Vec::with_capacity(original_args.len() + 3);
+        args.push(CONSOLE_BOOTSTRAP_FLAG.to_owned());
+        args.push("--".to_owned());
+        args.push(program);
+        args.extend(original_args);
+        SpawnSpec {
+            program: current_exe.to_string_lossy().into_owned(),
+            args,
+            cwd,
+            env,
+            scrollback,
+            cursor,
+        }
+    }
+}
+
+/// Run a Windows child in the calling process's already-prepared console.
+///
+/// `None` means this process is not a bootstrap invocation and should continue
+/// through ordinary CLI and UI startup. Every malformed invocation is caught
+/// here, before logging, registry work, or a native window can be created.
+pub fn console_bootstrap_entrypoint() -> Option<i32> {
+    #[cfg(target_os = "windows")]
+    {
+        console_bootstrap_entrypoint_windows()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn console_bootstrap_entrypoint_windows() -> Option<i32> {
+    use std::process::{Command, Stdio};
+
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(OsStr::new(CONSOLE_BOOTSTRAP_FLAG)) {
+        return None;
+    }
+    let reject = |message: &str| {
+        eprintln!("Illness console bootstrap: {message}");
+        Some(2)
+    };
+    if args.next().as_deref() != Some(OsStr::new("--")) {
+        return reject("expected '--' and a program");
+    }
+    let Some(program) = args.next() else {
+        return reject("a program is required after '--'");
+    };
+    if program.is_empty() {
+        return reject("the program must not be empty");
+    }
+    if let Err(error) = enable_console_virtual_terminal_input() {
+        eprintln!("Illness console bootstrap could not enable VT input: {error}");
+        return Some(1);
+    }
+
+    // The tail is passed as raw OS strings. Keeping the parent's cwd and full
+    // environment preserves the SpawnSpec those settings already established.
+    let mut child = match Command::new(&program)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!(
+                "Illness console bootstrap could not start {}: {error}",
+                program.to_string_lossy()
+            );
+            return Some(1);
+        }
+    };
+    match child.wait() {
+        Ok(status) => Some(status.code().unwrap_or(1)),
+        Err(error) => {
+            eprintln!("Illness console bootstrap could not wait for its child: {error}");
+            Some(1)
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn enable_console_virtual_terminal_input() -> std::io::Result<()> {
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
+        SetConsoleMode,
+    };
+
+    // Safety: GetStdHandle returns a process-held OS handle, not borrowed
+    // memory. The mode pointer refers to an initialized u32 for the complete
+    // GetConsoleMode call, and no Win32 call retains a Rust pointer.
+    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if input.is_null() {
+        return Ok(());
+    }
+    let mut mode = 0;
+    // A redirected stdin has no console mode. It remains a valid launch
+    // environment; actual console handles take the VT-enabling path below.
+    if unsafe { GetConsoleMode(input, &mut mode) } == 0 {
+        return Ok(());
+    }
+    if unsafe { SetConsoleMode(input, mode | ENABLE_VIRTUAL_TERMINAL_INPUT) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Unique id for the window subclass that observes the modal move loop.
 #[cfg(target_os = "windows")]
@@ -643,6 +777,88 @@ pub fn wsl_profiles() -> Vec<illness_core::Profile> {
     // Safety: key was opened successfully above and is not used afterwards.
     unsafe { RegCloseKey(key) };
     profiles
+}
+
+/// Return root and all of its descendants in leaves-first postorder.
+///
+/// The visited set protects hard termination from inconsistent or recycled
+/// parent IDs in a process snapshot, including a cycle that names the root as
+/// its own descendant.
+#[cfg(target_os = "windows")]
+fn process_tree_order(root_pid: u32, parentages: &[(u32, u32)]) -> Vec<u32> {
+    use std::collections::HashSet;
+
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, parent_pid) in parentages {
+        children.entry(parent_pid).or_default().push(pid);
+    }
+    fn visit(
+        pid: u32,
+        children: &HashMap<u32, Vec<u32>>,
+        visited: &mut std::collections::HashSet<u32>,
+        order: &mut Vec<u32>,
+    ) {
+        if !visited.insert(pid) {
+            return;
+        }
+        if let Some(descendants) = children.get(&pid) {
+            for &descendant in descendants {
+                visit(descendant, children, visited, order);
+            }
+        }
+        order.push(pid);
+    }
+
+    let mut order = Vec::new();
+    visit(root_pid, &children, &mut HashSet::new(), &mut order);
+    order
+}
+
+/// Select only one direct child; grandchildren and ambiguous children never
+/// stand in for the real shell.
+#[cfg(target_os = "windows")]
+fn unique_direct_child_pid(parent_pid: u32, parentages: &[(u32, u32)]) -> Option<u32> {
+    let mut found = None;
+    for &(pid, parent) in parentages {
+        if parent == parent_pid {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(pid);
+        }
+    }
+    found
+}
+
+/// Resolve the real shell launched by a bootstrap process from one process
+/// snapshot. No snapshot, no child, or multiple direct children means unknown.
+#[cfg(target_os = "windows")]
+pub fn console_shell_pid(bootstrap_pid: u32) -> Option<u32> {
+    unique_direct_child_pid(bootstrap_pid, &process_parentages())
+}
+
+/// Non-Windows spawn specifications are unwrapped, so the watcher PID already
+/// names the shell itself.
+#[cfg(not(target_os = "windows"))]
+pub fn console_shell_pid(shell_pid: u32) -> Option<u32> {
+    Some(shell_pid)
+}
+
+/// Terminate a bootstrap's complete process tree deepest-first.
+///
+/// Descendant relationships and traversal come from one process snapshot;
+/// every process is visited at most once and the root is always last.
+#[cfg(target_os = "windows")]
+pub fn terminate_process_tree(root_pid: u32) {
+    for pid in process_tree_order(root_pid, &process_parentages()) {
+        terminate_process(pid);
+    }
+}
+
+/// Other platforms have no ConPTY process tree to abandon.
+#[cfg(not(target_os = "windows"))]
+pub fn terminate_process_tree(root_pid: u32) {
+    terminate_process(root_pid);
 }
 
 /// Terminate one process by pid, best effort.
@@ -1733,7 +1949,7 @@ fn system_time_to_filetime(time: std::time::SystemTime) -> u64 {
 /// after spawn. `ILLNESS_NO_PRIORITY_BOOST` disables the whole thing. Never
 /// panics.
 pub fn boost_console_priority(
-    shell_pid: Option<u32>,
+    bootstrap_pid: Option<u32>,
     spawn_at: std::time::SystemTime,
     cancelled: bool,
 ) {
@@ -1742,20 +1958,20 @@ pub fn boost_console_priority(
         if cancelled || !priority_boost_enabled() {
             return;
         }
-        if let Some(pid) = shell_pid {
+        if let Some(pid) = bootstrap_pid.and_then(console_shell_pid) {
             boost_shell_threads(pid);
         }
         let spawn_at = system_time_to_filetime(spawn_at);
         let spawned = std::thread::Builder::new()
             .name("illness-console-priority".to_string())
-            .spawn(move || boost_console_priority_blocking(shell_pid, spawn_at));
+            .spawn(move || boost_console_priority_blocking(bootstrap_pid, spawn_at));
         if let Err(error) = spawned {
             log::debug!("could not start the console priority worker: {error}");
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (shell_pid, spawn_at, cancelled);
+        let _ = (bootstrap_pid, spawn_at, cancelled);
     }
 }
 
@@ -1794,14 +2010,14 @@ enum HostBoost {
 /// Only ConPTY hosts are handled here; the shell's threads were boosted
 /// synchronously and are refreshed once shortly after.
 #[cfg(target_os = "windows")]
-fn boost_console_priority_blocking(shell_pid: Option<u32>, spawn_at: u64) {
+fn boost_console_priority_blocking(bootstrap_pid: Option<u32>, spawn_at: u64) {
     let our_pid = std::process::id();
     let mut scanned = 0usize;
     let mut already_boosted = 0usize;
     let mut skipped = 0usize;
     for attempt in 0..CONSOLE_PRIORITY_ATTEMPTS {
         if attempt == CONSOLE_PRIORITY_THREAD_REFRESH_ATTEMPT
-            && let Some(pid) = shell_pid
+            && let Some(pid) = bootstrap_pid.and_then(console_shell_pid)
         {
             // The shell was boosted synchronously at spawn; this refresh only
             // covers threads created since. A shell that exited in the
@@ -1920,22 +2136,23 @@ fn wide_eq_ignore_ascii_case(name: &[u16], expected: &str) -> bool {
             .all(|(&unit, &byte)| unit < 0x80 && (unit as u8).eq_ignore_ascii_case(&byte))
 }
 
-/// Our ConPTY hosts, direct children of this process spawned by winconpty.
+/// Visit every process entry from one consistent Toolhelp snapshot.
 #[cfg(target_os = "windows")]
-fn console_tree_pids(our_pid: u32) -> Vec<u32> {
+fn for_each_process_entry(
+    mut observe: impl FnMut(&windows_sys::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W),
+) {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
         TH32CS_SNAPPROCESS,
     };
 
-    let mut hosts = Vec::new();
     // Safety: no pointer arguments; the returned handle is checked below and
     // owned by SnapshotHandle.
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
-        log::debug!("could not snapshot processes to boost the console tree");
-        return hosts;
+        log::debug!("could not snapshot processes");
+        return;
     }
     let snapshot = SnapshotHandle(snapshot);
 
@@ -1946,17 +2163,36 @@ fn console_tree_pids(our_pid: u32) -> Vec<u32> {
         ..Default::default()
     };
     // Safety: `entry` is a live, correctly sized out-buffer for the snapshot's
-    // full lifetime.
+    // full lifetime. The observer may not retain its borrowed reference.
     let mut more = unsafe { Process32FirstW(snapshot.0, &raw mut entry) } != 0;
     while more {
-        // The parent check is cheap and rejects almost every entry before the
-        // name is compared, so no string is built for unrelated processes.
-        if entry.th32ParentProcessID == our_pid && entry_is_conpty_host(&entry) {
-            hosts.push(entry.th32ProcessID);
-        }
+        observe(&entry);
         // Safety: same live buffer, advanced to the next entry.
         more = unsafe { Process32NextW(snapshot.0, &raw mut entry) } != 0;
     }
+}
+
+/// `(pid, parent_pid)` for every process in one process snapshot.
+#[cfg(target_os = "windows")]
+fn process_parentages() -> Vec<(u32, u32)> {
+    let mut parentages = Vec::new();
+    for_each_process_entry(|entry| {
+        parentages.push((entry.th32ProcessID, entry.th32ParentProcessID));
+    });
+    parentages
+}
+
+/// Our ConPTY hosts, direct children of this process spawned by winconpty.
+#[cfg(target_os = "windows")]
+fn console_tree_pids(our_pid: u32) -> Vec<u32> {
+    let mut hosts = Vec::new();
+    for_each_process_entry(|entry| {
+        // The parent check is cheap and rejects almost every entry before the
+        // name is compared, so no string is built for unrelated processes.
+        if entry.th32ParentProcessID == our_pid && entry_is_conpty_host(entry) {
+            hosts.push(entry.th32ProcessID);
+        }
+    });
     hosts
 }
 
@@ -2829,15 +3065,16 @@ mod tests {
         CONSOLE_PRIORITY_FAST_ATTEMPTS, CONSOLE_PRIORITY_FAST_RETRY, CONSOLE_PRIORITY_RETRY,
         CONTEXT_MENU_VERBS, ContextMenuAction, MoveAccent, PEB_LAYOUT_32, PEB_LAYOUT_64, PathKind,
         PathProbeCache, ProbeBatch, accent_state_for_move, acrylic_state, acrylic_tint,
-        automatic_context_menu_allowed, conpty_pin_inbox, console_priority_delay,
-        context_menu_action, context_menu_command, context_menu_command_executable,
-        context_menu_command_valid, context_menu_verbs_complete, curdir_header_layout,
-        decode_curdir_header, decode_curdir_text, entry_is_conpty_host, host_is_ours,
-        is_executable_folder, is_network_path, machine_is_wow64, needs_priority_boost,
-        path_has_prefix, path_kind_with_deadline, peb_layout_for_target, pick_startup_dir,
-        plausible_process_path, priority_boost_disabled, probe_paths, probe_with_deadline,
-        process_cwd, strip_nt_prefix, terminated_curdir_len, transparency_allowed,
-        unique_probe_paths,
+        automatic_context_menu_allowed, conpty_pin_inbox, console_bootstrap_spec,
+        console_priority_delay, console_shell_pid, context_menu_action, context_menu_command,
+        context_menu_command_executable, context_menu_command_valid, context_menu_verbs_complete,
+        curdir_header_layout, decode_curdir_header, decode_curdir_text, entry_is_conpty_host,
+        host_is_ours, is_executable_folder, is_network_path, machine_is_wow64,
+        needs_priority_boost, path_has_prefix, path_kind_with_deadline, peb_layout_for_target,
+        pick_startup_dir, plausible_process_path, priority_boost_disabled, probe_paths,
+        probe_with_deadline, process_cwd, process_is_alive, process_parentages, process_tree_order,
+        strip_nt_prefix, terminate_process, terminate_process_tree, terminated_curdir_len,
+        transparency_allowed, unique_direct_child_pid, unique_probe_paths,
     };
     use illness_core::Rgb;
     use std::ffi::OsStr;
@@ -3056,6 +3293,235 @@ mod tests {
                 "{disable:?} disables"
             );
         }
+    }
+
+    #[test]
+    fn process_tree_order_is_descendants_first_and_cycle_safe() {
+        let parentages = [(10, 7), (20, 10), (30, 20), (40, 10), (7, 30), (50, 60)];
+        assert_eq!(
+            process_tree_order(10, &parentages),
+            vec![7, 30, 20, 40, 10],
+            "every descendant precedes the bootstrap exactly once, even through a parent cycle"
+        );
+        assert_eq!(process_tree_order(99, &parentages), vec![99]);
+    }
+
+    #[test]
+    fn console_shell_pid_requires_a_unique_direct_child() {
+        assert_eq!(unique_direct_child_pid(1, &[(2, 1), (3, 2)]), Some(2));
+        assert_eq!(unique_direct_child_pid(1, &[(2, 1), (3, 1)]), None);
+        assert_eq!(unique_direct_child_pid(99, &[(2, 1), (3, 2)]), None);
+    }
+
+    struct ProcessFixture {
+        root: std::process::Child,
+        directory: std::path::PathBuf,
+        pids: Vec<u32>,
+    }
+
+    impl ProcessFixture {
+        fn spawn() -> (Self, std::path::PathBuf) {
+            use std::process::{Command, Stdio};
+
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos();
+            let directory =
+                std::env::temp_dir().join(format!("illness-tree-{}-{stamp}", std::process::id()));
+            let startup = directory.join("startup");
+            let shell_cwd = directory.join("shell");
+            std::fs::create_dir_all(&startup).expect("startup directory");
+            std::fs::create_dir_all(&shell_cwd).expect("shell directory");
+            let script = directory.join("tree.ps1");
+            std::fs::write(
+                &script,
+                concat!(
+                    "param([int]$Depth, [string]$ShellCwd)\n",
+                    "if ($Depth -gt 1) {\n",
+                    "  $arguments = @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', ",
+                    "'-File', $PSCommandPath, '-Depth', ($Depth - 1), '-ShellCwd', $ShellCwd)\n",
+                    "  $child = Start-Process -FilePath powershell.exe -ArgumentList $arguments -PassThru\n",
+                    "}\n",
+                    "if ($Depth -eq 1) {\n",
+                    "  Set-Location -LiteralPath $ShellCwd\n",
+                    "  # Set-Location alone leaves the native PEB cwd unchanged.\n",
+                    "  [Environment]::CurrentDirectory = $ShellCwd\n",
+                    "}\n",
+                    "Start-Sleep -Seconds 60\n",
+                ),
+            )
+            .expect("write process fixture");
+            let root = Command::new("powershell.exe")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    script.to_str().expect("UTF-8 fixture"),
+                    "-Depth",
+                    "2",
+                    "-ShellCwd",
+                    shell_cwd.to_str().expect("UTF-8 shell cwd"),
+                ])
+                .current_dir(&startup)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn real process tree");
+            let root_pid = root.id();
+            (
+                Self {
+                    root,
+                    directory,
+                    pids: vec![root_pid],
+                },
+                shell_cwd,
+            )
+        }
+
+        fn root_pid(&self) -> u32 {
+            self.root.id()
+        }
+
+        fn refresh_order(&mut self) -> Vec<u32> {
+            let order = process_tree_order(self.root_pid(), &process_parentages());
+            self.pids = order.clone();
+            order
+        }
+    }
+
+    impl Drop for ProcessFixture {
+        fn drop(&mut self) {
+            // A successful live-CWD poll may finish before its shell was ever
+            // added to `pids`. Take ownership of the current tree directly,
+            // then retain any previously observed processes as a cleanup net.
+            let root_pid = self.root_pid();
+            let mut pids = process_tree_order(root_pid, &process_parentages());
+            let mut seen = pids
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            pids.extend(
+                self.pids
+                    .iter()
+                    .copied()
+                    .filter(|pid| *pid != root_pid && seen.insert(*pid)),
+            );
+            pids.retain(|pid| *pid != root_pid);
+            pids.push(root_pid);
+            for pid in pids {
+                terminate_process(pid);
+            }
+            let _ = self.root.kill();
+            let _ = self.root.wait();
+            let _ = std::fs::remove_dir_all(&self.directory);
+        }
+    }
+
+    #[test]
+    fn live_cwd_resolves_real_shell_not_bootstrap() {
+        let (mut fixture, expected) = ProcessFixture::spawn();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut actual = None;
+        while Instant::now() < deadline {
+            if let Some(shell_pid) = console_shell_pid(fixture.root_pid()) {
+                if process_cwd(shell_pid).as_deref() == Some(expected.as_path()) {
+                    actual = process_cwd(shell_pid);
+                    break;
+                }
+                fixture.pids.push(shell_pid);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            actual,
+            Some(expected),
+            "the shell changed away from bootstrap cwd"
+        );
+        assert_ne!(
+            process_cwd(fixture.root_pid()),
+            actual,
+            "bootstrap cwd is stale"
+        );
+    }
+
+    #[test]
+    fn process_fixture_drop_reaps_previously_untracked_descendants() {
+        let (fixture, expected) = ProcessFixture::spawn();
+        let root_pid = fixture.root_pid();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut shell_ready = false;
+        while Instant::now() < deadline {
+            if let Some(shell_pid) = console_shell_pid(root_pid)
+                && process_cwd(shell_pid).as_deref() == Some(expected.as_path())
+            {
+                shell_ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Deliberately do not seed the guard's cache with the shell. This is
+        // the successful first-poll path in the live-CWD regression above.
+        assert_eq!(fixture.pids, vec![root_pid]);
+        let owned = process_tree_order(root_pid, &process_parentages());
+        drop(fixture);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && owned.iter().any(|pid| process_is_alive(*pid)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let survivors = owned
+            .iter()
+            .copied()
+            .filter(|pid| process_is_alive(*pid))
+            .collect::<Vec<_>>();
+        for pid in survivors.iter().copied() {
+            terminate_process(pid);
+        }
+        assert!(shell_ready, "real shell reached its requested native cwd");
+        assert!(
+            survivors.is_empty(),
+            "fixture drop leaked processes: {survivors:?}"
+        );
+    }
+
+    #[test]
+    fn process_tree_terminates_real_descendants_before_root() {
+        let (mut fixture, _) = ProcessFixture::spawn();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut order = Vec::new();
+        while Instant::now() < deadline {
+            order = fixture.refresh_order();
+            if order.len() == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            order.len(),
+            3,
+            "bootstrap, shell, and grandchild were observed: {order:?}"
+        );
+        assert_eq!(order.last().copied(), Some(fixture.root_pid()));
+        let shell_pid = console_shell_pid(fixture.root_pid()).expect("real direct shell");
+        assert_eq!(order.get(1), Some(&shell_pid));
+
+        terminate_process_tree(fixture.root_pid());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && fixture.pids.iter().any(|pid| process_is_alive(*pid)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            fixture.pids.iter().all(|pid| !process_is_alive(*pid)),
+            "no process survived: {:?}",
+            fixture.pids
+        );
+        fixture.refresh_order();
+        assert_eq!(fixture.pids, vec![fixture.root_pid()]);
     }
 
     #[test]
@@ -3638,6 +4104,41 @@ mod tests {
         assert_eq!(acrylic_tint(theme_bg, 0.0) & 0x00ff_ffff, 0x0056_3412);
         assert_eq!(acrylic_tint(theme_bg, 50.0) & 0x00ff_ffff, 0x0056_3412);
         assert_eq!(acrylic_tint(theme_bg, 100.0) & 0x00ff_ffff, 0x0056_3412);
+    }
+
+    #[test]
+    fn console_bootstrap_spec_preserves_context_and_settings() {
+        use illness_term::SpawnSpec;
+
+        let spec = SpawnSpec {
+            program: "nu.exe".to_owned(),
+            args: vec!["-e".to_owned(), "print \"雪  snow\"".to_owned()],
+            cwd: Some(PathBuf::from(r"C:\work here")),
+            env: vec![("ILLNESS_TEST".to_owned(), "value 雪".to_owned())],
+            scrollback: 4321,
+            ..SpawnSpec::default()
+        };
+        let wrapped =
+            console_bootstrap_spec(spec, Path::new(r"C:\Program Files\Illness\illness.exe"));
+
+        assert_eq!(wrapped.program, r"C:\Program Files\Illness\illness.exe");
+        assert_eq!(
+            wrapped.args,
+            [
+                "--console-bootstrap",
+                "--",
+                "nu.exe",
+                "-e",
+                "print \"雪  snow\"",
+            ]
+        );
+        assert_eq!(wrapped.cwd.as_deref(), Some(Path::new(r"C:\work here")));
+        assert_eq!(
+            wrapped.env,
+            [("ILLNESS_TEST".to_owned(), "value 雪".to_owned())]
+        );
+        assert_eq!(wrapped.scrollback, 4321);
+        assert!(matches!(wrapped.cursor, illness_core::CursorKind::Block));
     }
 
     #[test]
