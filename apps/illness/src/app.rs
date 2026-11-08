@@ -423,6 +423,22 @@ fn wait_for_spawn<T>(
     }
 }
 
+/// Prepare the real shell spec without losing its profile-owned description.
+/// Returning the executable lookup error keeps the tab on its visible
+/// recovery path instead of silently launching an unwrapped shell.
+fn prepare_spawn_spec(spec: SpawnSpec) -> Result<SpawnSpec, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let current_exe = std::env::current_exe()
+            .map_err(|error| format!("could not locate Illness to bootstrap the shell: {error}"))?;
+        Ok(platform::console_bootstrap_spec(spec, &current_exe))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(spec)
+    }
+}
+
 /// Run one `Session::spawn` on a detached thread and give up after
 /// [`SPAWN_ATTEMPT_TIMEOUT`].
 ///
@@ -438,6 +454,7 @@ fn spawn_with_deadline(
     cancel: &AtomicBool,
     tab_id: u64,
 ) -> Result<Session, String> {
+    let spec = prepare_spawn_spec(spec)?;
     let (sender, receiver) = mpsc::channel();
     // Capture the attempt instant before `CreateProcess`: the ConPTY host is
     // created during the spawn, so a host created at or after this belongs to
@@ -5024,7 +5041,9 @@ fn tab_live_cwd(tab: &Tab) -> Option<PathBuf> {
     if session.is_exited() || is_wsl_program(&tab.program) {
         return None;
     }
-    platform::process_cwd(session.child_pid()?)
+    let bootstrap_pid = session.child_pid()?;
+    let shell_pid = platform::console_shell_pid(bootstrap_pid)?;
+    platform::process_cwd(shell_pid)
 }
 
 /// Keep profiles saved in `config.toml` and append detected built-ins whose
@@ -9438,6 +9457,38 @@ mod tests {
             Some("Could not start Missing: program not found")
         );
         assert_eq!(tab.profile_name, "Missing");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn spawn_boundary_wraps_profile_before_creating_session() {
+        let spec = SpawnSpec {
+            program: "powershell.exe".to_owned(),
+            args: vec!["-NoProfile".to_owned()],
+            cwd: Some(PathBuf::from(r"C:\work")),
+            env: vec![("ONE".to_owned(), "two".to_owned())],
+            scrollback: 777,
+            ..SpawnSpec::default()
+        };
+        let wrapped = prepare_spawn_spec(spec).expect("current executable is available");
+        assert_eq!(
+            wrapped.program,
+            std::env::current_exe()
+                .expect("current exe")
+                .to_string_lossy()
+        );
+        assert_eq!(
+            wrapped.args,
+            [
+                platform::CONSOLE_BOOTSTRAP_FLAG,
+                "--",
+                "powershell.exe",
+                "-NoProfile",
+            ]
+        );
+        assert_eq!(wrapped.cwd.as_deref(), Some(Path::new(r"C:\work")));
+        assert_eq!(wrapped.env, [("ONE".to_owned(), "two".to_owned())]);
+        assert_eq!(wrapped.scrollback, 777);
     }
 
     #[test]

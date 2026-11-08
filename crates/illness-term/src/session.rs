@@ -249,7 +249,7 @@ pub struct Session {
     /// Native PID of the shell process attached to the PTY.
     child_pid: Option<u32>,
     /// Writes captured by tests, so `reset_terminal` can prove it writes nothing to the child.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-util"))]
     captured_writes: Mutex<Vec<u8>>,
 }
 
@@ -321,7 +321,7 @@ impl Session {
             color_scheme_generation,
             query_state: Some(query_state),
             child_pid,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             captured_writes: Mutex::new(Vec::new()),
         })
     }
@@ -337,7 +337,7 @@ impl Session {
 
     /// Send raw bytes to the child process.
     pub fn write(&self, bytes: &[u8]) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         self.captured_writes
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -773,7 +773,7 @@ impl Session {
             color_scheme_generation,
             query_state: Some(query_state),
             child_pid,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             captured_writes: Mutex::new(Vec::new()),
         }
     }
@@ -821,13 +821,14 @@ impl Session {
         self.query_state.as_ref().expect("test session query state")
     }
 
-    /// Test hook: every byte [`Session::write`] has been asked to send.
-    #[cfg(test)]
-    fn captured_writes_for_test(&self) -> Vec<u8> {
-        self.captured_writes
+    /// Drain every byte [`Session::write`] has been asked to send.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn take_captured_writes_for_test(&self) -> Vec<u8> {
+        let mut captured = self
+            .captured_writes
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut *captured)
     }
 }
 
@@ -1850,7 +1851,7 @@ mod tests {
         );
 
         // Nothing reaches the child; the feed goes to our own `Term` only.
-        assert!(session.captured_writes_for_test().is_empty());
+        assert!(session.take_captured_writes_for_test().is_empty());
         {
             let state = session.query_state_for_test();
             let state = state

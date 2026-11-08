@@ -565,9 +565,10 @@ impl Host {
     /// alacritty's `Conpty::drop` calls `ClosePseudoConsole`, which blocks
     /// until the session thread has drained the pseudo-console pipe. Waiting
     /// for either would hang a close after a shell that will not exit. Because
-    /// that drop never runs, each tab's child is terminated explicitly through
-    /// [`crate::platform::terminate_process`] first, so no shell or conhost is
-    /// orphaned. The child processes are killed before work stops, then the
+    /// that drop never runs, each tab's descendant tree and bootstrap are
+    /// terminated explicitly through [`crate::platform::terminate_process_tree`]
+    /// first, so no shell, descendant, or conhost is orphaned. The child
+    /// processes are killed before work stops, then the
     /// one config write happens, then the OS reclaims window, GPU resources
     /// and pipes.
     ///
@@ -579,7 +580,7 @@ impl Host {
         let mut terminated = 0;
         let mut saved = true;
         if let Some(app) = self.app.as_mut() {
-            terminated = app.terminate_session_children(crate::platform::terminate_process);
+            terminated = app.terminate_session_children(crate::platform::terminate_process_tree);
             saved = app.shutdown_and_save();
             tab_count = app.terminal_tab_count();
         }

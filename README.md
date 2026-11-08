@@ -408,6 +408,13 @@ restricted to `System32`, so the load falls back to kernel32's `CreatePseudoCons
 restriction is process-global: a `conpty.dll` shipped next to `illness.exe` is ignored. Set
 `ILLNESS_CONPTY=auto` to leave the DLL search alone.
 
+Each requested shell profile is launched behind a pre-UI console bootstrap with its arguments and
+context intact. The bootstrap enables virtual-terminal input before the real shell starts, so early
+alternate-screen, mouse, focus and SGR DECSET reports reach Alacritty before the program enters raw
+mode. The watcher PID belongs to that bootstrap, not the shell: live-directory lookup and both the
+initial and refreshed priority boosts resolve its unique direct shell child instead of trusting the
+bootstrap's stale startup directory.
+
 Illness raises the shell's own threads and its console host to above-normal priority, so a saturated
 machine still echoes at a usable latency: about 302 ms unboosted versus 30 ms with all cores busy.
 The shell is boosted per thread, not per process, because thread priority is not inherited — long
