@@ -4245,9 +4245,11 @@ mod tests {
         ctx.enable_accesskit();
         let tokens = Tokens::default();
         let theme = Theme::by_name("Illness Dark");
-        let mut config = Config::default();
-        config.copy_on_select = true;
-        config.cursor = CursorKind::Beam;
+        let mut config = Config {
+            copy_on_select: true,
+            cursor: CursorKind::Beam,
+            ..Default::default()
+        };
         let mut state = OverlayState::default();
         let input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 720.0))),

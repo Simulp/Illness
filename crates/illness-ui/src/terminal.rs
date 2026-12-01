@@ -4141,9 +4141,9 @@ fn url_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let prefix_len = if starts_with_chars(&chars, i, "https://") {
+        let prefix_len = if starts_with_chars(chars, i, "https://") {
             8
-        } else if starts_with_chars(&chars, i, "http://") {
+        } else if starts_with_chars(chars, i, "http://") {
             7
         } else {
             i += 1;

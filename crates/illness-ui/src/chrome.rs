@@ -1135,9 +1135,7 @@ fn layout_tabs(width: f32, count: usize) -> Vec<(f32, f32)> {
 }
 
 fn reveal_tab_scroll(scroll: f32, tab_left: f32, tab_width: f32, viewport_width: f32) -> f32 {
-    if tab_width >= viewport_width {
-        tab_left
-    } else if tab_left < scroll {
+    if tab_width >= viewport_width || tab_left < scroll {
         tab_left
     } else if tab_left + tab_width > scroll + viewport_width {
         tab_left + tab_width - viewport_width
