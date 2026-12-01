@@ -388,7 +388,7 @@ impl Session {
     /// Copy the visible viewport into an owned snapshot.
     pub fn snapshot(&self) -> Snapshot {
         let title = self.title();
-        let mut hyperlinks = Vec::new();
+        let mut hyperlinks = HashMap::new();
 
         let snapshot = {
             let term = self.term.lock();
@@ -411,7 +411,14 @@ impl Session {
                 let cell = indexed.cell;
                 let hyperlink = cell.hyperlink().map(|link| {
                     let id = hyperlink_id(&link);
-                    hyperlinks.push((id, link.uri().to_owned()));
+                    hyperlinks
+                        .entry(id)
+                        .and_modify(|uri: &mut String| {
+                            if uri != link.uri() {
+                                *uri = link.uri().to_owned();
+                            }
+                        })
+                        .or_insert_with(|| link.uri().to_owned());
                     id
                 });
                 let marks = cell.zerowidth().unwrap_or(&[]);
