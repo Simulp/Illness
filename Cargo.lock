@@ -1613,6 +1613,7 @@ dependencies = [
  "png 0.17.16",
  "pollster",
  "raw-window-handle",
+ "url",
  "wgpu",
  "window-vibrancy",
  "windows-sys 0.61.2",

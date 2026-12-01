@@ -29,6 +29,7 @@ png = "0.17"
 window-vibrancy.workspace = true
 windows-sys.workspace = true
 raw-window-handle.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 # `test-util` adds a PTY-free `Session`, so tests can cover the hard-exit path

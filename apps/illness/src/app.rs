@@ -2927,10 +2927,22 @@ impl IllnessApp {
     }
 
     fn open_link(&mut self, url: &str) {
-        if let Err(error) = open::that(url) {
+        let Some(url) = Self::supported_web_link(url) else {
+            self.overlays
+                .set_toast("Cannot open link: only valid HTTP and HTTPS links are supported");
+            return;
+        };
+        if let Err(error) = open::that(url.as_str()) {
             self.overlays
                 .set_toast(format!("Could not open link: {error}"));
         }
+    }
+
+    fn supported_web_link(target: &str) -> Option<url::Url> {
+        let url = url::Url::parse(target).ok()?;
+        matches!(url.scheme(), "http" | "https")
+            .then_some(url)
+            .filter(|url| url.host_str().is_some())
     }
 
     fn reject_search(&mut self, query: String, case_sensitive: bool, regex: bool, error: String) {
@@ -7268,6 +7280,33 @@ mod tests {
         let aa = SearchSpec::new("aa", false, false).expect("literal search");
         assert_eq!(count_visible_matches(&snapshot, &ab), 3);
         assert_eq!(count_visible_matches(&snapshot, &aa), 1);
+    }
+
+    #[test]
+    fn link_opener_accepts_only_valid_http_and_https_urls() {
+        assert_eq!(
+            IllnessApp::supported_web_link("https://example.com/path?q=1")
+                .map(|url| url.as_str().to_owned()),
+            Some("https://example.com/path?q=1".to_owned())
+        );
+        assert_eq!(
+            IllnessApp::supported_web_link("http://example.com").map(|url| url.as_str().to_owned()),
+            Some("http://example.com/".to_owned())
+        );
+
+        for unsupported in [
+            r"C:\Users\me\document.txt",
+            r"\\server\share\document.txt",
+            "file:///C:/Users/me/document.txt",
+            "mailto:user@example.com",
+            "custom:launch-something",
+            "https://exa mple.com",
+        ] {
+            assert!(
+                IllnessApp::supported_web_link(unsupported).is_none(),
+                "unexpectedly accepted {unsupported:?}"
+            );
+        }
     }
 
     #[test]
