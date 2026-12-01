@@ -3500,7 +3500,8 @@ pub fn selection_rects(
 
 /// Find the first `http://` or `https://` URL in a line of text.
 pub fn find_url(text: &str) -> Option<&str> {
-    let (start, end) = *url_ranges(text).first()?;
+    let chars = text.chars().collect::<Vec<_>>();
+    let (start, end) = *url_ranges(&chars).first()?;
     let start_byte = text.char_indices().nth(start).map(|(idx, _)| idx)?;
     let end_byte = text
         .char_indices()
@@ -4127,7 +4128,7 @@ fn link_at(
 
 fn url_at(text: &str, col: usize) -> Option<String> {
     let chars: Vec<char> = text.chars().collect();
-    for (start, end) in url_ranges(text) {
+    for (start, end) in url_ranges(&chars) {
         if col >= start && col < end {
             return Some(chars[start..end].iter().collect());
         }
@@ -4136,8 +4137,7 @@ fn url_at(text: &str, col: usize) -> Option<String> {
 }
 
 /// URL spans as character indices, so they line up with terminal columns.
-fn url_ranges(text: &str) -> Vec<(usize, usize)> {
-    let chars: Vec<char> = text.chars().collect();
+fn url_ranges(chars: &[char]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -5492,6 +5492,14 @@ mod tests {
         assert_eq!(url_at(text, 6), Some("https://x.y".to_string()));
         assert_eq!(url_at(text, 17), None);
         assert_eq!(url_at(text, 16), Some("https://x.y".to_string()));
+    }
+
+    #[test]
+    fn url_at_keeps_terminal_columns_after_unicode_prefixes() {
+        // `row_text` inserts the second space for the wide character's spacer cell.
+        let text = "界  https://x.y now";
+        assert_eq!(find_url(text), Some("https://x.y"));
+        assert_eq!(url_at(text, 3), Some("https://x.y".to_string()));
     }
 
     #[test]
