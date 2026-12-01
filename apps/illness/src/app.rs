@@ -83,6 +83,9 @@ const SPAWN_STARTING_CARD_DELAY: Duration = Duration::from_millis(750);
 const SPAWN_CANCEL_POLL: Duration = Duration::from_millis(25);
 /// Cap keys buffered while a shell is still starting, keeping the newest.
 const MAX_PENDING_INPUT_EVENTS: usize = 512;
+/// Maximum session events handled per tab in one UI pass. Remaining events
+/// stay queued for the next repaint so one noisy terminal cannot starve paint.
+const SESSION_EVENT_DRAIN_BUDGET: usize = 128;
 /// Width of the pointer-sensitive band at the right edge of the terminal,
 /// covering the padding gutter plus the scrollbar strip. Slightly
 /// over-inclusive on purpose: a false positive only paints, a false negative
@@ -2708,6 +2711,12 @@ impl IllnessApp {
             if !session.is_exited() || tab.recovery {
                 continue;
             }
+            // ChildExit can sit behind a busy event backlog for several
+            // frames. Keep the session until the bounded drain reaches it so
+            // a temporarily missing status cannot create a false recovery tab.
+            if exit_status_may_be_pending(session.is_exited(), !session.events().is_empty()) {
+                continue;
+            }
             let elapsed = now.saturating_duration_since(tab.spawned_at);
             if should_keep_exited_tab(tab, now) {
                 tab.recovery = true;
@@ -3296,7 +3305,8 @@ impl IllnessApp {
             // The session borrow lives for the whole drain, so the exit instant
             // and status are collected and applied to the tab afterwards.
             let mut exit_event: Option<(Instant, Option<i32>)> = None;
-            while let Ok(event) = session.events().try_recv() {
+            let events = session.events().clone();
+            let has_more = drain_event_batch(&events, SESSION_EVENT_DRAIN_BUDGET, |event| {
                 match event {
                     SessionEvent::Title(title) => {
                         tab.title = display_title(&title, &tab.profile_name);
@@ -3332,6 +3342,9 @@ impl IllnessApp {
                     | SessionEvent::MouseCursorDirty
                     | SessionEvent::Wakeup => {}
                 }
+            });
+            if has_more {
+                ctx.request_repaint();
             }
             if let Some((at, status)) = exit_event {
                 note_child_exit(tab, status, at);
@@ -3542,6 +3555,24 @@ impl IllnessApp {
         self.active = (self.active as isize + delta).rem_euclid(len) as usize;
         self.note_active_terminal();
     }
+}
+
+fn drain_event_batch<T>(
+    events: &crossbeam_channel::Receiver<T>,
+    budget: usize,
+    mut handle: impl FnMut(T),
+) -> bool {
+    for _ in 0..budget {
+        match events.try_recv() {
+            Ok(event) => handle(event),
+            Err(_) => return false,
+        }
+    }
+    !events.is_empty()
+}
+
+fn exit_status_may_be_pending(session_exited: bool, events_pending: bool) -> bool {
+    session_exited && events_pending
 }
 
 impl IllnessApp {
@@ -7290,6 +7321,53 @@ mod tests {
             Some(false)
         );
         assert!(composing.is_empty());
+    }
+
+    #[test]
+    fn event_drain_obeys_the_budget_and_reports_remaining_work() {
+        let (sender, events) = crossbeam_channel::unbounded();
+        for event in 0..3 {
+            sender.send(event).expect("queue event");
+        }
+
+        let mut drained = Vec::new();
+        assert!(drain_event_batch(&events, 2, |event| drained.push(event)));
+        assert_eq!(drained, [0, 1]);
+
+        assert!(!drain_event_batch(&events, 2, |event| drained.push(event)));
+        assert_eq!(drained, [0, 1, 2]);
+    }
+
+    #[test]
+    fn exit_status_waits_behind_the_event_drain_budget() {
+        let (sender, events) = crossbeam_channel::unbounded();
+        for _ in 0..(SESSION_EVENT_DRAIN_BUDGET + 1) {
+            sender.send(SessionEvent::Wakeup).expect("queue wakeup");
+        }
+        sender
+            .send(SessionEvent::ChildExit(0))
+            .expect("queue child exit");
+
+        let mut status = None;
+        assert!(drain_event_batch(
+            &events,
+            SESSION_EVENT_DRAIN_BUDGET,
+            |event| if let SessionEvent::ChildExit(value) = event {
+                status = Some(value);
+            }
+        ));
+        assert!(exit_status_may_be_pending(true, !events.is_empty()));
+        assert_eq!(status, None, "exit still sits behind a remaining event");
+
+        assert!(!drain_event_batch(
+            &events,
+            SESSION_EVENT_DRAIN_BUDGET,
+            |event| if let SessionEvent::ChildExit(value) = event {
+                status = Some(value);
+            }
+        ));
+        assert_eq!(status, Some(0));
+        assert!(!exit_status_may_be_pending(true, !events.is_empty()));
     }
 
     #[test]
