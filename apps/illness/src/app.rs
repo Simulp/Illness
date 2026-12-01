@@ -2894,7 +2894,7 @@ impl IllnessApp {
             .active_terminal()
             .and_then(|tab| tab.session.as_ref())
             .filter(|session| !session.is_exited())
-            .map(|session| session.snapshot().modes.bracketed_paste);
+            .map(|session| session.term_modes().bracketed_paste);
         let Some(bracketed) = bracketed else {
             self.overlays
                 .set_toast("No running terminal to paste into".to_owned());
