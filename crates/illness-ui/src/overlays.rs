@@ -404,29 +404,65 @@ struct PaletteItem {
     command: Command,
 }
 
-fn palette_items(query: &str, profiles: &[Profile], tabs: &[TabInfo]) -> Vec<PaletteItem> {
+fn shortcut_hint(
+    bindings: &std::collections::BTreeMap<String, String>,
+    action_id: &str,
+) -> Option<String> {
+    let chord = parse_chord(bindings.get(action_id)?.trim()).ok()?;
+    let mut parts = Vec::with_capacity(4);
+    if chord.ctrl {
+        parts.push("Ctrl".to_string());
+    }
+    if chord.alt {
+        parts.push("Alt".to_string());
+    }
+    if chord.shift {
+        parts.push("Shift".to_string());
+    }
+    let key = match chord.key.as_str() {
+        "escape" => "Esc".to_string(),
+        "page-up" => "Page Up".to_string(),
+        "page-down" => "Page Down".to_string(),
+        "up" => "Up".to_string(),
+        "down" => "Down".to_string(),
+        "left" => "Left".to_string(),
+        "right" => "Right".to_string(),
+        "space" => "Space".to_string(),
+        "plus" => "Plus".to_string(),
+        key => key.to_ascii_uppercase(),
+    };
+    parts.push(key);
+    Some(parts.join("+"))
+}
+
+fn palette_items(
+    query: &str,
+    profiles: &[Profile],
+    tabs: &[TabInfo],
+    bindings: &std::collections::BTreeMap<String, String>,
+) -> Vec<PaletteItem> {
     let mut items = vec![
         PaletteItem {
             label: "New Tab".to_string(),
-            hint: "Ctrl+Shift+T".to_string(),
+            hint: shortcut_hint(bindings, "new-tab").unwrap_or_default(),
             icon: Icon::Plus,
             command: Command::NewTab(None),
         },
         PaletteItem {
             label: "Copy".to_string(),
-            hint: "Ctrl+Shift+C".to_string(),
+            hint: shortcut_hint(bindings, "copy").unwrap_or_default(),
             icon: Icon::Copy,
             command: Command::Copy,
         },
         PaletteItem {
             label: "Paste".to_string(),
-            hint: "Ctrl+Shift+V".to_string(),
+            hint: shortcut_hint(bindings, "paste").unwrap_or_default(),
             icon: Icon::Paste,
             command: Command::Paste,
         },
         PaletteItem {
             label: "Find".to_string(),
-            hint: "Ctrl+Shift+F".to_string(),
+            hint: shortcut_hint(bindings, "search").unwrap_or_default(),
             icon: Icon::Search,
             command: Command::Find,
         },
@@ -439,7 +475,7 @@ fn palette_items(query: &str, profiles: &[Profile], tabs: &[TabInfo]) -> Vec<Pal
         },
         PaletteItem {
             label: "Settings".to_string(),
-            hint: "Ctrl+,".to_string(),
+            hint: shortcut_hint(bindings, "settings").unwrap_or_default(),
             icon: Icon::Settings,
             command: Command::Settings,
         },
@@ -588,7 +624,7 @@ fn show_palette(
     // Resolve the list before sizing so the surface height and the visible
     // rows agree. `items` is only rebuilt below if the TextEdit actually
     // changed the query, avoiding a second full palette build every frame.
-    let mut items = palette_items(&state.query, profiles, tabs);
+    let mut items = palette_items(&state.query, profiles, tabs, &config.keybindings);
     let sizing_count = items.len();
     let settled_y = (screen.top() + screen.height() * 0.14).max(screen.top() + 12.0);
     let palette_pos = Pos2::new(screen.center().x - width * 0.5, settled_y - slide);
@@ -696,7 +732,7 @@ fn show_palette(
                     // what the user just typed rather than the pre-edit
                     // list used for the outer height above.
                     if output.response.changed() {
-                        items = palette_items(&state.query, profiles, tabs);
+                        items = palette_items(&state.query, profiles, tabs, &config.keybindings);
                         if items.len() != sizing_count {
                             ctx.request_repaint();
                         }
@@ -1468,6 +1504,7 @@ pub fn show_settings_panel(
     let mut changed = false;
     let mut retry_material = false;
     let mut return_to_terminal = false;
+    let settings_hint = shortcut_hint(&config.keybindings, "settings");
 
     Frame::new()
         .fill(tokens.bg)
@@ -1487,7 +1524,7 @@ pub fn show_settings_panel(
                     Layout::top_down(Align::Min),
                     |ui| {
                         // Keep a visible route back to the terminal beside the
-                        // page title; Ctrl+, is also available while editing.
+                        // page title; the configured Settings shortcut works while editing.
                         ui.allocate_ui_with_layout(
                             Vec2::new(ui.available_width(), 34.0),
                             Layout::left_to_right(Align::Center),
@@ -1499,7 +1536,7 @@ pub fn show_settings_panel(
                                 );
                                 let response = ui
                                     .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        settings_back_button(ui, tokens)
+                                        settings_back_button(ui, tokens, settings_hint.as_deref())
                                     })
                                     .inner;
                                 if response.clicked() {
@@ -1551,7 +1588,7 @@ pub fn show_settings_panel(
     }
 }
 
-fn settings_back_button(ui: &mut Ui, tokens: &Tokens) -> Response {
+fn settings_back_button(ui: &mut Ui, tokens: &Tokens, settings_hint: Option<&str>) -> Response {
     let size = Vec2::new(154.0, 28.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let response = ui.interact(
@@ -1591,7 +1628,14 @@ fn settings_back_button(ui: &mut Ui, tokens: &Tokens) -> Response {
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Back to terminal")
     });
-    response.on_hover_text("Return to terminal (Ctrl+,)")
+    response.on_hover_text(settings_back_tooltip(settings_hint))
+}
+
+fn settings_back_tooltip(settings_hint: Option<&str>) -> String {
+    match settings_hint {
+        Some(hint) => format!("Return to terminal ({hint})"),
+        None => "Return to terminal".to_string(),
+    }
 }
 
 fn appearance_section(
@@ -2239,7 +2283,7 @@ fn keybindings_section(
                 [160.0, 28.0],
                 TextEdit::singleline(&mut text)
                     .id(Id::unique(("illness_binding_edit", action_id)))
-                    .hint_text("Ctrl+Shift+C")
+                    .hint_text("Enter a shortcut")
                     .font(design::snapped_mono_font(ui, 11.5))
                     .text_color(tokens.text)
                     .align(Align2::LEFT_CENTER)
@@ -3765,6 +3809,15 @@ mod tests {
         dir
     }
 
+    fn default_palette_items(
+        query: &str,
+        profiles: &[Profile],
+        tabs: &[TabInfo],
+    ) -> Vec<PaletteItem> {
+        let config = Config::default();
+        palette_items(query, profiles, tabs, &config.keybindings)
+    }
+
     #[test]
     fn palette_fits_short_and_tall_windows() {
         assert_eq!(
@@ -3805,7 +3858,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let items = palette_items("", &profiles, &[]);
+        let items = default_palette_items("", &profiles, &[]);
         assert!(items.len() > 20, "need enough rows to scroll");
 
         let theme = Theme::by_name("Illness Dark");
@@ -3847,7 +3900,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        let items_len = palette_items("", &profiles, &[]).len();
+        let items_len = default_palette_items("", &profiles, &[]).len();
         assert!(
             items_len > 20,
             "need enough rows to navigate past the viewport"
@@ -4503,13 +4556,13 @@ mod tests {
     #[test]
     fn enter_uses_the_query_edited_in_the_same_frame() {
         // The pre-edit list used for sizing starts with New Tab.
-        let mut items = palette_items("", &[], &[]);
+        let mut items = default_palette_items("", &[], &[]);
         assert!(matches!(items[0].command, Command::NewTab(_)));
 
         // A same-frame keystroke changes the query and show_palette rebuilds
         // `items`; Enter then resolves against that fresh list, whose first
         // item is Settings.
-        items = palette_items("settings", &[], &[]);
+        items = default_palette_items("settings", &[], &[]);
         assert!(
             matches!(
                 items.first().map(|item| &item.command),
@@ -4695,7 +4748,7 @@ mod tests {
 
     #[test]
     fn palette_filters_settings_first() {
-        let items = palette_items("set", &[], &[]);
+        let items = default_palette_items("set", &[], &[]);
         assert_eq!(
             items.first().map(|item| item.label.as_str()),
             Some("Settings")
@@ -4704,7 +4757,7 @@ mod tests {
 
     #[test]
     fn palette_offers_reset_terminal_next_to_the_other_terminal_commands() {
-        let items = palette_items("", &[], &[]);
+        let items = default_palette_items("", &[], &[]);
         let labels: Vec<&str> = items.iter().map(|item| item.label.as_str()).collect();
         let reset = labels
             .iter()
@@ -4722,7 +4775,7 @@ mod tests {
             "reset stays with the terminal commands after Copy/Paste/Find"
         );
 
-        let filtered = palette_items("reset term", &[], &[]);
+        let filtered = default_palette_items("reset term", &[], &[]);
         assert_eq!(
             filtered.first().map(|item| item.label.as_str()),
             Some("Reset Terminal")
@@ -4743,7 +4796,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let items = palette_items("", &profiles, &[]);
+        let items = default_palette_items("", &profiles, &[]);
         let profile_items: Vec<_> = items
             .iter()
             .filter(|item| matches!(&item.command, Command::NewTab(Some(_))))
@@ -4765,7 +4818,7 @@ mod tests {
             Command::NewTab(Some(name)) if name == "Custom Shell"
         ));
 
-        let without_profiles = palette_items("", &[], &[]);
+        let without_profiles = default_palette_items("", &[], &[]);
         assert!(!without_profiles.iter().any(|item| {
             matches!(
                 &item.command,
@@ -4773,6 +4826,44 @@ mod tests {
                     if name == "PowerShell" || name == "Command Prompt"
             )
         }));
+    }
+
+    #[test]
+    fn palette_and_settings_shortcut_hints_use_configured_bindings() {
+        let mut bindings = Config::default().keybindings;
+        bindings.insert("new-tab".to_string(), "alt+n".to_string());
+        bindings.insert("copy".to_string(), String::new());
+        bindings.remove("paste");
+        bindings.insert("search".to_string(), "Ctrl+Alt+F".to_string());
+
+        let items = palette_items("", &[], &[], &bindings);
+        let hint = |label: &str| {
+            items
+                .iter()
+                .find(|item| item.label == label)
+                .expect("palette command exists")
+                .hint
+                .as_str()
+        };
+        assert_eq!(hint("New Tab"), "Alt+N");
+        assert_eq!(hint("Copy"), "", "empty bindings have no shortcut hint");
+        assert_eq!(hint("Paste"), "", "missing bindings have no hint");
+        assert_eq!(hint("Find"), "Ctrl+Alt+F");
+        assert_eq!(hint("Settings"), "Ctrl+,");
+
+        let configured_settings = shortcut_hint(&bindings, "settings");
+        assert_eq!(
+            settings_back_tooltip(configured_settings.as_deref()),
+            "Return to terminal (Ctrl+,)"
+        );
+
+        bindings.remove("settings");
+        let disabled_settings = shortcut_hint(&bindings, "settings");
+        assert_eq!(disabled_settings, None);
+        assert_eq!(
+            settings_back_tooltip(disabled_settings.as_deref()),
+            "Return to terminal"
+        );
     }
 
     #[test]
