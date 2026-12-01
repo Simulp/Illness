@@ -519,16 +519,16 @@ impl QueryShared {
     /// Write the rest of an owed string terminator. Returns whether the whole
     /// terminator reached the child, i.e. whether later replies may follow it.
     fn write_abort(&mut self, writer: &mut impl Write) -> bool {
-        let mut retried = false;
         while self.abort_written < STRING_TERMINATOR.len() {
             match writer.write(&STRING_TERMINATOR[self.abort_written..]) {
                 Ok(0) => return false,
                 Ok(written) => {
                     self.abort_written += written.min(STRING_TERMINATOR.len() - self.abort_written);
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted && !retried => {
-                    retried = true;
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                    continue;
                 }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return false,
                 Err(error) => {
                     log::debug!("failed to close an abandoned terminal reply: {error}");
                     self.abort_owed = false;
@@ -1287,6 +1287,8 @@ mod tests {
         accept: Option<usize>,
         /// Return `Interrupted` this many times before accepting.
         interrupts: usize,
+        /// Return `WouldBlock` this many times before accepting.
+        would_blocks: usize,
         calls: usize,
         written: Vec<u8>,
     }
@@ -1297,6 +1299,10 @@ mod tests {
             if self.interrupts > 0 {
                 self.interrupts -= 1;
                 return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if self.would_blocks > 0 {
+                self.would_blocks -= 1;
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
             }
             let accepted = self.accept.unwrap_or(buf.len()).min(buf.len());
             self.written.extend_from_slice(&buf[..accepted]);
@@ -1662,6 +1668,29 @@ mod tests {
         state.flush(&mut writer);
         assert_eq!(writer.written, STRING_TERMINATOR);
         assert!(!state.abort_owed_for_test());
+    }
+
+    #[test]
+    fn interrupted_and_blocked_abort_writes_remain_pending() {
+        let (mut state, _reporting, _generation) = new_shared();
+        state.abort_owed = true;
+        let mut writer = MockWriter {
+            accept: Some(1),
+            interrupts: 2,
+            would_blocks: 1,
+            ..MockWriter::default()
+        };
+
+        assert!(!state.flush(&mut writer));
+        assert!(state.abort_owed_for_test());
+        assert_eq!(state.abort_written, 0);
+        assert!(writer.written.is_empty());
+
+        writer.accept = None;
+        assert!(state.flush(&mut writer));
+        assert_eq!(writer.written, STRING_TERMINATOR);
+        assert!(!state.abort_owed_for_test());
+        assert_eq!(state.abort_written, 0);
     }
 
     #[test]
