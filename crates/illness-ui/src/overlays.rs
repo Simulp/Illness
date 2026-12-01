@@ -558,7 +558,7 @@ fn palette_list(
     state: &mut OverlayState,
     list_height: f32,
     moved: bool,
-) -> (Option<Command>, f32) {
+) -> (Option<Command>, f32, Option<Id>) {
     let row_gap = 3.0;
     let row_pitch = PALETTE_ROW_HEIGHT + row_gap;
     // `show_rows` reads the real spacing to compute the row pitch. The palette
@@ -585,6 +585,7 @@ fn palette_list(
             }
 
             let mut chosen = None;
+            let mut rendered_rows = Vec::new();
             for index in range {
                 let item = &items[index];
                 let response = menu_row(
@@ -596,6 +597,7 @@ fn palette_list(
                     Id::unique(("illness_palette_row", index)),
                     index == state.selected,
                 );
+                rendered_rows.push((index, response.id));
                 if response.clicked() {
                     chosen = Some(item.command.clone());
                 }
@@ -604,10 +606,25 @@ fn palette_list(
                     state.selected = index;
                 }
             }
-            chosen
+            let mut active_option = None;
+            for (index, id) in rendered_rows {
+                let selected = index == state.selected;
+                ui.ctx().accesskit_node_builder(id, |node| {
+                    node.set_selected(selected);
+                    node.set_position_in_set(index);
+                });
+                if selected {
+                    active_option = Some(id);
+                }
+            }
+            (chosen, active_option)
         });
     ui.spacing_mut().item_spacing.y = previous_gap;
-    (output.inner, output.state.clamped_offset().y)
+    (
+        output.inner.0,
+        output.state.clamped_offset().y,
+        output.inner.1,
+    )
 }
 
 fn show_palette(
@@ -634,6 +651,8 @@ fn show_palette(
 
     let mut chosen = None;
     let mut bg_clicked = false;
+    let mut query_id = None;
+    let mut active_option_id = None;
 
     // Single unified modal area: fixes the backdrop z-order bug permanently
     Area::new(Id::unique("illness_palette_modal"))
@@ -725,6 +744,12 @@ fn show_palette(
                         .frame(Frame::NONE)
                         .return_key(None)
                         .show(&mut edit_ui);
+                    let query_response = output
+                        .response
+                        .response
+                        .clone()
+                        .accessible_name("Search commands, profiles, and tabs");
+                    query_id = Some(query_response.id);
                     output.response.request_focus();
 
                     // The TextEdit may have changed the query this frame.
@@ -769,8 +794,9 @@ fn show_palette(
                         });
                         ui.add_space(16.0);
                     } else {
-                        let (command, _) =
+                        let (command, _, active_option) =
                             palette_list(ui, &items, tokens, state, list_height, moved);
+                        active_option_id = active_option;
                         if command.is_some() {
                             chosen = command;
                         }
@@ -795,6 +821,16 @@ fn show_palette(
                 }
             });
         });
+
+    if let Some(query_id) = query_id {
+        ctx.accesskit_node_builder(query_id, |node| {
+            if let Some(active_option_id) = active_option_id {
+                node.set_active_descendant(active_option_id.accesskit_id());
+            } else {
+                node.clear_active_descendant();
+            }
+        });
+    }
 
     if bg_clicked
         && ctx
@@ -1032,6 +1068,19 @@ fn menu_row(
         );
     }
 
+    let accessible_label = label.to_owned();
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::ListBoxOption,
+            ui.is_enabled(),
+            accessible_label.clone(),
+        )
+    });
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        if !hint.is_empty() {
+            node.set_description(hint.to_owned());
+        }
+    });
     response
 }
 
@@ -3972,7 +4021,7 @@ mod tests {
                 ..Default::default()
             };
             ctx.run_ui(raw, |ui| {
-                let (_, offset) = palette_list(ui, &items, &tokens, &mut state, 341.0, true);
+                let (_, offset, _) = palette_list(ui, &items, &tokens, &mut state, 341.0, true);
                 scroll_y = offset;
             })
             .drop_without_applying_deltas();
@@ -3983,6 +4032,103 @@ mod tests {
             "keyboard selection did not scroll the virtualized list: {scroll_y}"
         );
     }
+
+    #[test]
+    fn palette_exposes_the_selected_option_as_the_search_active_descendant() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let tokens = Tokens::from_theme(Theme::by_name("Illness Dark"));
+        let mut state = OverlayState {
+            kind: OverlayKind::Palette,
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        let mut actions = Vec::new();
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| {
+                actions = show_palette(ui.ctx(), &mut state, &tokens, &mut config, &[], &[]);
+            },
+        )
+        .drop_without_applying_deltas();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                actions = show_palette(ui.ctx(), &mut state, &tokens, &mut config, &[], &[]);
+            },
+        );
+        assert!(actions.is_empty());
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("the palette exports an accessibility tree");
+        output.textures_delta.clear();
+
+        let (query_id, query) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::TextInput
+                    && node.label() == Some("Search commands, profiles, and tabs")
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "the palette search input has an accessible name; nodes: {:?}",
+                    update
+                        .nodes
+                        .iter()
+                        .map(|(id, node)| (id, node.role(), node.label()))
+                        .collect::<Vec<_>>()
+                )
+            });
+        let (option_id, option) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::ListBoxOption
+                    && node.label() == Some("New Tab")
+            })
+            .expect("the first palette command has an option node");
+
+        assert_eq!(option.is_selected(), Some(true));
+        assert_eq!(option.position_in_set(), Some(0));
+        assert_eq!(option.description(), Some("Ctrl+Shift+T"));
+        assert!(option.supports_action(egui::accesskit::Action::Click));
+        assert_eq!(query.active_descendant(), Some(*option_id));
+        assert_ne!(query_id, option_id);
+        output.drop_without_applying_deltas();
+
+        let mut enter_actions = Vec::new();
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 480.0))),
+                time: Some(1.1),
+                events: vec![egui::Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                enter_actions = show_palette(ui.ctx(), &mut state, &tokens, &mut config, &[], &[]);
+            },
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(enter_actions, vec![Action::NewTab(None)]);
+    }
+
 
     #[test]
     fn palette_arrow_down_reaches_offscreen_rows() {
