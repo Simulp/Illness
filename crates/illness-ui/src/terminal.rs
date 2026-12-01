@@ -3165,6 +3165,10 @@ impl TerminalView {
                     modifiers,
                     ..
                 } => {
+                    // A text event is paired with the immediately preceding key
+                    // event. A later key means any older encoded key had no text
+                    // event of its own, so it must not consume this key's text.
+                    encoded_text_keys = 0;
                     let mods = key_mods(modifiers);
                     let alt_gr_text = mods.ctrl && mods.alt && has_text;
                     let shift_only_text = has_text_event && mods.shift && !mods.ctrl && !mods.alt;
@@ -6740,6 +6744,24 @@ mod tests {
             true,
         );
         assert_eq!(bytes, Some(b"\x1b[99;6u".to_vec()));
+    }
+
+    #[test]
+    fn later_text_is_not_consumed_by_an_unpaired_control_key() {
+        let events = [
+            key_event(EguiKey::A, ctrl_mods()),
+            key_event(EguiKey::B, Modifiers::default()),
+            Event::Text("b".to_string()),
+        ];
+        assert_eq!(
+            TerminalView::default().encode_input(
+                &events,
+                Modifiers::default(),
+                TermModes::default(),
+                true,
+            ),
+            Some(b"\x01b".to_vec())
+        );
     }
 
     #[test]
