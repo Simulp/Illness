@@ -688,6 +688,11 @@ fn flush_replies(
                 }
                 retried = true;
             }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // The pipe is full for now, but the child may drain it later. Keep
+                // both the reply tail and partial-write state for the next flush.
+                return false;
+            }
             Err(error) => {
                 log::debug!("failed to answer terminal query: {error}");
                 let abandoned_partial = *partial_written;
@@ -1381,6 +1386,32 @@ mod tests {
         flush_replies(&mut writer, &mut pending, &mut partial);
         assert_eq!(writer.written, b"reply");
         assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn would_block_keeps_a_partially_written_reply_for_the_next_flush() {
+        let (mut state, _reporting, _generation) = new_shared();
+        let mut writer = MockWriter {
+            accept: Some(1),
+            ..MockWriter::default()
+        };
+        state.queue(&mut writer, b"reply");
+        assert_eq!(writer.written, b"r");
+        assert_eq!(state.pending_for_test(), b"eply");
+        assert!(state.partial_written);
+
+        writer.would_blocks = 1;
+        assert!(!state.flush(&mut writer));
+        assert_eq!(state.pending_for_test(), b"eply");
+        assert!(state.partial_written);
+        assert!(!state.abort_owed_for_test());
+
+        writer.accept = None;
+        assert!(state.flush(&mut writer));
+        assert_eq!(writer.written, b"reply");
+        assert!(state.pending_for_test().is_empty());
+        assert!(!state.partial_written);
+        assert!(!state.abort_owed_for_test());
     }
 
     #[test]
