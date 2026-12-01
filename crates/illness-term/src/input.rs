@@ -146,6 +146,13 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
     let kitty_all = modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0;
     let modified = mods.shift || mods.ctrl || mods.alt;
 
+    // Kitty's functional-key code for F3 is 13, terminated by `~`. This
+    // differs from the usual terminfo SS3-R mapping whenever Kitty key mode is
+    // active, including disambiguation without report-all.
+    if (kitty || kitty_all) && matches!(key, Key::F3) {
+        return tilde(13, mods);
+    }
+
     if kitty_all {
         match key {
             Key::Char(c) => return csi_u_always(kitty_char_codepoint(c, mods), mods),
@@ -154,10 +161,6 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
             Key::Tab => return csi_u_always(9, mods),
             Key::Backspace => return csi_u_always(127, mods),
             Key::Escape => return csi_u_always(27, mods),
-            // Kitty assigns F3 the functional key code 13; most other
-            // navigation and function keys retain their normal terminal
-            // sequences even when report-all is active.
-            Key::F3 => return csi_u(13, mods),
             _ => {}
         }
     }
@@ -618,7 +621,9 @@ mod tests {
         assert_eq!(encode_key(key(Key::Up, NONE), kitty_all()), b"\x1b[A");
         assert_eq!(encode_key(key(Key::Down, CTRL), kitty_all()), b"\x1b[1;5B");
         assert_eq!(encode_key(key(Key::F1, NONE), kitty_all()), b"\x1bOP");
-        assert_eq!(encode_key(key(Key::F3, NONE), kitty_all()), b"\x1b[13u");
+        assert_eq!(encode_key(key(Key::F3, NONE), kitty_all()), b"\x1b[13~");
+        assert_eq!(encode_key(key(Key::F3, NONE), kitty()), b"\x1b[13~");
+        assert_eq!(encode_key(key(Key::F3, CTRL), kitty()), b"\x1b[13;5~");
         assert_eq!(encode_key(key(Key::F5, SHIFT), kitty_all()), b"\x1b[15;2~");
     }
 
