@@ -128,8 +128,9 @@ pub enum MouseButton {
 ///
 /// With the kitty keyboard protocol's disambiguate flag set, keys that the
 /// legacy encoding cannot tell apart are sent as `CSI ... u` reports, the
-/// protocol's progress flag 1. Report-all-keys (8) sends every key, including
-/// unmodified printables and Enter/Tab/Escape/Backspace, as CSI-u.
+/// protocol's progress flag 1. Report-all-keys (8) sends printables and
+/// Enter/Tab/Escape/Backspace as CSI-u; navigation and most function keys keep
+/// their terminal sequences.
 ///
 /// Flag 4 (report event types) remains unimplemented: we only encode presses,
 /// and an omitted event-type suffix already means "press". Report-alternate-keys
@@ -146,7 +147,19 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
     let modified = mods.shift || mods.ctrl || mods.alt;
 
     if kitty_all {
-        return csi_u_always(kitty_codepoint(key), mods);
+        match key {
+            Key::Char(c) => return csi_u_always(kitty_char_codepoint(c, mods), mods),
+            Key::Space => return csi_u_always(' ' as u32, mods),
+            Key::Enter => return csi_u_always(13, mods),
+            Key::Tab => return csi_u_always(9, mods),
+            Key::Backspace => return csi_u_always(127, mods),
+            Key::Escape => return csi_u_always(27, mods),
+            // Kitty assigns F3 the functional key code 13; most other
+            // navigation and function keys retain their normal terminal
+            // sequences even when report-all is active.
+            Key::F3 => return csi_u(13, mods),
+            _ => {}
+        }
     }
 
     match key {
@@ -169,7 +182,7 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
         Key::Tab => single(0x09, mods.alt),
         Key::Backspace if kitty && modified => csi_u(127, mods),
         Key::Backspace => single(0x7f, mods.alt),
-        Key::Escape if kitty && modified => csi_u(27, mods),
+        Key::Escape if kitty => csi_u(27, mods),
         Key::Escape => single(ESC, mods.alt),
         Key::Up => arrow(b'A', mods, modes.app_cursor),
         Key::Down => arrow(b'B', mods, modes.app_cursor),
@@ -287,7 +300,7 @@ fn single(byte: u8, alt: bool) -> Vec<u8> {
 
 fn encode_char(c: char, text: Option<&str>, mods: Mods, kitty: bool) -> Vec<u8> {
     if kitty && (mods.shift || mods.ctrl || mods.alt) {
-        return csi_u(unshift(c) as u32, mods);
+        return csi_u(kitty_char_codepoint(c, mods), mods);
     }
 
     if mods.ctrl
@@ -353,37 +366,12 @@ fn csi_u_always(codepoint: u32, mods: Mods) -> Vec<u8> {
     format!("\x1b[{codepoint};{param}u").into_bytes()
 }
 
-/// Kitty key codepoint for keys that have no literal character.
-fn kitty_codepoint(key: Key) -> u32 {
-    match key {
-        Key::Char(c) => unshift(c) as u32,
-        Key::Enter => 13,
-        Key::Tab => 9,
-        Key::Backspace => 127,
-        Key::Escape => 27,
-        Key::Space => 32,
-        Key::Up => 57352,
-        Key::Down => 57353,
-        Key::Left => 57350,
-        Key::Right => 57351,
-        Key::Home => 57356,
-        Key::End => 57357,
-        Key::PageUp => 57354,
-        Key::PageDown => 57355,
-        Key::Insert => 57348,
-        Key::Delete => 57349,
-        Key::F1 => 57364,
-        Key::F2 => 57365,
-        Key::F3 => 57366,
-        Key::F4 => 57367,
-        Key::F5 => 57368,
-        Key::F6 => 57369,
-        Key::F7 => 57370,
-        Key::F8 => 57371,
-        Key::F9 => 57372,
-        Key::F10 => 57373,
-        Key::F11 => 57374,
-        Key::F12 => 57375,
+/// Kitty key codepoint for a character, using its unshifted base only with Shift.
+fn kitty_char_codepoint(c: char, mods: Mods) -> u32 {
+    if mods.shift {
+        unshift(c) as u32
+    } else {
+        c as u32
     }
 }
 
@@ -586,7 +574,7 @@ mod tests {
 
     fn kitty_all() -> KeyModes {
         KeyModes {
-            kitty_keyboard: 1 | 8,
+            kitty_keyboard: 8,
             ..KeyModes::default()
         }
     }
@@ -617,12 +605,37 @@ mod tests {
     }
 
     #[test]
-    fn flag_one_only_keeps_unmodified_keys_legacy() {
+    fn flag_one_keeps_unmodified_controls_legacy_except_escape() {
         assert_eq!(encode_key(key(Key::Char('a'), NONE), kitty()), b"a");
         assert_eq!(encode_key(key(Key::Enter, NONE), kitty()), b"\r");
         assert_eq!(encode_key(key(Key::Tab, NONE), kitty()), b"\t");
-        assert_eq!(encode_key(key(Key::Escape, NONE), kitty()), b"\x1b");
+        assert_eq!(encode_key(key(Key::Escape, NONE), kitty()), b"\x1b[27u");
         assert_eq!(encode_key(key(Key::Backspace, NONE), kitty()), b"\x7f");
+    }
+
+    #[test]
+    fn report_all_keeps_navigation_and_most_function_keys_in_terminal_sequences() {
+        assert_eq!(encode_key(key(Key::Up, NONE), kitty_all()), b"\x1b[A");
+        assert_eq!(encode_key(key(Key::Down, CTRL), kitty_all()), b"\x1b[1;5B");
+        assert_eq!(encode_key(key(Key::F1, NONE), kitty_all()), b"\x1bOP");
+        assert_eq!(encode_key(key(Key::F3, NONE), kitty_all()), b"\x1b[13u");
+        assert_eq!(encode_key(key(Key::F5, SHIFT), kitty_all()), b"\x1b[15;2~");
+    }
+
+    #[test]
+    fn kitty_character_codepoint_only_unshifts_when_shift_is_active() {
+        assert_eq!(
+            encode_key(key(Key::Char('A'), CTRL), kitty()),
+            b"\x1b[65;5u"
+        );
+        assert_eq!(
+            encode_key(key(Key::Char('@'), NONE), kitty_all()),
+            b"\x1b[64;1u"
+        );
+        assert_eq!(
+            encode_key(key(Key::Char('A'), SHIFT), kitty_all()),
+            b"\x1b[97;2u"
+        );
     }
 
     #[test]
