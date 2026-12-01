@@ -413,18 +413,6 @@ fn palette_items(query: &str, profiles: &[Profile], tabs: &[TabInfo]) -> Vec<Pal
             command: Command::NewTab(None),
         },
         PaletteItem {
-            label: "New PowerShell tab".to_string(),
-            hint: "pwsh".to_string(),
-            icon: Icon::Terminal,
-            command: Command::NewTab(Some("PowerShell".to_string())),
-        },
-        PaletteItem {
-            label: "New Command Prompt tab".to_string(),
-            hint: "cmd".to_string(),
-            icon: Icon::Terminal,
-            command: Command::NewTab(Some("Command Prompt".to_string())),
-        },
-        PaletteItem {
             label: "Copy".to_string(),
             hint: "Ctrl+Shift+C".to_string(),
             icon: Icon::Copy,
@@ -474,7 +462,7 @@ fn palette_items(query: &str, profiles: &[Profile], tabs: &[TabInfo]) -> Vec<Pal
 
     for profile in profiles {
         items.push(PaletteItem {
-            label: profile.name.clone(),
+            label: format!("New {} tab", profile.name),
             hint: profile.program.clone(),
             icon: Icon::Terminal,
             command: Command::NewTab(Some(profile.name.clone())),
@@ -4739,6 +4727,52 @@ mod tests {
             filtered.first().map(|item| item.label.as_str()),
             Some("Reset Terminal")
         );
+    }
+
+    #[test]
+    fn palette_profile_commands_only_use_the_supplied_profiles() {
+        let profiles = vec![
+            Profile {
+                name: "WSL Debian".to_string(),
+                program: "wsl.exe".to_string(),
+                ..Default::default()
+            },
+            Profile {
+                name: "Custom Shell".to_string(),
+                program: "custom.exe".to_string(),
+                ..Default::default()
+            },
+        ];
+        let items = palette_items("", &profiles, &[]);
+        let profile_items: Vec<_> = items
+            .iter()
+            .filter(|item| matches!(&item.command, Command::NewTab(Some(_))))
+            .collect();
+
+        assert_eq!(
+            profile_items
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            ["New WSL Debian tab", "New Custom Shell tab"]
+        );
+        assert!(matches!(
+            &profile_items[0].command,
+            Command::NewTab(Some(name)) if name == "WSL Debian"
+        ));
+        assert!(matches!(
+            &profile_items[1].command,
+            Command::NewTab(Some(name)) if name == "Custom Shell"
+        ));
+
+        let without_profiles = palette_items("", &[], &[]);
+        assert!(!without_profiles.iter().any(|item| {
+            matches!(
+                &item.command,
+                Command::NewTab(Some(name))
+                    if name == "PowerShell" || name == "Command Prompt"
+            )
+        }));
     }
 
     #[test]
