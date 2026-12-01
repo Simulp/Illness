@@ -130,6 +130,7 @@ pub struct SearchRequest {
 pub struct SettingsOutcome {
     pub changed: bool,
     pub retry_material: bool,
+    pub return_to_terminal: bool,
 }
 
 /// Show whichever overlay is active. At most one overlay is drawn, so only it captures the keyboard.
@@ -1478,6 +1479,7 @@ pub fn show_settings_panel(
 ) -> SettingsOutcome {
     let mut changed = false;
     let mut retry_material = false;
+    let mut return_to_terminal = false;
 
     Frame::new()
         .fill(tokens.bg)
@@ -1496,11 +1498,26 @@ pub fn show_settings_panel(
                     Vec2::new(content_width, ui.available_height()),
                     Layout::top_down(Align::Min),
                     |ui| {
-                        // Header
-                        ui.label(
-                            RichText::new("Settings")
-                                .font(semibold_font(ui, 24.0))
-                                .color(tokens.text),
+                        // Keep a visible route back to the terminal beside the
+                        // page title; Ctrl+, is also available while editing.
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 34.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Settings")
+                                        .font(semibold_font(ui, 24.0))
+                                        .color(tokens.text),
+                                );
+                                let response = ui
+                                    .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        settings_back_button(ui, tokens)
+                                    })
+                                    .inner;
+                                if response.clicked() {
+                                    return_to_terminal = true;
+                                }
+                            },
                         );
                         ui.add_space(2.0);
                         muted_label(
@@ -1542,7 +1559,51 @@ pub fn show_settings_panel(
     SettingsOutcome {
         changed,
         retry_material,
+        return_to_terminal,
     }
+}
+
+fn settings_back_button(ui: &mut Ui, tokens: &Tokens) -> Response {
+    let size = Vec2::new(154.0, 28.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(
+        rect,
+        Id::unique("illness_settings_back_to_terminal"),
+        Sense::click(),
+    );
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id, response.hovered(), HOVER_SECS);
+    ui.painter().rect_filled(
+        rect,
+        tokens.radius_sm,
+        design::mix(tokens.bg_elev, tokens.hover, hover),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        tokens.radius_sm,
+        Stroke::new(1.0, tokens.border),
+        StrokeKind::Inside,
+    );
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            tokens.radius_sm,
+            Stroke::new(2.0, tokens.accent),
+            StrokeKind::Inside,
+        );
+    }
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        "Back to terminal",
+        design::snapped_font(ui, 12.0),
+        tokens.text,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Back to terminal")
+    });
+    response.on_hover_text("Return to terminal (Ctrl+,)")
 }
 
 fn appearance_section(
@@ -3985,6 +4046,64 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn settings_back_button_requests_return_to_terminal() {
+        fn frame(
+            ctx: &Context,
+            input: egui::RawInput,
+            tokens: &Tokens,
+            theme: &Theme,
+            config: &mut Config,
+            state: &mut OverlayState,
+        ) -> SettingsOutcome {
+            let mut outcome = SettingsOutcome::default();
+            ctx.run_ui(input, |ui| {
+                outcome = show_settings_panel(ui, tokens, theme, config, state, false, false);
+            })
+            .drop_without_applying_deltas();
+            outcome
+        }
+
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let theme = Theme::by_name("Illness Dark");
+        let mut config = Config::default();
+        let mut state = OverlayState::default();
+        let first = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 720.0))),
+            ..Default::default()
+        };
+        assert!(!frame(&ctx, first, &tokens, theme, &mut config, &mut state).return_to_terminal);
+
+        let center = ctx
+            .read_response(Id::unique("illness_settings_back_to_terminal"))
+            .expect("the Settings header return button is registered")
+            .rect
+            .center();
+        assert!(
+            !frame(
+                &ctx,
+                pointer_frame(center, true),
+                &tokens,
+                theme,
+                &mut config,
+                &mut state,
+            )
+            .return_to_terminal
+        );
+        assert!(
+            frame(
+                &ctx,
+                pointer_frame(center, false),
+                &tokens,
+                theme,
+                &mut config,
+                &mut state,
+            )
+            .return_to_terminal
+        );
     }
 
     /// Draw the card once so its primary button takes focus, and return the

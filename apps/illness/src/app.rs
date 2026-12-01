@@ -977,6 +977,30 @@ impl IllnessApp {
         self.chrome.dropdown_open = false;
     }
 
+    fn toggle_settings(&mut self) {
+        if self.settings_index() == Some(self.active) {
+            self.return_to_terminal();
+        } else {
+            self.open_settings();
+        }
+    }
+
+    fn return_to_terminal(&mut self) {
+        if self.settings_index() != Some(self.active) {
+            return;
+        }
+        self.chrome.dropdown_open = false;
+        if let Some(index) = settings_return_index(&self.tabs, self.last_terminal_id) {
+            self.active = index;
+            self.note_active_terminal();
+            self.focus_terminal();
+        } else {
+            // Settings can outlive the last shell; keep the return action useful
+            // by opening the configured default profile.
+            self.open_tab(None);
+        }
+    }
+
     fn settings_index(&self) -> Option<usize> {
         self.tabs
             .iter()
@@ -3501,7 +3525,7 @@ impl IllnessApp {
                 self.chrome.dropdown_open = false;
                 self.overlays.kind = OverlayKind::Search;
             }
-            Shortcut::Settings => self.open_settings(),
+            Shortcut::Settings => self.toggle_settings(),
             Shortcut::ZoomIn => self.set_font_size(self.config.font_size + 1.0),
             Shortcut::ZoomOut => self.set_font_size(self.config.font_size - 1.0),
             Shortcut::ZoomReset => self.set_font_size(DEFAULT_FONT_SIZE),
@@ -3685,16 +3709,37 @@ impl IllnessApp {
         // The dropdown is no longer part of the keyboard gate: it has just been
         // dismissed by the keystroke that is about to be forwarded.
         let overlay_open = overlay_kind_open;
-        let settings_active = matches!(self.tabs.get(self.active), Some(TabEntry::Settings));
         // Shortcuts yield to real text entry only. `egui_wants_keyboard_input()`
         // is true whenever *any* widget holds focus — including the terminal
         // grid, which focuses itself on click — so it would disable every
         // shortcut for the rest of the session. See `shortcuts_allowed`.
         let text_edit_focused = ctx.text_edit_focused();
         route_clipboard_to_text_fields(&ctx);
-        let mut shortcut_used = false;
+        // Ctrl+, is the escape path from the Settings tab as well as its
+        // entry shortcut. Consume it before the usual text-field gate so the
+        // Settings editor cannot trap the user there.
+        let settings_shortcut = if overlay_open {
+            None
+        } else {
+            ctx.input_mut(|input| {
+                take_settings_shortcut(
+                    &mut input.events,
+                    &self.config.keybindings,
+                    ime_chords_blocked,
+                )
+            })
+        };
+        let mut shortcut_used = settings_shortcut.is_some();
+        if settings_shortcut.is_some() {
+            ctx.request_repaint();
+        }
+        if settings_shortcut == Some(true) {
+            self.toggle_settings();
+            self.update_window_title(&ctx);
+        }
+        let settings_active = matches!(self.tabs.get(self.active), Some(TabEntry::Settings));
         if shortcuts_gate(&ctx, overlay_open, settings_active) {
-            shortcut_used = self.handle_shortcuts(&ctx, ime_chords_blocked);
+            shortcut_used |= self.handle_shortcuts(&ctx, ime_chords_blocked);
             self.handle_zoom_wheel(&ctx);
         }
 
@@ -3886,6 +3931,10 @@ impl IllnessApp {
         }
         if settings_outcome.retry_material {
             self.retry_material();
+        }
+        if settings_outcome.return_to_terminal {
+            self.return_to_terminal();
+            self.update_window_title(&ctx);
         }
 
         if self.bell_flash_until > frame_now
@@ -5658,6 +5707,18 @@ fn terminal_tab_count(tabs: &[TabEntry]) -> usize {
         .count()
 }
 
+fn settings_return_index(tabs: &[TabEntry], last_terminal_id: Option<u64>) -> Option<usize> {
+    last_terminal_id
+        .and_then(|id| {
+            tabs.iter()
+                .position(|entry| matches!(entry, TabEntry::Terminal(tab) if tab.id == id))
+        })
+        .or_else(|| {
+            tabs.iter()
+                .position(|entry| matches!(entry, TabEntry::Terminal(_)))
+        })
+}
+
 /// Terminate the child of every terminal tab, in tab order.
 ///
 /// Visits every [`TabEntry::Terminal`] that has an attached session, whether or
@@ -6180,6 +6241,37 @@ fn take_shortcuts(
     consumed.then_some(actions)
 }
 
+/// Consume only the Settings chord so it can always return from Settings,
+/// including while a settings text field holds focus. `Some(false)` means a
+/// repeat or IME-time chord was consumed without triggering the action.
+fn take_settings_shortcut(
+    events: &mut Vec<Event>,
+    bindings: &std::collections::BTreeMap<String, String>,
+    composing: bool,
+) -> Option<bool> {
+    let mut consumed = false;
+    let mut fire = false;
+    events.retain(|event| {
+        let Event::Key {
+            key,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        if shortcut_for(*key, *modifiers, bindings) != Some(Shortcut::Settings) {
+            return true;
+        }
+        consumed = true;
+        fire |= !repeat && !composing;
+        false
+    });
+    consumed.then_some(fire)
+}
+
 fn shortcut_action(action_id: &str) -> Option<Shortcut> {
     match action_id {
         "new-tab" => Some(Shortcut::NewTab),
@@ -6413,6 +6505,18 @@ mod tests {
         // Settings alone is not a terminal tab at all.
         assert_eq!(terminal_tab_count(&[TabEntry::Settings]), 0);
         assert!(!should_confirm_close(0, true, false));
+    }
+
+    #[test]
+    fn settings_return_prefers_the_last_terminal_then_falls_back_to_any_terminal() {
+        let tabs = vec![live_tab(11), TabEntry::Settings, live_tab(22)];
+        assert_eq!(settings_return_index(&tabs, Some(22)), Some(2));
+        assert_eq!(
+            settings_return_index(&tabs, Some(99)),
+            Some(0),
+            "a closed remembered terminal falls back to the first remaining shell"
+        );
+        assert_eq!(settings_return_index(&[TabEntry::Settings], None), None);
     }
 
     #[test]
@@ -7154,6 +7258,38 @@ mod tests {
         let mut ordinary = vec![Event::Text("abc".to_string())];
         assert_eq!(take_shortcuts(&mut ordinary, bindings, false), None);
         assert_eq!(ordinary, vec![Event::Text("abc".to_string())]);
+    }
+
+    #[test]
+    fn settings_shortcut_can_escape_the_settings_text_field() {
+        let bindings = &Config::default().keybindings;
+        let settings_key = |repeat| Event::Key {
+            key: Key::Comma,
+            physical_key: None,
+            pressed: true,
+            repeat,
+            modifiers: ctrl(),
+        };
+        let mut events = vec![Event::Text("edited value".to_owned()), settings_key(false)];
+        assert_eq!(
+            take_settings_shortcut(&mut events, bindings, false),
+            Some(true)
+        );
+        assert_eq!(events, vec![Event::Text("edited value".to_owned())]);
+
+        let mut repeat = vec![settings_key(true)];
+        assert_eq!(
+            take_settings_shortcut(&mut repeat, bindings, false),
+            Some(false)
+        );
+        assert!(repeat.is_empty());
+
+        let mut composing = vec![settings_key(false)];
+        assert_eq!(
+            take_settings_shortcut(&mut composing, bindings, true),
+            Some(false)
+        );
+        assert!(composing.is_empty());
     }
 
     #[test]

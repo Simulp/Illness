@@ -118,6 +118,7 @@ pub struct ChromeState {
     pub dropdown_open: bool,
     pub last_click: Option<(f64, u64)>,
     pub hover_close: Option<usize>,
+    active_scroll_key: Option<(u64, usize, u32, u32)>,
 }
 
 /// Draw the frameless titlebar, tab strip, unified new-tab split button, and caption buttons.
@@ -197,6 +198,20 @@ pub fn show(
             state.tab_scroll -= TAB_SCROLL_STEP * wheel_notches;
         }
     }
+    let active_scroll_key = tabs.get(active).map(|tab| {
+        (
+            tab.id,
+            active,
+            tab_viewport.width().to_bits(),
+            content_width.to_bits(),
+        )
+    });
+    if state.active_scroll_key != active_scroll_key
+        && let Some(&(offset, width)) = slots.get(active)
+    {
+        state.tab_scroll = reveal_tab_scroll(state.tab_scroll, offset, width, tab_viewport.width());
+    }
+    state.active_scroll_key = active_scroll_key;
     state.tab_scroll = state.tab_scroll.clamp(0.0, max_scroll);
 
     // A tab list that changed underneath the gesture (shell exit, close,
@@ -333,6 +348,14 @@ pub fn show(
                 Stroke::new(1.0, tokens.border),
                 StrokeKind::Inside,
             );
+            tabs_painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(rect.left() + 12.0, rect.bottom() - 4.0),
+                    Pos2::new(rect.right() - 12.0, rect.bottom() - 2.0),
+                ),
+                1.0,
+                design::color(tab.accent),
+            );
         }
 
         let icon_color = crate::design::color(tab.accent);
@@ -398,6 +421,9 @@ pub fn show(
             Id::unique(("illness_tab", index)),
             Sense::CLICK | Sense::DRAG,
         );
+        body.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Tab, true, is_active, &tab.title)
+        });
         drop_stale_focus(&body);
         // Build the tooltip string only while it can be shown. Doing this for
         // every tab every frame allocates a full title copy per tab.
@@ -579,6 +605,7 @@ pub fn show(
     let chevron_rect = layout.chevron;
 
     let plus = ui.interact(plus_rect, Id::unique("illness_new_tab"), Sense::CLICK);
+    plus.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New tab"));
     drop_stale_focus(&plus);
     let plus_hover = ctx.animate_bool_with_time(
         Id::unique("illness_new_tab_hover"),
@@ -613,6 +640,7 @@ pub fn show(
         Id::unique("illness_new_tab_menu_button"),
         Sense::CLICK,
     );
+    chevron.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New tab menu"));
     drop_stale_focus(&chevron);
     let chevron_hover = ctx.animate_bool_with_time(
         Id::unique("illness_new_tab_menu_hover"),
@@ -1106,6 +1134,18 @@ fn layout_tabs(width: f32, count: usize) -> Vec<(f32, f32)> {
         .collect()
 }
 
+fn reveal_tab_scroll(scroll: f32, tab_left: f32, tab_width: f32, viewport_width: f32) -> f32 {
+    if tab_width >= viewport_width {
+        tab_left
+    } else if tab_left < scroll {
+        tab_left
+    } else if tab_left + tab_width > scroll + viewport_width {
+        tab_left + tab_width - viewport_width
+    } else {
+        scroll
+    }
+}
+
 fn tabs_content_width(tabs: &[(f32, f32)]) -> f32 {
     tabs.last().map_or(0.0, |(x, width)| x + width)
 }
@@ -1502,6 +1542,51 @@ mod tests {
         assert!(tabs_content_width(&wide) <= 4000.0);
 
         assert!(layout_tabs(600.0, 0).is_empty());
+    }
+
+    #[test]
+    fn active_overflow_tab_is_revealed_when_selection_changes() {
+        let ctx = egui::Context::default();
+        let tabs = (0..10)
+            .map(|id| TabInfo {
+                id,
+                title: format!("tab {id}"),
+                profile: "PowerShell".to_owned(),
+                accent: Rgb::new(0x7e, 0xe7, 0x87),
+            })
+            .collect::<Vec<_>>();
+        let mut state = ChromeState::default();
+
+        chrome_frame(&ctx, &mut state, &tabs, 0, vec![]);
+        assert_eq!(state.tab_scroll, 0.0);
+
+        chrome_frame(&ctx, &mut state, &tabs, 9, vec![]);
+        assert!(state.tab_scroll > 0.0);
+
+        let layout = chrome_layout(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0)),
+            &Tokens::default(),
+            tabs.len(),
+        );
+        let (offset, width) = layout.slots[9];
+        let active_left = layout.tab_viewport.left() + offset - state.tab_scroll;
+        assert!(active_left >= layout.tab_viewport.left() - 0.1);
+        assert!(active_left + width <= layout.tab_viewport.right() + 0.1);
+
+        state.tab_scroll = 0.0;
+        chrome_frame(&ctx, &mut state, &tabs, 9, vec![]);
+        assert_eq!(
+            state.tab_scroll, 0.0,
+            "manual scrolling can still move away from the selected tab"
+        );
+    }
+
+    #[test]
+    fn reveal_tab_scroll_moves_only_when_the_active_tab_is_clipped() {
+        assert_eq!(reveal_tab_scroll(0.0, 40.0, 120.0, 400.0), 0.0);
+        assert_eq!(reveal_tab_scroll(120.0, 0.0, 120.0, 400.0), 0.0);
+        assert_eq!(reveal_tab_scroll(0.0, 500.0, 120.0, 400.0), 220.0);
+        assert_eq!(reveal_tab_scroll(120.0, 20.0, 120.0, 400.0), 20.0);
     }
 
     #[test]
