@@ -1289,6 +1289,10 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
                     design::mix(tokens.text_dim, tokens.text, clear_hover),
                 );
                 let clear_resp = clear_resp.on_hover_text("Clear");
+                clear_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Clear search")
+                });
+                paint_focus_ring(ui, tokens, clear_rect, tokens.radius_sm - 2.0, &clear_resp);
                 if clear_resp.clicked() {
                     state.search.clear();
                     state.search_index = None;
@@ -1487,6 +1491,16 @@ fn search_toggle_button(
         text_color,
     );
 
+    paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
+    let accessible_label = tooltip.split_once(" (").map_or(tooltip, |(label, _)| label);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::CheckBox,
+            ui.is_enabled(),
+            active,
+            accessible_label,
+        )
+    });
     response.on_hover_text(tooltip)
 }
 
@@ -1532,6 +1546,11 @@ fn search_icon_button(
         color,
     );
 
+    paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
+    let accessible_label = tooltip.split_once(" (").map_or(tooltip, |(label, _)| label);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible_label)
+    });
     response.on_hover_text(tooltip)
 }
 
@@ -1659,14 +1678,7 @@ fn settings_back_button(ui: &mut Ui, tokens: &Tokens, settings_hint: Option<&str
         Stroke::new(1.0, tokens.border),
         StrokeKind::Inside,
     );
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.shrink(2.0),
-            tokens.radius_sm,
-            Stroke::new(2.0, tokens.accent),
-            StrokeKind::Inside,
-        );
-    }
+    paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
@@ -1762,6 +1774,7 @@ fn appearance_section(
                                 tokens.text_dim
                             },
                         );
+                        paint_focus_ring(ui, tokens, row_rect, tokens.radius_sm, &row_resp);
 
                         if row_resp.clicked() {
                             chosen = theme.name.to_string();
@@ -3425,6 +3438,7 @@ fn stepper_widget(
             tokens.text_dim
         },
     );
+    paint_focus_ring(ui, tokens, minus_rect, tokens.radius_sm, &minus_resp);
     if minus_resp.clicked() {
         changed |= on_step(-1);
     }
@@ -3464,6 +3478,7 @@ fn stepper_widget(
             tokens.text_dim
         },
     );
+    paint_focus_ring(ui, tokens, plus_rect, tokens.radius_sm, &plus_resp);
     if plus_resp.clicked() {
         changed |= on_step(1);
     }
@@ -3566,6 +3581,17 @@ fn semibold_font(ui: &Ui, size: f32) -> FontId {
     design::semibold(design::snap_ui_size(size, ui.ctx().pixels_per_point()))
 }
 
+fn paint_focus_ring(ui: &Ui, tokens: &Tokens, rect: Rect, radius: f32, response: &Response) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            rect.shrink(2.0),
+            radius,
+            Stroke::new(2.0, tokens.accent),
+            StrokeKind::Inside,
+        );
+    }
+}
+
 fn segmented_cursor_widget(
     ui: &mut Ui,
     tokens: &Tokens,
@@ -3633,6 +3659,7 @@ fn segmented_cursor_widget(
             galley,
             label_color,
         );
+        paint_focus_ring(ui, tokens, opt_rect, tokens.radius_sm - 1.0, &resp);
 
         if resp.clicked() && *current != *kind {
             *current = *kind;
@@ -3722,6 +3749,7 @@ fn text_button(ui: &mut Ui, tokens: &Tokens, label: &str, selected: bool, size: 
         design::snapped_font(ui, 11.5),
         text_color,
     );
+    paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
 }
@@ -3744,14 +3772,7 @@ fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2, id: Id) 
 
     // The card focuses this button when it opens, so the ring must stay
     // visible whenever it owns the keyboard.
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            rect.shrink(2.0),
-            tokens.radius_sm,
-            Stroke::new(2.0, tokens.accent),
-            StrokeKind::Inside,
-        );
-    }
+    paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
 
     ui.painter().text(
         rect.center(),
@@ -3802,6 +3823,7 @@ fn toggle(ui: &mut Ui, tokens: &Tokens, label: &str, value: &mut bool) -> bool {
             on,
         ),
     );
+    paint_focus_ring(ui, tokens, rect, radius, &response);
 
     let changed = response.clicked();
     if changed {
@@ -3829,6 +3851,7 @@ fn icon_button(ui: &mut Ui, tokens: &Tokens, icon: Icon, size: f32, label: &str)
         icon,
         design::mix(tokens.text_dim, tokens.text, hover),
     );
+    paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     response
 }
@@ -3882,6 +3905,7 @@ fn link_row(ui: &mut Ui, tokens: &Tokens, label: &str, url: &str, size: Vec2) ->
         font,
         color,
     );
+    paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
 
     if response.clicked() {
         ui.ctx().copy_text(url.to_string());
@@ -4129,7 +4153,37 @@ mod tests {
         assert_eq!(enter_actions, vec![Action::NewTab(None)]);
     }
 
+    #[test]
+    fn focused_custom_setting_control_paints_an_accent_ring() {
+        let ctx = Context::default();
+        let tokens = Tokens::from_theme(Theme::by_name("Illness Dark"));
+        let draw_stepper = |ctx: &Context| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 200.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    stepper_widget(ui, &tokens, "focus-test", "Font Size", "16 px", |_| false);
+                },
+            )
+        };
 
+        draw_stepper(&ctx).drop_without_applying_deltas();
+        let minus_id = Id::unique(("illness_stepper", "focus-test", "minus"));
+        ctx.memory_mut(|memory| memory.request_focus(minus_id));
+        let output = draw_stepper(&ctx);
+        assert!(
+            output.shapes.iter().any(|shape| match &shape.shape {
+                egui::epaint::Shape::Rect(rect) => {
+                    rect.stroke.width == 2.0 && rect.stroke.color == tokens.accent
+                }
+                _ => false,
+            }),
+            "keyboard focus must paint the accent ring around the stepper button"
+        );
+        output.drop_without_applying_deltas();
+    }
     #[test]
     fn palette_arrow_down_reaches_offscreen_rows() {
         let profiles: Vec<Profile> = (0..25)
