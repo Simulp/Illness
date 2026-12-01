@@ -80,6 +80,11 @@ struct Document {
 }
 
 impl Document {
+    fn clear(&mut self) {
+        self.text.clear();
+        self.glyphs.clear();
+    }
+
     fn push(&mut self, ch: char, combining: &[char], start: SearchAnchor, end: SearchAnchor) {
         self.push_char(ch, start, end, true);
         for &mark in combining {
@@ -104,35 +109,37 @@ impl Document {
             .ok()
     }
 
-    fn hits(&self, search: &SearchSpec) -> Vec<SearchHit> {
-        search
-            .regex
-            .find_iter(&self.text)
-            .filter_map(|matched| {
-                if matched.is_empty() {
-                    return None;
-                }
-                let start = self.glyph_index(matched.start())?;
-                let end = if matched.end() == self.text.len() {
-                    self.glyphs.len()
-                } else {
-                    self.glyph_index(matched.end())?
-                };
-                if !self.glyphs[start..end].iter().any(|glyph| glyph.painted) {
-                    return None;
-                }
-                let last = end.checked_sub(1)?;
-                let hit = SearchHit {
-                    start: self.glyphs[start].start,
-                    end: self.glyphs[last].end,
-                };
-                // Geometry clamping must not produce an unpaintable cell range.
-                if hit.start.line == hit.end.line && hit.start.column == hit.end.column {
-                    return None;
-                }
-                Some(hit)
-            })
-            .collect()
+    fn for_each_hit(&self, search: &SearchSpec, mut visit: impl FnMut(SearchHit)) {
+        for matched in search.regex.find_iter(&self.text) {
+            if matched.is_empty() {
+                continue;
+            }
+            let Some(start) = self.glyph_index(matched.start()) else {
+                continue;
+            };
+            let end = if matched.end() == self.text.len() {
+                self.glyphs.len()
+            } else if let Some(end) = self.glyph_index(matched.end()) {
+                end
+            } else {
+                continue;
+            };
+            if !self.glyphs[start..end].iter().any(|glyph| glyph.painted) {
+                continue;
+            }
+            let Some(last) = end.checked_sub(1) else {
+                continue;
+            };
+            let hit = SearchHit {
+                start: self.glyphs[start].start,
+                end: self.glyphs[last].end,
+            };
+            // Geometry clamping must not produce an unpaintable cell range.
+            if hit.start.line == hit.end.line && hit.start.column == hit.end.column {
+                continue;
+            }
+            visit(hit);
+        }
     }
 }
 
@@ -143,7 +150,7 @@ fn extend_visible_spans(
     rows: usize,
     cols: usize,
 ) {
-    for hit in document.hits(search) {
+    document.for_each_hit(search, |hit| {
         let start_row = hit.start.line.max(0) as usize;
         let end_row = hit.end.line.max(0) as usize;
         for row in start_row..=end_row {
@@ -164,7 +171,7 @@ fn extend_visible_spans(
                 });
             }
         }
-    }
+    });
 }
 
 /// Find every nonempty match in the viewport, excluding wide-character spacer text.
@@ -182,7 +189,7 @@ pub fn find_visible_matches(snapshot: &Snapshot, search: &SearchSpec) -> Vec<Cel
                 .is_some_and(|cell| cell.flags.contains(CellFlags::WRAPLINE));
             if !wrapped {
                 extend_visible_spans(&mut spans, &document, search, snapshot.rows, snapshot.cols);
-                document = Document::default();
+                document.clear();
             }
         }
         for col in 0..snapshot.cols {
@@ -252,10 +259,32 @@ pub(crate) fn find_term_matches<T>(
         }
         let last = Point::new(Line(line), Column(cols - 1));
         if !grid[last].flags.contains(Flags::WRAPLINE) {
-            matches.extend(document.hits(search));
-            document = Document::default();
+            document.for_each_hit(search, |hit| matches.push(hit));
+            document.clear();
         }
     }
-    matches.extend(document.hits(search));
+    document.for_each_hit(search, |hit| matches.push(hit));
     matches
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_a_document_keeps_text_and_glyph_capacity() {
+        let mut document = Document::default();
+        let start = SearchAnchor::new(0, 0, 0);
+        let end = SearchAnchor::new(0, 2, 0);
+        document.push('é', &['\u{301}'], start, end);
+        let text_capacity = document.text.capacity();
+        let glyph_capacity = document.glyphs.capacity();
+
+        document.clear();
+
+        assert!(document.text.is_empty());
+        assert!(document.glyphs.is_empty());
+        assert_eq!(document.text.capacity(), text_capacity);
+        assert_eq!(document.glyphs.capacity(), glyph_capacity);
+    }
 }
