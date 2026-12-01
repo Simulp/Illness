@@ -1660,7 +1660,7 @@ fn appearance_section(
             let current = Theme::by_name(&config.theme);
 
             combo_style(tokens).apply(ui.style_mut());
-            ComboBox::from_id_salt("illness_settings_theme")
+            let theme_response = ComboBox::from_id_salt("illness_settings_theme")
                 .width(190.0)
                 .height(300.0)
                 .selected_text(current.name)
@@ -1673,6 +1673,14 @@ fn appearance_section(
                             Vec2::new(ui.available_width(), 28.0),
                             Sense::click(),
                         );
+                        row_resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::RadioButton,
+                                ui.is_enabled(),
+                                is_active,
+                                theme.name,
+                            )
+                        });
 
                         if is_active {
                             ui.painter()
@@ -1711,6 +1719,7 @@ fn appearance_section(
                         }
                     }
                 });
+            let _ = theme_response.response.accessible_name("Theme");
             select_theme(config, &chosen)
         },
     );
@@ -1724,7 +1733,7 @@ fn appearance_section(
             let mut chosen = config.material;
             let mut picked = false;
             combo_style(tokens).apply(ui.style_mut());
-            ComboBox::from_id_salt("illness_settings_material")
+            let material_response = ComboBox::from_id_salt("illness_settings_material")
                 .width(170.0)
                 .selected_text(material_label(config.material, material_fallback))
                 .popup_style(popup_style(tokens))
@@ -1739,6 +1748,7 @@ fn appearance_section(
                         }
                     }
                 });
+            let _ = material_response.response.accessible_name("Material");
             if !picked {
                 return false;
             }
@@ -1766,7 +1776,7 @@ fn appearance_section(
             ui.add_enabled_ui(background_enabled, |ui| {
                 let mut chosen = config.background;
                 combo_style(tokens).apply(ui.style_mut());
-                ComboBox::from_id_salt("illness_settings_background")
+                let background_response = ComboBox::from_id_salt("illness_settings_background")
                     .width(170.0)
                     .selected_text(background_name(config.background))
                     .popup_style(popup_style(tokens))
@@ -1779,6 +1789,7 @@ fn appearance_section(
                             ui.selectable_value(&mut chosen, mode, background_name(mode));
                         }
                     });
+                let _ = background_response.response.accessible_name("Background");
                 if chosen != config.background {
                     config.background = chosen;
                     return true;
@@ -1809,11 +1820,13 @@ fn appearance_section(
                 design::slider_style(tokens).apply(ui.style_mut());
                 ui.spacing_mut().slider_width = 150.0;
                 let mut opacity = config.background_opacity;
-                let response = ui.add(
-                    Slider::new(&mut opacity, 0.0..=100.0)
-                        .fixed_decimals(0)
-                        .suffix("%"),
-                );
+                let response = ui
+                    .add(
+                        Slider::new(&mut opacity, 0.0..=100.0)
+                            .fixed_decimals(0)
+                            .suffix("%"),
+                    )
+                    .accessible_name("Background Opacity");
                 if response.changed() {
                     config.background_opacity = if opacity.is_finite() {
                         opacity.clamp(0.0, 100.0)
@@ -1860,7 +1873,7 @@ fn appearance_section(
             let families = fonts::installed_families();
             let mut chosen = config.font_family.clone();
             combo_style(tokens).apply(ui.style_mut());
-            ComboBox::from_id_salt("illness_settings_font")
+            let font_response = ComboBox::from_id_salt("illness_settings_font")
                 .width(220.0)
                 .height(300.0)
                 .selected_text(chosen.clone())
@@ -1877,6 +1890,7 @@ fn appearance_section(
                         ui.selectable_value(&mut chosen, family.clone(), family);
                     }
                 });
+            let _ = font_response.response.accessible_name("Font");
             if chosen != config.font_family {
                 config.font_family = chosen;
                 true
@@ -1896,6 +1910,7 @@ fn appearance_section(
                 ui,
                 tokens,
                 "font_size",
+                "Font Size",
                 &format!("{:.0} px", config.font_size),
                 |dir| {
                     if dir < 0 {
@@ -1923,6 +1938,7 @@ fn appearance_section(
                 ui,
                 tokens,
                 "line_height",
+                "Line Height",
                 &format!("{:.1}", config.line_height),
                 |dir| {
                     if dir < 0 {
@@ -1960,7 +1976,7 @@ fn appearance_section(
         tokens,
         "Blink Cursor",
         Some("Terminal cursor smoothly blinks when focused"),
-        |ui| toggle(ui, tokens, &mut config.cursor_blink),
+        |ui| toggle(ui, tokens, "Blink Cursor", &mut config.cursor_blink),
     );
 
     changed
@@ -1981,7 +1997,9 @@ fn background_image_row(
     };
 
     setting_card(ui, tokens, "Custom Image", Some(&summary), |ui| {
-        if text_button(ui, tokens, "Browse", false, Vec2::new(68.0, 26.0)).clicked()
+        if text_button(ui, tokens, "Browse", false, Vec2::new(68.0, 26.0))
+            .accessible_name("Browse background image")
+            .clicked()
             && let Some(source) = rfd::FileDialog::new()
                 .add_filter("Images", &["png", "jpg", "jpeg", "bmp"])
                 .pick_file()
@@ -1997,7 +2015,9 @@ fn background_image_row(
             }
         }
         if !current.is_empty()
-            && text_button(ui, tokens, "Clear", false, Vec2::new(56.0, 26.0)).clicked()
+            && text_button(ui, tokens, "Clear", false, Vec2::new(56.0, 26.0))
+                .accessible_name("Clear background image")
+                .clicked()
         {
             let previous = config.background_path.clone();
             config.background_path.clear();
@@ -2142,7 +2162,7 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
                 chosen.clone()
             };
             combo_style(tokens).apply(ui.style_mut());
-            ComboBox::from_id_salt("illness_settings_default_shell")
+            let shell_response = ComboBox::from_id_salt("illness_settings_default_shell")
                 .width(170.0)
                 .selected_text(selected)
                 .popup_style(popup_style(tokens))
@@ -2154,6 +2174,7 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
                         ui.selectable_value(&mut chosen, profile.name.clone(), &profile.name);
                     }
                 });
+            let _ = shell_response.response.accessible_name("Default Shell");
             if chosen != config.default_profile {
                 config.default_profile = chosen;
                 true
@@ -2173,6 +2194,7 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
                 ui,
                 tokens,
                 "scrollback",
+                "Scrollback Lines",
                 &format!("{}", config.scrollback),
                 |dir| {
                     if dir < 0 {
@@ -2202,6 +2224,7 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
                 ui,
                 tokens,
                 "padding",
+                "Window Padding",
                 &format!("{:.0} px", config.padding),
                 |dir| {
                     if dir < 0 {
@@ -2224,7 +2247,14 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
         tokens,
         "Inherit Working Folder",
         Some("New tabs start in the active tab's current directory"),
-        |ui| toggle(ui, tokens, &mut config.inherit_cwd),
+        |ui| {
+            toggle(
+                ui,
+                tokens,
+                "Inherit Working Folder",
+                &mut config.inherit_cwd,
+            )
+        },
     );
 
     changed |= setting_card(
@@ -2232,7 +2262,7 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
         tokens,
         "Copy on Select",
         Some("Automatically copy highlighted text to system clipboard"),
-        |ui| toggle(ui, tokens, &mut config.copy_on_select),
+        |ui| toggle(ui, tokens, "Copy on Select", &mut config.copy_on_select),
     );
 
     changed |= setting_card(
@@ -2242,7 +2272,14 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
         Some(
             "Sends ESC CR so TUIs insert a line instead of submitting; off makes Shift+Enter behave like Enter",
         ),
-        |ui| toggle(ui, tokens, &mut config.shift_enter_newline),
+        |ui| {
+            toggle(
+                ui,
+                tokens,
+                "Shift+Enter Newline",
+                &mut config.shift_enter_newline,
+            )
+        },
     );
 
     changed |= setting_card(
@@ -2250,7 +2287,14 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
         tokens,
         "Confirm on Close",
         Some("Ask before closing the window while multiple tabs are open"),
-        |ui| toggle(ui, tokens, &mut config.confirm_close_with_tabs),
+        |ui| {
+            toggle(
+                ui,
+                tokens,
+                "Confirm on Close",
+                &mut config.confirm_close_with_tabs,
+            )
+        },
     );
 
     changed
@@ -2279,16 +2323,18 @@ fn keybindings_section(
         };
 
         setting_card(ui, tokens, action.label(), None, |ui| {
-            let response = ui.add_sized(
-                [160.0, 28.0],
-                TextEdit::singleline(&mut text)
-                    .id(Id::unique(("illness_binding_edit", action_id)))
-                    .hint_text("Enter a shortcut")
-                    .font(design::snapped_mono_font(ui, 11.5))
-                    .text_color(tokens.text)
-                    .align(Align2::LEFT_CENTER)
-                    .frame(edit_frame(tokens).inner_margin(Margin::symmetric(8, 5))),
-            );
+            let response = ui
+                .add_sized(
+                    [160.0, 28.0],
+                    TextEdit::singleline(&mut text)
+                        .id(Id::unique(("illness_binding_edit", action_id)))
+                        .hint_text("Enter a shortcut")
+                        .font(design::snapped_mono_font(ui, 11.5))
+                        .text_color(tokens.text)
+                        .align(Align2::LEFT_CENTER)
+                        .frame(edit_frame(tokens).inner_margin(Margin::symmetric(8, 5))),
+                )
+                .accessible_name(format!("{} shortcut", action.label()));
 
             if response.gained_focus() {
                 state.binding_edit = Some((action_id.to_string(), text.clone()));
@@ -2418,7 +2464,11 @@ fn profiles_section(
                         5.0,
                         design::color(profile.accent),
                     );
-                    let name_response = name_output.response;
+                    let name_response = name_output
+                        .response
+                        .response
+                        .clone()
+                        .accessible_name(format!("Profile {} name", index + 1));
 
                     if name_response.gained_focus() {
                         state.profile_name_edit = Some((index, committed_name.clone()));
@@ -2458,7 +2508,8 @@ fn profiles_section(
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if count > 1 {
-                            let del_btn = icon_button(ui, tokens, Icon::Close, 20.0);
+                            let del_btn =
+                                icon_button(ui, tokens, Icon::Close, 20.0, "Remove profile");
                             if del_btn.clicked() {
                                 remove = Some(index);
                             }
@@ -2478,15 +2529,17 @@ fn profiles_section(
                     let browse_width = 74.0;
                     let input_width = (ui.available_width() - browse_width - 8.0).max(120.0);
 
-                    let program = ui.add_sized(
-                        [input_width, 30.0],
-                        TextEdit::singleline(&mut profile.program)
-                            .hint_text("Command or executable path")
-                            .font(design::snapped_mono_font(ui, 11.5))
-                            .text_color(tokens.text)
-                            .align(Align2::LEFT_CENTER)
-                            .frame(profile_field_frame(tokens, ui.ctx().pixels_per_point())),
-                    );
+                    let program = ui
+                        .add_sized(
+                            [input_width, 30.0],
+                            TextEdit::singleline(&mut profile.program)
+                                .hint_text("Command or executable path")
+                                .font(design::snapped_mono_font(ui, 11.5))
+                                .text_color(tokens.text)
+                                .align(Align2::LEFT_CENTER)
+                                .frame(profile_field_frame(tokens, ui.ctx().pixels_per_point())),
+                        )
+                        .accessible_name(format!("Profile {} program", index + 1));
 
                     if program.changed() {
                         changed = true;
@@ -2500,7 +2553,8 @@ fn profiles_section(
                     }
 
                     let browse =
-                        text_button(ui, tokens, "Browse", false, Vec2::new(browse_width, 30.0));
+                        text_button(ui, tokens, "Browse", false, Vec2::new(browse_width, 30.0))
+                            .accessible_name(format!("Browse program for Profile {}", index + 1));
                     if browse.clicked()
                         && let Some(path) = rfd::FileDialog::new()
                             .add_filter("Programs", &["exe", "cmd", "bat", "com"])
@@ -2518,16 +2572,18 @@ fn profiles_section(
                 ui.horizontal_top(|ui| {
                     ui.add_space(profile_field_origin(tokens));
                     let mut args_text = profile_args_text(&profile.args);
-                    let args_response = ui.add(
-                        TextEdit::multiline(&mut args_text)
-                            .id(Id::unique(("illness_profile_args", index)))
-                            .hint_text("Arguments, one per line")
-                            .desired_width(ui.available_width())
-                            .desired_rows(2)
-                            .font(design::snapped_mono_font(ui, 11.5))
-                            .text_color(tokens.text)
-                            .frame(profile_field_frame(tokens, ui.ctx().pixels_per_point())),
-                    );
+                    let args_response = ui
+                        .add(
+                            TextEdit::multiline(&mut args_text)
+                                .id(Id::unique(("illness_profile_args", index)))
+                                .hint_text("Arguments, one per line")
+                                .desired_width(ui.available_width())
+                                .desired_rows(2)
+                                .font(design::snapped_mono_font(ui, 11.5))
+                                .text_color(tokens.text)
+                                .frame(profile_field_frame(tokens, ui.ctx().pixels_per_point())),
+                        )
+                        .accessible_name(format!("Profile {} arguments", index + 1));
                     if args_response.changed() {
                         let args = profile_args_from_text(&args_text);
                         if args != profile.args {
@@ -3185,6 +3241,7 @@ fn setting_card<R>(
 
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(desired_width, min_height), Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
 
     let hover = ui.ctx().animate_bool_with_time(
         Id::unique(("illness_setting_card", title)),
@@ -3254,11 +3311,19 @@ fn stepper_widget(
     ui: &mut Ui,
     tokens: &Tokens,
     salt: &str,
+    accessible_label: &str,
     label: &str,
     mut on_step: impl FnMut(i32) -> bool,
 ) -> bool {
     let mut changed = false;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(128.0, 30.0), Sense::hover());
+    let (rect, value_response) = ui.allocate_exact_size(Vec2::new(128.0, 30.0), Sense::hover());
+    value_response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Label,
+            ui.is_enabled(),
+            format!("{accessible_label}: {label}"),
+        )
+    });
 
     ui.painter()
         .rect_filled(rect, tokens.radius_sm, tokens.bg_sunken);
@@ -3281,6 +3346,13 @@ fn stepper_widget(
         Id::unique(("illness_stepper", salt, "minus")),
         Sense::click(),
     );
+    minus_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            ui.is_enabled(),
+            format!("Decrease {accessible_label}"),
+        )
+    });
     if minus_resp.hovered() {
         ui.painter().rect_filled(
             minus_rect,
@@ -3313,6 +3385,13 @@ fn stepper_widget(
         Id::unique(("illness_stepper", salt, "plus")),
         Sense::click(),
     );
+    plus_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            ui.is_enabled(),
+            format!("Increase {accessible_label}"),
+        )
+    });
     if plus_resp.hovered() {
         ui.painter().rect_filled(
             plus_rect,
@@ -3470,6 +3549,9 @@ fn segmented_cursor_widget(
             Sense::click(),
         );
         let selected = *current == *kind;
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, *label)
+        });
 
         if selected {
             let pill = opt_rect.shrink(2.0);
@@ -3634,7 +3716,7 @@ fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2, id: Id) 
     response
 }
 
-fn toggle(ui: &mut Ui, tokens: &Tokens, value: &mut bool) -> bool {
+fn toggle(ui: &mut Ui, tokens: &Tokens, label: &str, value: &mut bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(38.0, 20.0), Sense::click());
     let radius = rect.height() * 0.5;
     let on = ui
@@ -3672,15 +3754,17 @@ fn toggle(ui: &mut Ui, tokens: &Tokens, value: &mut bool) -> bool {
         ),
     );
 
-    if response.clicked() {
+    let changed = response.clicked();
+    if changed {
         *value = !*value;
-        true
-    } else {
-        false
     }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::CheckBox, ui.is_enabled(), *value, label)
+    });
+    changed
 }
 
-fn icon_button(ui: &mut Ui, tokens: &Tokens, icon: Icon, size: f32) -> Response {
+fn icon_button(ui: &mut Ui, tokens: &Tokens, icon: Icon, size: f32, label: &str) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hover = ui
         .ctx()
@@ -3696,6 +3780,7 @@ fn icon_button(ui: &mut Ui, tokens: &Tokens, icon: Icon, size: f32) -> Response 
         icon,
         design::mix(tokens.text_dim, tokens.text, hover),
     );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     response
 }
 
@@ -3706,6 +3791,13 @@ fn link_row(ui: &mut Ui, tokens: &Tokens, label: &str, url: &str, size: Vec2) ->
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Copy link");
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            ui.is_enabled(),
+            format!("Copy {label} link"),
+        )
+    });
     let hover = ui
         .ctx()
         .animate_bool_with_time(response.id, response.hovered(), HOVER_SECS);
@@ -4145,6 +4237,56 @@ mod tests {
             )
             .return_to_terminal
         );
+    }
+
+    #[test]
+    fn settings_controls_export_accessible_names_and_states() {
+        let ctx = Context::default();
+        ctx.enable_accesskit();
+        let tokens = Tokens::default();
+        let theme = Theme::by_name("Illness Dark");
+        let mut config = Config::default();
+        config.copy_on_select = true;
+        config.cursor = CursorKind::Beam;
+        let mut state = OverlayState::default();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 720.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            show_settings_panel(ui, &tokens, theme, &mut config, &mut state, false, false);
+        });
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("Settings exports an accessibility tree");
+
+        let find = |label: &str, role| {
+            update
+                .nodes
+                .iter()
+                .map(|(_, node)| node)
+                .find(|node| node.label() == Some(label) && node.role() == role)
+                .unwrap_or_else(|| panic!("missing {role:?} named {label:?}"))
+        };
+
+        let copy = find("Copy on Select", egui::accesskit::Role::CheckBox);
+        assert_eq!(copy.toggled(), Some(egui::accesskit::Toggled::True));
+
+        let cursor = find("Beam", egui::accesskit::Role::RadioButton);
+        assert_eq!(cursor.toggled(), Some(egui::accesskit::Toggled::True));
+
+        assert!(
+            find("Decrease Font Size", egui::accesskit::Role::Button)
+                .supports_action(egui::accesskit::Action::Click)
+        );
+        find("Theme", egui::accesskit::Role::ComboBox);
+        find("Background Opacity", egui::accesskit::Role::Slider);
+        find("Copy shortcut", egui::accesskit::Role::TextInput);
+        find("Back to terminal", egui::accesskit::Role::Button);
+
+        output.drop_without_applying_deltas();
     }
 
     /// Draw the card once so its primary button takes focus, and return the
