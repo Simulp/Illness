@@ -777,6 +777,66 @@ fn process_tree_order(root_pid: u32, parentages: &[(u32, u32)]) -> Vec<u32> {
     order
 }
 
+/// Whether a recognized interactive shell has a live descendant process.
+///
+/// A shell process is always alive at an idle prompt, so the shell PID itself
+/// cannot decide whether closing the tab is destructive. For the shells we
+/// recognize, a descendant is evidence that a command or job is still running.
+/// Unknown shell types and incomplete process snapshots return `None`, which
+/// callers must treat conservatively as active.
+pub fn interactive_shell_has_descendants(program: &str, root_pid: u32) -> Option<bool> {
+    if !is_recognized_interactive_shell(program) || root_pid == 0 {
+        return None;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let parentages = try_process_parentages()?;
+        process_tree_has_descendants(root_pid, &parentages)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = root_pid;
+        None
+    }
+}
+
+fn is_recognized_interactive_shell(program: &str) -> bool {
+    let executable = program
+        .trim_matches('"')
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    matches!(
+        executable.as_str(),
+        "cmd"
+            | "cmd.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "pwsh"
+            | "pwsh.exe"
+            | "nu"
+            | "nu.exe"
+            | "bash"
+            | "bash.exe"
+            | "zsh"
+            | "zsh.exe"
+            | "fish"
+            | "fish.exe"
+            | "sh"
+            | "sh.exe"
+    )
+}
+
+fn process_tree_has_descendants(root_pid: u32, parentages: &[(u32, u32)]) -> Option<bool> {
+    if root_pid == 0 || !parentages.iter().any(|(pid, _)| *pid == root_pid) {
+        return None;
+    }
+    Some(process_tree_order(root_pid, parentages).len() > 1)
+}
+
 /// Select only one direct child; grandchildren and ambiguous children never
 /// stand in for the real shell.
 #[cfg(all(test, target_os = "windows"))]
@@ -2138,6 +2198,46 @@ fn process_parentages() -> Vec<(u32, u32)> {
     parentages
 }
 
+/// Return a complete process snapshot, or `None` when Toolhelp could not
+/// enumerate it. An empty/partial snapshot must never be interpreted as proof
+/// that an interactive shell is idle.
+#[cfg(target_os = "windows")]
+fn try_process_parentages() -> Option<Vec<(u32, u32)>> {
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // Safety: no pointer arguments; the returned handle is checked below and
+    // owned by SnapshotHandle.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let snapshot = SnapshotHandle(snapshot);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    // Safety: `entry` remains a correctly sized out-buffer while the snapshot
+    // is live.
+    if unsafe { Process32FirstW(snapshot.0, &raw mut entry) } == 0 {
+        return None;
+    }
+
+    let mut parentages = Vec::new();
+    loop {
+        parentages.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        // Safety: `entry` is still a live out-buffer for the snapshot handle.
+        if unsafe { Process32NextW(snapshot.0, &raw mut entry) } == 0 {
+            // Toolhelp reports ERROR_NO_MORE_FILES when enumeration completes;
+            // any other error means the result could be incomplete.
+            return (unsafe { GetLastError() } == ERROR_NO_MORE_FILES).then_some(parentages);
+        }
+    }
+}
+
 /// Our ConPTY hosts, direct children of this process spawned by winconpty.
 #[cfg(target_os = "windows")]
 fn console_tree_pids(our_pid: u32) -> Vec<u32> {
@@ -3025,12 +3125,13 @@ mod tests {
         console_shell_pid, context_menu_action, context_menu_command,
         context_menu_command_executable, context_menu_command_valid, context_menu_verbs_complete,
         curdir_header_layout, decode_curdir_header, decode_curdir_text, entry_is_conpty_host,
-        host_is_ours, is_executable_folder, is_network_path, machine_is_wow64,
-        needs_priority_boost, path_has_prefix, path_kind_with_deadline, peb_layout_for_target,
-        pick_startup_dir, plausible_process_path, priority_boost_disabled, probe_paths,
-        probe_with_deadline, process_cwd, process_is_alive, process_parentages, process_tree_order,
-        strip_nt_prefix, terminate_process, terminate_process_tree, terminated_curdir_len,
-        transparency_allowed, unique_direct_child_pid, unique_probe_paths,
+        host_is_ours, is_executable_folder, is_network_path, is_recognized_interactive_shell,
+        machine_is_wow64, needs_priority_boost, path_has_prefix, path_kind_with_deadline,
+        peb_layout_for_target, pick_startup_dir, plausible_process_path, priority_boost_disabled,
+        probe_paths, probe_with_deadline, process_cwd, process_is_alive, process_parentages,
+        process_tree_has_descendants, process_tree_order, strip_nt_prefix, terminate_process,
+        terminate_process_tree, terminated_curdir_len, transparency_allowed,
+        unique_direct_child_pid, unique_probe_paths,
     };
     use illness_core::Rgb;
     use std::ffi::OsStr;
@@ -3260,6 +3361,29 @@ mod tests {
             "every descendant precedes the bootstrap exactly once, even through a parent cycle"
         );
         assert_eq!(process_tree_order(99, &parentages), vec![99]);
+    }
+
+    #[test]
+    fn shell_activity_requires_a_recognized_shell_and_complete_root_snapshot() {
+        assert!(is_recognized_interactive_shell(
+            r"C:\Windows\System32\cmd.exe"
+        ));
+        assert!(is_recognized_interactive_shell("pwsh.exe"));
+        assert!(is_recognized_interactive_shell("nu.exe"));
+        assert!(!is_recognized_interactive_shell("wsl.exe"));
+        assert!(!is_recognized_interactive_shell("my-custom-program.exe"));
+
+        let idle = [(10, 1), (20, 2)];
+        assert_eq!(process_tree_has_descendants(10, &idle), Some(false));
+
+        let active = [(10, 1), (11, 10), (12, 11), (20, 2)];
+        assert_eq!(process_tree_has_descendants(10, &active), Some(true));
+
+        assert_eq!(
+            process_tree_has_descendants(99, &idle),
+            None,
+            "missing root means snapshot state is unknown, not idle"
+        );
     }
 
     #[test]

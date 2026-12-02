@@ -2578,14 +2578,15 @@ impl IllnessApp {
         index: usize,
     ) -> TabCloseOutcome {
         let live_tab_id = match tabs.get(index) {
-            Some(TabEntry::Terminal(tab))
-                if tab
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| !session.is_exited()) =>
-            {
-                Some(tab.id)
-            }
+            Some(TabEntry::Terminal(tab)) => tab.session.as_ref().and_then(|session| {
+                if session.is_exited() {
+                    return None;
+                }
+                let active_descendants = session
+                    .child_pid()
+                    .and_then(|pid| platform::interactive_shell_has_descendants(&tab.program, pid));
+                tab_close_requires_confirmation(active_descendants).then_some(tab.id)
+            }),
             _ => None,
         };
         if let Some(id) = live_tab_id {
@@ -5778,6 +5779,14 @@ fn should_confirm_close(tab_count: usize, setting_enabled: bool, already_confirm
     setting_enabled && !already_confirmed && tab_count > 1
 }
 
+/// Whether a live shell should show the per-tab close confirmation.
+///
+/// `Some(false)` means a recognized interactive shell was verified to have no
+/// descendants. Active descendants and unknown state stay conservative.
+fn tab_close_requires_confirmation(active_descendants: Option<bool>) -> bool {
+    active_descendants != Some(false)
+}
+
 /// Opaque, themed frame shared by the recovery card and tests.
 fn recovery_frame(tokens: &Tokens) -> egui::Frame {
     egui::Frame::new()
@@ -6627,6 +6636,22 @@ mod tests {
             outcome,
             TabCloseOutcome::Unchanged,
             "the last live terminal must not emit a window-close transition"
+        );
+    }
+
+    #[test]
+    fn idle_shell_close_is_immediate_but_active_or_unknown_stays_confirmed() {
+        assert!(
+            !tab_close_requires_confirmation(Some(false)),
+            "a recognized idle interactive shell has no user work to protect"
+        );
+        assert!(
+            tab_close_requires_confirmation(Some(true)),
+            "a shell with a running descendant must remain protected"
+        );
+        assert!(
+            tab_close_requires_confirmation(None),
+            "custom shells and unavailable process snapshots stay conservative"
         );
     }
 
