@@ -3163,9 +3163,15 @@ impl TerminalView {
                         Event::Text(text) => Some(text.as_str()),
                         _ => None,
                     });
-                    paired_text_modifiers = paired_text.map(|_| *modifiers);
                     let report_all_keys = modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0;
                     let alt_gr_text = mods.ctrl && mods.alt && has_text;
+                    paired_text_modifiers = paired_text.map(|_| {
+                        if alt_gr_text {
+                            Modifiers::default()
+                        } else {
+                            *modifiers
+                        }
+                    });
                     let shift_only_text = paired_text.is_some()
                         && mods.shift
                         && !mods.ctrl
@@ -3174,7 +3180,7 @@ impl TerminalView {
                     if let Some(key) = map_key(*key) {
                         bytes.extend_from_slice(&encode_key(KeyInput::new(key, mods, None), modes));
                     } else if let Some(ch) = printable_char(*key)
-                        && ((report_all_keys && paired_text.is_some())
+                        && ((report_all_keys && paired_text.is_some() && !alt_gr_text)
                             || (mods.ctrl && (!mods.alt || !has_text))
                             || (modes.kitty_keyboard & KITTY_DISAMBIGUATE != 0
                                 && (mods.shift || mods.ctrl || mods.alt)
@@ -6654,6 +6660,26 @@ mod tests {
             ]),
             Some(b"@".to_vec())
         );
+    }
+
+    #[test]
+    fn kitty_report_all_preserves_altgr_composed_text() {
+        let view = TerminalView::default();
+        let altgr = Modifiers {
+            alt: true,
+            ..ctrl_mods()
+        };
+        let actual = view.encode_input(
+            &[key_event(EguiKey::Q, altgr), Event::Text("@".to_string())],
+            altgr,
+            TermModes {
+                kitty_keyboard: 8,
+                ..TermModes::default()
+            },
+            true,
+        );
+
+        assert_eq!(actual, Some(b"\x1b[64;1u".to_vec()));
     }
 
     #[test]
