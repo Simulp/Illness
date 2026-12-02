@@ -2850,7 +2850,7 @@ impl IllnessApp {
     /// field on a tab with no live shell keeps the keyboard.
     fn paste_refusal(&mut self) -> Option<&'static str> {
         match paste_gate(
-            !matches!(self.overlays.kind, OverlayKind::None),
+            terminal_overlay_blocks_input(self.overlays.kind),
             self.ctx.text_edit_focused(),
             self.has_live_session(),
         ) {
@@ -3733,11 +3733,16 @@ impl IllnessApp {
         // grid, which focuses itself on click — so it would disable every
         // shortcut for the rest of the session. See `shortcuts_allowed`.
         let text_edit_focused = ctx.text_edit_focused();
+        // Search is a floating, non-modal bar. It owns the keyboard while its
+        // TextEdit is focused; after a grid click, terminal input and shortcuts
+        // are available even though the bar remains visible.
+        let keyboard_overlay_open = overlay_blocks_shortcuts(self.overlays.kind, text_edit_focused);
+        let terminal_overlay_blocked = terminal_overlay_blocks_input(self.overlays.kind);
         route_clipboard_to_text_fields(&ctx);
         // Ctrl+, is the escape path from the Settings tab as well as its
         // entry shortcut. Consume it before the usual text-field gate so the
         // Settings editor cannot trap the user there.
-        let settings_shortcut = if overlay_open {
+        let settings_shortcut = if keyboard_overlay_open {
             None
         } else {
             ctx.input_mut(|input| {
@@ -3757,7 +3762,7 @@ impl IllnessApp {
             self.update_window_title(&ctx);
         }
         let settings_active = matches!(self.tabs.get(self.active), Some(TabEntry::Settings));
-        if shortcuts_gate(&ctx, overlay_open, settings_active) {
+        if shortcuts_gate(&ctx, keyboard_overlay_open, settings_active) {
             shortcut_used |= self.handle_shortcuts(&ctx, ime_chords_blocked);
             self.handle_zoom_wheel(&ctx);
         }
@@ -3774,7 +3779,7 @@ impl IllnessApp {
         if let Some(TabEntry::Terminal(tab)) = self.tabs.get_mut(self.active)
             && let Some(session) = &tab.session
             && terminal_input_allowed(
-                overlay_open,
+                terminal_overlay_blocked,
                 shortcut_used,
                 session.is_exited(),
                 text_edit_focused,
@@ -3900,7 +3905,7 @@ impl IllnessApp {
                             )
                             .map(|action| (tab.id, action));
                         }
-                        if !overlay_open && !shortcut_used {
+                        if !keyboard_overlay_open && !shortcut_used {
                             buffer_pending_input(ui, &mut tab.pending_input);
                         }
                         let wait_until = if elapsed < SPAWN_STARTING_CARD_DELAY {
@@ -6028,6 +6033,20 @@ fn active_after_move(active: usize, from: usize, to: usize) -> usize {
 /// entry. The two gates are intentionally separate; do not merge them.
 fn shortcuts_allowed(overlay_open: bool, settings_active: bool, text_edit_focused: bool) -> bool {
     !overlay_open && !settings_active && !text_edit_focused
+}
+
+/// Search is non-modal once its query field loses focus. Other overlays keep
+/// owning terminal input until they close.
+fn terminal_overlay_blocks_input(kind: OverlayKind) -> bool {
+    !matches!(kind, OverlayKind::None | OverlayKind::Search)
+}
+
+fn overlay_blocks_shortcuts(kind: OverlayKind, text_edit_focused: bool) -> bool {
+    match kind {
+        OverlayKind::Search => text_edit_focused,
+        OverlayKind::None => false,
+        _ => true,
+    }
 }
 
 /// Toast copy for a paste that an open overlay owns.
@@ -8881,6 +8900,33 @@ mod tests {
             "a real text edit owns the keyboard"
         );
         assert!(!terminal_input_allowed(true, true, true, true));
+    }
+
+    #[test]
+    fn blurred_search_releases_keyboard_to_the_terminal() {
+        assert!(
+            !overlay_blocks_shortcuts(OverlayKind::Search, false),
+            "a search bar left visible after a grid click must not trap shortcuts"
+        );
+        assert!(
+            overlay_blocks_shortcuts(OverlayKind::Search, true),
+            "the query field still owns keys while focused"
+        );
+        assert!(!terminal_overlay_blocks_input(OverlayKind::Search));
+        assert!(terminal_overlay_blocks_input(OverlayKind::Palette));
+
+        assert!(terminal_input_allowed(
+            terminal_overlay_blocks_input(OverlayKind::Search),
+            false,
+            false,
+            false,
+        ));
+        assert!(!terminal_input_allowed(
+            terminal_overlay_blocks_input(OverlayKind::Search),
+            false,
+            false,
+            true,
+        ));
     }
 
     /// Regression: the grid takes egui focus when clicked, and both gates once

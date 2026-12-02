@@ -1916,7 +1916,11 @@ impl TerminalView {
 
         let mut actions = Vec::new();
 
-        if (response.clicked() || response.drag_started()) && !ui.ctx().text_edit_focused() {
+        // A click on the terminal is an explicit keyboard handoff, including
+        // from the non-modal search field. Modal overlays still gate PTY input
+        // at the app boundary; the grid should not leave a prior text field
+        // owning focus after the pointer lands here.
+        if response.clicked() || response.drag_started() {
             response.request_focus();
         }
 

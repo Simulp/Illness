@@ -199,7 +199,7 @@ pub fn show(
     actions = match state.kind {
         OverlayKind::None => Vec::new(),
         OverlayKind::Palette => show_palette(ctx, state, tokens, config, profiles, tabs),
-        OverlayKind::Search => show_search(ctx, state, tokens),
+        OverlayKind::Search => show_search(ctx, state, tokens, just_opened),
         OverlayKind::ConfirmClose | OverlayKind::ConfirmCloseTab(_) => {
             show_confirm_close(ctx, state, tokens, terminal_tabs, just_opened)
         }
@@ -1084,7 +1084,12 @@ fn menu_row(
     response
 }
 
-fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<Action> {
+fn show_search(
+    ctx: &Context,
+    state: &mut OverlayState,
+    tokens: &Tokens,
+    just_opened: bool,
+) -> Vec<Action> {
     let screen = ctx.content_rect();
     let (entry, slide) = entry_progress(ctx, state);
     let width = SEARCH_WIDTH.min((screen.width() - 24.0).max(280.0));
@@ -1095,24 +1100,7 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
     );
     let mut actions = Vec::new();
 
-    // Alt+C toggles case sensitivity
-    let alt_c = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::C));
-    if alt_c {
-        state.case_sensitive = !state.case_sensitive;
-        if !state.search.is_empty() {
-            actions.push(Action::Search(search_request(state, true)));
-        }
-    }
-
-    // Alt+R toggles regular-expression matching without changing the query.
-    let alt_r = ctx.input_mut(|input| input.consume_key(Modifiers::ALT, Key::R));
-    if alt_r {
-        state.regex = !state.regex;
-        if !state.search.is_empty() {
-            actions.push(Action::Search(search_request(state, true)));
-        }
-    }
-
+    let mut search_focused = false;
     let area_rect = Rect::from_min_size(position, Vec2::new(width, height)).expand(6.0);
     Area::new(Id::unique("illness_search"))
         .order(Order::Foreground)
@@ -1225,13 +1213,43 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
                 .frame(Frame::NONE)
                 .return_key(None)
                 .show(&mut edit_ui);
-            output.response.request_focus();
+            // Focus the field when search opens. Reasserting focus every frame
+            // makes the search bar impossible to leave after clicking the grid.
+            if just_opened {
+                output.response.request_focus();
+            }
+
+            search_focused = output.response.has_focus();
 
             if output.response.changed() {
                 if state.search.is_empty() {
                     state.search_index = None;
                 }
                 actions.push(Action::Search(search_request(state, true)));
+            }
+
+            // Search-only shortcuts belong to the field. Once the user clicks
+            // the terminal, these same keys must be available to the shell.
+            if search_focused {
+                let alt_c = ui
+                    .ctx()
+                    .input_mut(|input| input.consume_key(Modifiers::ALT, Key::C));
+                if alt_c {
+                    state.case_sensitive = !state.case_sensitive;
+                    if !state.search.is_empty() {
+                        actions.push(Action::Search(search_request(state, true)));
+                    }
+                }
+
+                let alt_r = ui
+                    .ctx()
+                    .input_mut(|input| input.consume_key(Modifiers::ALT, Key::R));
+                if alt_r {
+                    state.regex = !state.regex;
+                    if !state.search.is_empty() {
+                        actions.push(Action::Search(search_request(state, true)));
+                    }
+                }
             }
 
             // Animate focus accent on input border & search icon
@@ -1421,7 +1439,7 @@ fn show_search(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) -> Vec<
             }
         });
 
-    if matches!(state.kind, OverlayKind::Search) {
+    if search_focused {
         let shifted = ctx.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::Enter));
         let plain =
             !shifted && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
@@ -4382,6 +4400,89 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_terminal_releases_search_field_focus() {
+        fn frame(
+            ctx: &Context,
+            input: egui::RawInput,
+            state: &mut OverlayState,
+            config: &mut Config,
+            tokens: &Tokens,
+        ) {
+            ctx.run_ui(input, |ui| {
+                let grid = ui.allocate_response(ui.available_size(), Sense::click());
+                if grid.clicked() {
+                    grid.request_focus();
+                }
+                let _ = show(ctx, state, tokens, config, &[], &[], 0);
+            })
+            .drop_without_applying_deltas();
+        }
+
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let mut config = Config::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::Search,
+            search: "needle".to_owned(),
+            ..Default::default()
+        };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
+            time: Some(0.0),
+            ..Default::default()
+        };
+        frame(&ctx, input, &mut state, &mut config, &tokens);
+        assert!(ctx.text_edit_focused(), "search owns keys when it opens");
+
+        let terminal_point = Pos2::new(100.0, 300.0);
+        frame(
+            &ctx,
+            pointer_frame(terminal_point, true),
+            &mut state,
+            &mut config,
+            &tokens,
+        );
+        frame(
+            &ctx,
+            pointer_frame(terminal_point, false),
+            &mut state,
+            &mut config,
+            &tokens,
+        );
+        frame(
+            &ctx,
+            egui::RawInput {
+                time: Some(0.3),
+                ..Default::default()
+            },
+            &mut state,
+            &mut config,
+            &tokens,
+        );
+
+        assert!(
+            !ctx.text_edit_focused(),
+            "the terminal click releases search"
+        );
+        let original_query = state.search.clone();
+        frame(
+            &ctx,
+            egui::RawInput {
+                time: Some(0.4),
+                events: vec![egui::Event::Text("x".to_owned())],
+                ..Default::default()
+            },
+            &mut state,
+            &mut config,
+            &tokens,
+        );
+        assert_eq!(
+            state.search, original_query,
+            "typing does not refill search"
+        );
+    }
+
+    #[test]
     fn settings_back_button_requests_return_to_terminal() {
         fn frame(
             ctx: &Context,
@@ -5466,7 +5567,7 @@ mod tests {
             ..OverlayState::default()
         };
         ctx.run_ui(egui::RawInput::default(), |_| {
-            show_search(&ctx, &mut state, &tokens);
+            show_search(&ctx, &mut state, &tokens, false);
         })
         .drop_without_applying_deltas();
 
@@ -5481,17 +5582,17 @@ mod tests {
                 ..Default::default()
             },
             |_| {
-                show_search(&ctx, &mut state, &tokens);
+                show_search(&ctx, &mut state, &tokens, false);
             },
         )
         .drop_without_applying_deltas();
         ctx.run_ui(pointer_frame(center, true), |_| {
-            show_search(&ctx, &mut state, &tokens);
+            show_search(&ctx, &mut state, &tokens, false);
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
         ctx.run_ui(pointer_frame(center, false), |_| {
-            actions = show_search(&ctx, &mut state, &tokens);
+            actions = show_search(&ctx, &mut state, &tokens, false);
         })
         .drop_without_applying_deltas();
 
@@ -5517,7 +5618,7 @@ mod tests {
             ..OverlayState::default()
         };
         ctx.run_ui(egui::RawInput::default(), |_| {
-            show_search(&ctx, &mut state, &tokens);
+            show_search(&ctx, &mut state, &tokens, false);
         })
         .drop_without_applying_deltas();
 
@@ -5532,17 +5633,17 @@ mod tests {
                 ..Default::default()
             },
             |_| {
-                show_search(&ctx, &mut state, &tokens);
+                show_search(&ctx, &mut state, &tokens, false);
             },
         )
         .drop_without_applying_deltas();
         ctx.run_ui(pointer_frame(center, true), |_| {
-            show_search(&ctx, &mut state, &tokens);
+            show_search(&ctx, &mut state, &tokens, false);
         })
         .drop_without_applying_deltas();
         let mut actions = Vec::new();
         ctx.run_ui(pointer_frame(center, false), |_| {
-            actions = show_search(&ctx, &mut state, &tokens);
+            actions = show_search(&ctx, &mut state, &tokens, false);
         })
         .drop_without_applying_deltas();
 
