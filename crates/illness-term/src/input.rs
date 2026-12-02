@@ -4,6 +4,8 @@ const ESC: u8 = 0x1b;
 
 /// Kitty keyboard protocol flag 1: disambiguate escape codes.
 const KITTY_DISAMBIGUATE: u8 = 1;
+/// Kitty keyboard protocol flag 4: report alternate (shifted) key codes.
+const KITTY_REPORT_ALTERNATE_KEYS: u8 = 4;
 /// Kitty keyboard protocol flag 8: report all keys as CSI-u escape codes.
 const KITTY_REPORT_ALL_KEYS: u8 = 8;
 
@@ -66,7 +68,8 @@ impl Key {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyInput {
     pub key: Key,
-    /// Text committed for this press, if any. Used verbatim without Ctrl/Alt.
+    /// Text committed for this press, if any. Used verbatim without Ctrl/Alt
+    /// and as the shifted alternate key code when requested.
     pub text: Option<String>,
     pub mods: Mods,
     /// Reserved for the kitty keyboard protocol; legacy encoding ignores it.
@@ -132,9 +135,9 @@ pub enum MouseButton {
 /// Enter/Tab/Escape/Backspace as CSI-u; navigation and most function keys keep
 /// their terminal sequences.
 ///
-/// Flag 4 (report event types) remains unimplemented: we only encode presses,
-/// and an omitted event-type suffix already means "press". Report-alternate-keys
-/// (2) and report-associated-text (16) are also ignored.
+/// Flag 2 (report event types) remains unimplemented: we only encode presses,
+/// and an omitted event-type suffix already means "press". Alternate shifted
+/// key codes (4) are included when requested. Associated text (16) is ignored.
 pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
     let KeyInput {
         key,
@@ -144,6 +147,7 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
     } = input;
     let kitty = modes.kitty_keyboard & KITTY_DISAMBIGUATE != 0;
     let kitty_all = modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0;
+    let kitty_alternates = modes.kitty_keyboard & KITTY_REPORT_ALTERNATE_KEYS != 0;
     let modified = mods.shift || mods.ctrl || mods.alt;
 
     // Kitty's functional-key code for F3 is 13, terminated by `~`. This
@@ -155,8 +159,17 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
 
     if kitty_all {
         match key {
-            Key::Char(c) => return csi_u_always(kitty_char_codepoint(c, mods), mods),
-            Key::Space => return csi_u_always(' ' as u32, mods),
+            Key::Char(c) => {
+                return csi_u_with_alternate(
+                    kitty_char_codepoint(c, mods),
+                    kitty_alternate_keycode(c, text.as_deref(), mods, kitty_alternates),
+                    mods,
+                    true,
+                );
+            }
+            Key::Space => {
+                return csi_u_with_alternate(' ' as u32, None, mods, true);
+            }
             Key::Enter => return csi_u_always(13, mods),
             Key::Tab => return csi_u_always(9, mods),
             Key::Backspace => return csi_u_always(127, mods),
@@ -209,8 +222,8 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
         Key::F10 => tilde(21, mods),
         Key::F11 => tilde(23, mods),
         Key::F12 => tilde(24, mods),
-        Key::Space => encode_char(' ', text.as_deref(), mods, kitty),
-        Key::Char(c) => encode_char(c, text.as_deref(), mods, kitty),
+        Key::Space => encode_char(' ', text.as_deref(), mods, modes.kitty_keyboard),
+        Key::Char(c) => encode_char(c, text.as_deref(), mods, modes.kitty_keyboard),
     }
 }
 
@@ -301,9 +314,20 @@ fn single(byte: u8, alt: bool) -> Vec<u8> {
     if alt { vec![ESC, byte] } else { vec![byte] }
 }
 
-fn encode_char(c: char, text: Option<&str>, mods: Mods, kitty: bool) -> Vec<u8> {
+fn encode_char(c: char, text: Option<&str>, mods: Mods, kitty_flags: u8) -> Vec<u8> {
+    let kitty = kitty_flags & KITTY_DISAMBIGUATE != 0;
     if kitty && (mods.shift || mods.ctrl || mods.alt) {
-        return csi_u(kitty_char_codepoint(c, mods), mods);
+        return csi_u_with_alternate(
+            kitty_char_codepoint(c, mods),
+            kitty_alternate_keycode(
+                c,
+                text,
+                mods,
+                kitty_flags & KITTY_REPORT_ALTERNATE_KEYS != 0,
+            ),
+            mods,
+            false,
+        );
     }
 
     if mods.ctrl
@@ -363,6 +387,24 @@ fn csi_u(codepoint: u32, mods: Mods) -> Vec<u8> {
     }
 }
 
+fn csi_u_with_alternate(
+    codepoint: u32,
+    alternate: Option<u32>,
+    mods: Mods,
+    always_report_modifiers: bool,
+) -> Vec<u8> {
+    let mut params = codepoint.to_string();
+    if let Some(alternate) = alternate {
+        params.push(':');
+        params.push_str(&alternate.to_string());
+    }
+    if let Some(modifier) = modifier_param(mods).or_else(|| always_report_modifiers.then_some(1)) {
+        params.push(';');
+        params.push_str(&modifier.to_string());
+    }
+    format!("\x1b[{params}u").into_bytes()
+}
+
 /// CSI-u report that always includes the modifier parameter, defaulting to 1.
 fn csi_u_always(codepoint: u32, mods: Mods) -> Vec<u8> {
     let param = modifier_param(mods).unwrap_or(1);
@@ -376,6 +418,23 @@ fn kitty_char_codepoint(c: char, mods: Mods) -> u32 {
     } else {
         c as u32
     }
+}
+
+fn kitty_alternate_keycode(
+    c: char,
+    text: Option<&str>,
+    mods: Mods,
+    report_alternate_keys: bool,
+) -> Option<u32> {
+    if !report_alternate_keys || !mods.shift {
+        return None;
+    }
+
+    let unshifted = unshift(c);
+    let shifted = text
+        .and_then(|text| text.chars().next())
+        .unwrap_or_else(|| shift(unshifted));
+    (shifted != unshifted).then_some(shifted as u32)
 }
 
 /// Map a shifted US-layout character back to its unshifted key. The kitty
@@ -404,6 +463,34 @@ fn unshift(c: char) -> char {
         '>' => '.',
         '?' => '/',
         '~' => '`',
+        c => c,
+    }
+}
+
+fn shift(c: char) -> char {
+    match c {
+        'a'..='z' => c.to_ascii_uppercase(),
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
         c => c,
     }
 }
@@ -640,6 +727,44 @@ mod tests {
         assert_eq!(
             encode_key(key(Key::Char('A'), SHIFT), kitty_all()),
             b"\x1b[97;2u"
+        );
+    }
+
+    #[test]
+    fn kitty_alternate_key_reporting_includes_the_shifted_codepoint() {
+        let kitty_alternate = KeyModes {
+            kitty_keyboard: KITTY_DISAMBIGUATE | KITTY_REPORT_ALTERNATE_KEYS,
+            ..KeyModes::default()
+        };
+        assert_eq!(
+            encode_key(key(Key::Char(';'), SHIFT), kitty_alternate),
+            b"\x1b[59:58;2u"
+        );
+        assert_eq!(
+            encode_key(key(Key::Char('\''), SHIFT), kitty_alternate),
+            b"\x1b[39:34;2u"
+        );
+        assert_eq!(
+            encode_key(typed(Key::Char(';'), ":", SHIFT), kitty_alternate),
+            b"\x1b[59:58;2u",
+            "the committed text is the best source for the shifted alternate"
+        );
+        assert_eq!(
+            encode_key(key(Key::Char(';'), SHIFT), kitty()),
+            b"\x1b[59;2u",
+            "flag 1 keeps only the unshifted primary key and modifiers"
+        );
+    }
+
+    #[test]
+    fn kitty_report_all_can_include_shifted_alternate_keys() {
+        let modes = KeyModes {
+            kitty_keyboard: KITTY_REPORT_ALL_KEYS | KITTY_REPORT_ALTERNATE_KEYS,
+            ..KeyModes::default()
+        };
+        assert_eq!(
+            encode_key(typed(Key::Char(';'), ":", SHIFT), modes),
+            b"\x1b[59:58;2u"
         );
     }
 

@@ -3138,26 +3138,15 @@ impl TerminalView {
         modes: TermModes,
         shift_enter_newline: bool,
     ) -> Option<Vec<u8>> {
-        let mut has_text = false;
-        let mut has_text_event = false;
-        for event in events {
-            match event {
-                Event::Text(_) => {
-                    has_text = true;
-                    has_text_event = true;
-                }
-                Event::Ime(ImeEvent::Commit(_)) => has_text = true,
-                _ => {}
-            }
-            if has_text && has_text_event {
-                break;
-            }
-        }
         let modes = encoder_modes(modes, shift_enter_newline);
+        let has_text = events
+            .iter()
+            .any(|event| matches!(event, Event::Text(_) | Event::Ime(ImeEvent::Commit(_))));
         let mut bytes = Vec::new();
         let mut encoded_text_keys = 0_usize;
+        let mut paired_text_modifiers = None;
 
-        for event in events {
+        for (event_index, event) in events.iter().enumerate() {
             match event {
                 Event::Key {
                     key,
@@ -3170,12 +3159,23 @@ impl TerminalView {
                     // event of its own, so it must not consume this key's text.
                     encoded_text_keys = 0;
                     let mods = key_mods(modifiers);
+                    let paired_text = events.get(event_index + 1).and_then(|event| match event {
+                        Event::Text(text) => Some(text.as_str()),
+                        _ => None,
+                    });
+                    paired_text_modifiers = paired_text.map(|_| *modifiers);
+                    let report_all_keys = modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0;
                     let alt_gr_text = mods.ctrl && mods.alt && has_text;
-                    let shift_only_text = has_text_event && mods.shift && !mods.ctrl && !mods.alt;
+                    let shift_only_text = paired_text.is_some()
+                        && mods.shift
+                        && !mods.ctrl
+                        && !mods.alt
+                        && !report_all_keys;
                     if let Some(key) = map_key(*key) {
                         bytes.extend_from_slice(&encode_key(KeyInput::new(key, mods, None), modes));
                     } else if let Some(ch) = printable_char(*key)
-                        && ((mods.ctrl && (!mods.alt || !has_text))
+                        && ((report_all_keys && paired_text.is_some())
+                            || (mods.ctrl && (!mods.alt || !has_text))
                             || (modes.kitty_keyboard & KITTY_DISAMBIGUATE != 0
                                 && (mods.shift || mods.ctrl || mods.alt)
                                 && !alt_gr_text
@@ -3186,11 +3186,14 @@ impl TerminalView {
                         // character and encoding the physical key here would
                         // double it.
                         bytes.extend_from_slice(&encode_key(
-                            KeyInput::new(Key::Char(ch), mods, None),
+                            KeyInput::new(Key::Char(ch), mods, paired_text.map(str::to_owned)),
                             modes,
                         ));
-                        encoded_text_keys += 1;
-                    } else if !has_text
+                        if paired_text.is_some() {
+                            encoded_text_keys += 1;
+                        }
+                    } else if paired_text.is_none()
+                        && !has_text
                         && !mods.ctrl
                         && !mods.alt
                         && let Some(ch) = printable_char(*key)
@@ -3209,14 +3212,16 @@ impl TerminalView {
                 Event::Text(text) => {
                     if encoded_text_keys > 0 {
                         encoded_text_keys -= 1;
+                        paired_text_modifiers = None;
                         continue;
                     }
+                    let text_modifiers = paired_text_modifiers.take().unwrap_or(modifiers);
                     // Flag 8 must see ordinary characters as CSI-u too. A plain keypress
                     // arrives as `Key` + `Text`, and the raw text path would bypass it.
                     if modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0
-                        || (modifiers.alt && !modifiers.ctrl)
+                        || (text_modifiers.alt && !text_modifiers.ctrl)
                     {
-                        encode_text_chars(&mut bytes, text, key_mods(&modifiers), modes);
+                        encode_text_chars(&mut bytes, text, key_mods(&text_modifiers), modes);
                     } else {
                         bytes.extend_from_slice(text.as_bytes());
                     }
@@ -6717,6 +6722,132 @@ mod tests {
         );
         let expected = [b"\x1b[59;2u".as_slice(), "日".as_bytes()].concat();
         assert_eq!(actual, Some(expected));
+    }
+
+    #[test]
+    fn ime_commit_suppresses_unpaired_key_text_and_altgr_fallbacks() {
+        let view = TerminalView::default();
+        let ime_commit = Event::Ime(ImeEvent::Commit("日".to_string()));
+        let shifted_punctuation = view.encode_input(
+            &[
+                key_event(EguiKey::Semicolon, Modifiers::SHIFT),
+                ime_commit.clone(),
+            ],
+            Modifiers::SHIFT,
+            TermModes::default(),
+            true,
+        );
+        assert_eq!(shifted_punctuation, Some("日".as_bytes().to_vec()));
+
+        let altgr = Modifiers {
+            alt: true,
+            ctrl: true,
+            ..Modifiers::default()
+        };
+        let altgr_commit = view.encode_input(
+            &[key_event(EguiKey::Q, altgr), ime_commit],
+            altgr,
+            TermModes {
+                kitty_keyboard: 1,
+                ..TermModes::default()
+            },
+            true,
+        );
+        assert_eq!(altgr_commit, Some("日".as_bytes().to_vec()));
+    }
+
+    #[test]
+    fn kitty_alternate_keys_report_shifted_punctuation_without_text() {
+        let view = TerminalView::default();
+        let shifted = Modifiers::SHIFT;
+        let cases = [
+            (3, EguiKey::Semicolon, b"\x1b[59;2u".as_slice()),
+            (5, EguiKey::Semicolon, b"\x1b[59:58;2u".as_slice()),
+            (7, EguiKey::Semicolon, b"\x1b[59:58;2u".as_slice()),
+            (3, EguiKey::Quote, b"\x1b[39;2u".as_slice()),
+            (5, EguiKey::Quote, b"\x1b[39:34;2u".as_slice()),
+            (7, EguiKey::Quote, b"\x1b[39:34;2u".as_slice()),
+        ];
+
+        for (kitty_keyboard, key, expected) in cases {
+            let actual = view.encode_input(
+                &[key_event(key, shifted)],
+                Modifiers::default(),
+                TermModes {
+                    kitty_keyboard,
+                    ..TermModes::default()
+                },
+                true,
+            );
+            assert_eq!(
+                actual.as_deref(),
+                Some(expected),
+                "Kitty flags {kitty_keyboard}, {key:?} with Shift"
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_report_all_uses_the_key_modifiers_for_paired_text() {
+        let view = TerminalView::default();
+        let modes = TermModes {
+            kitty_keyboard: 11,
+            ..TermModes::default()
+        };
+        let cases = [
+            (
+                key_event(EguiKey::Semicolon, Modifiers::SHIFT),
+                Event::Text(":".to_string()),
+                Modifiers::default(),
+                b"\x1b[59;2u".as_slice(),
+            ),
+            (
+                key_event(EguiKey::Quote, Modifiers::SHIFT),
+                Event::Text("\"".to_string()),
+                Modifiers::default(),
+                b"\x1b[39;2u".as_slice(),
+            ),
+            (
+                key_event(EguiKey::Semicolon, Modifiers::default()),
+                Event::Text(";".to_string()),
+                Modifiers::SHIFT,
+                b"\x1b[59;1u".as_slice(),
+            ),
+        ];
+
+        for (key, text, frame_modifiers, expected) in cases {
+            let actual = view.encode_input(&[key, text], frame_modifiers, modes, true);
+            assert_eq!(
+                actual.as_deref(),
+                Some(expected),
+                "the paired key's modifiers must win over frame state"
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_report_all_alternate_keys_use_the_paired_shifted_text() {
+        let view = TerminalView::default();
+        let modes = TermModes {
+            kitty_keyboard: 15,
+            ..TermModes::default()
+        };
+        let cases = [
+            (EguiKey::Semicolon, ":", b"\x1b[59:58;2u".as_slice()),
+            (EguiKey::Quote, "\"", b"\x1b[39:34;2u".as_slice()),
+        ];
+        for (key, text, expected) in cases {
+            let actual = view.encode_input(
+                &[
+                    key_event(key, Modifiers::SHIFT),
+                    Event::Text(text.to_string()),
+                ],
+                Modifiers::default(),
+                modes,
+                true,
+            );
+            assert_eq!(actual.as_deref(), Some(expected));
+        }
     }
 
     #[test]
