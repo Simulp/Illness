@@ -2851,7 +2851,9 @@ impl IllnessApp {
     fn paste_refusal(&mut self) -> Option<&'static str> {
         match paste_gate(
             terminal_overlay_blocks_input(self.overlays.kind),
-            self.ctx.text_edit_focused(),
+            self.ctx.text_edit_focused()
+                || (self.overlays.kind == OverlayKind::Search
+                    && self.overlays.search_keyboard_focused),
             self.has_live_session(),
         ) {
             PasteGate::Allowed => None,
@@ -3176,7 +3178,7 @@ impl IllnessApp {
                 // non-terminal tab would show 0/0 and steal focus from its
                 // inputs.
                 if self.active_terminal().is_some() {
-                    self.overlays.kind = OverlayKind::Search;
+                    self.overlays.open_search();
                 }
             }
             Action::OpenSettings => {
@@ -3266,7 +3268,7 @@ impl IllnessApp {
             TerminalAction::Copy(text) => self.ctx.copy_text(trim_copy(&text)),
             TerminalAction::Paste => self.paste_clipboard(),
             TerminalAction::OpenLink(url) => self.open_link(&url),
-            TerminalAction::RequestSearch => self.overlays.kind = OverlayKind::Search,
+            TerminalAction::RequestSearch => self.overlays.open_search(),
             TerminalAction::Bell => self.flash_bell(),
         }
     }
@@ -3524,7 +3526,7 @@ impl IllnessApp {
             }
             Shortcut::Search => {
                 self.chrome.dropdown_open = false;
-                self.overlays.kind = OverlayKind::Search;
+                self.overlays.open_search();
             }
             Shortcut::Settings => self.toggle_settings(),
             Shortcut::ZoomIn => self.set_font_size(self.config.font_size + 1.0),
@@ -3736,8 +3738,15 @@ impl IllnessApp {
         // Search is a floating, non-modal bar. It owns the keyboard while its
         // TextEdit is focused; after a grid click, terminal input and shortcuts
         // are available even though the bar remains visible.
-        let keyboard_overlay_open = overlay_blocks_shortcuts(self.overlays.kind, text_edit_focused);
+        let search_keyboard_focused = self.overlays.search_keyboard_focused;
+        let keyboard_overlay_open = overlay_blocks_shortcuts(
+            self.overlays.kind,
+            text_edit_focused,
+            search_keyboard_focused,
+        );
         let terminal_overlay_blocked = terminal_overlay_blocks_input(self.overlays.kind);
+        let terminal_text_edit_focused = text_edit_focused
+            || (self.overlays.kind == OverlayKind::Search && search_keyboard_focused);
         route_clipboard_to_text_fields(&ctx);
         // Ctrl+, is the escape path from the Settings tab as well as its
         // entry shortcut. Consume it before the usual text-field gate so the
@@ -3782,7 +3791,7 @@ impl IllnessApp {
                 terminal_overlay_blocked,
                 shortcut_used,
                 session.is_exited(),
-                text_edit_focused,
+                terminal_text_edit_focused,
             )
         {
             // Idle frames (no key/text/IME/paste event) must not clone the
@@ -6041,9 +6050,13 @@ fn terminal_overlay_blocks_input(kind: OverlayKind) -> bool {
     !matches!(kind, OverlayKind::None | OverlayKind::Search)
 }
 
-fn overlay_blocks_shortcuts(kind: OverlayKind, text_edit_focused: bool) -> bool {
+fn overlay_blocks_shortcuts(
+    kind: OverlayKind,
+    text_edit_focused: bool,
+    search_keyboard_focused: bool,
+) -> bool {
     match kind {
-        OverlayKind::Search => text_edit_focused,
+        OverlayKind::Search => text_edit_focused || search_keyboard_focused,
         OverlayKind::None => false,
         _ => true,
     }
@@ -8905,21 +8918,28 @@ mod tests {
     #[test]
     fn blurred_search_releases_keyboard_to_the_terminal() {
         assert!(
-            !overlay_blocks_shortcuts(OverlayKind::Search, false),
+            !overlay_blocks_shortcuts(OverlayKind::Search, false, false),
             "a search bar left visible after a grid click must not trap shortcuts"
         );
         assert!(
-            overlay_blocks_shortcuts(OverlayKind::Search, true),
+            overlay_blocks_shortcuts(OverlayKind::Search, true, false),
             "the query field still owns keys while focused"
         );
         assert!(!terminal_overlay_blocks_input(OverlayKind::Search));
         assert!(terminal_overlay_blocks_input(OverlayKind::Palette));
+        assert!(overlay_blocks_shortcuts(OverlayKind::Search, false, true));
 
         assert!(terminal_input_allowed(
             terminal_overlay_blocks_input(OverlayKind::Search),
             false,
             false,
             false,
+        ));
+        assert!(!terminal_input_allowed(
+            terminal_overlay_blocks_input(OverlayKind::Search),
+            false,
+            false,
+            overlay_blocks_shortcuts(OverlayKind::Search, false, true),
         ));
         assert!(!terminal_input_allowed(
             terminal_overlay_blocks_input(OverlayKind::Search),

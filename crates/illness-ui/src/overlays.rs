@@ -60,6 +60,10 @@ pub struct OverlayState {
     pub search: String,
     pub case_sensitive: bool,
     pub regex: bool,
+    /// Whether a keyboard-focusable control in the search bar owns focus.
+    pub search_keyboard_focused: bool,
+    /// Requests focus on the query field on the next search-overlay pass.
+    pub search_focus_requested: bool,
     /// `(current, total)` placeholder for the search bar's match count.
     pub search_index: Option<(usize, usize)>,
     pub toast: Option<String>,
@@ -87,6 +91,8 @@ impl Default for OverlayState {
             search: String::new(),
             case_sensitive: false,
             regex: false,
+            search_keyboard_focused: false,
+            search_focus_requested: false,
             search_index: None,
             toast: None,
             toast_deadline: None,
@@ -104,7 +110,16 @@ impl OverlayState {
         self.kind = OverlayKind::None;
         self.query.clear();
         self.selected = 0;
+        self.search_keyboard_focused = false;
+        self.search_focus_requested = false;
         self.palette_generation = self.palette_generation.wrapping_add(1);
+    }
+
+    /// Open or refocus the search bar, including when it is already visible.
+    pub fn open_search(&mut self) {
+        self.kind = OverlayKind::Search;
+        self.search_focus_requested = true;
+        self.search_keyboard_focused = false;
     }
 
     /// Show `message` and restart its lifetime. Replacing a toast must clear the
@@ -199,7 +214,11 @@ pub fn show(
     actions = match state.kind {
         OverlayKind::None => Vec::new(),
         OverlayKind::Palette => show_palette(ctx, state, tokens, config, profiles, tabs),
-        OverlayKind::Search => show_search(ctx, state, tokens, just_opened),
+        OverlayKind::Search => {
+            let request_focus = just_opened || state.search_focus_requested;
+            state.search_focus_requested = false;
+            show_search(ctx, state, tokens, request_focus)
+        }
         OverlayKind::ConfirmClose | OverlayKind::ConfirmCloseTab(_) => {
             show_confirm_close(ctx, state, tokens, terminal_tabs, just_opened)
         }
@@ -1088,7 +1107,7 @@ fn show_search(
     ctx: &Context,
     state: &mut OverlayState,
     tokens: &Tokens,
-    just_opened: bool,
+    request_focus: bool,
 ) -> Vec<Action> {
     let screen = ctx.content_rect();
     let (entry, slide) = entry_progress(ctx, state);
@@ -1101,6 +1120,7 @@ fn show_search(
     let mut actions = Vec::new();
 
     let mut search_focused = false;
+    let mut search_surface_focused = false;
     let area_rect = Rect::from_min_size(position, Vec2::new(width, height)).expand(6.0);
     Area::new(Id::unique("illness_search"))
         .order(Order::Foreground)
@@ -1215,11 +1235,13 @@ fn show_search(
                 .show(&mut edit_ui);
             // Focus the field when search opens. Reasserting focus every frame
             // makes the search bar impossible to leave after clicking the grid.
-            if just_opened {
+            if request_focus {
                 output.response.request_focus();
+                search_surface_focused = true;
             }
 
             search_focused = output.response.has_focus();
+            search_surface_focused |= search_focused;
 
             if output.response.changed() {
                 if state.search.is_empty() {
@@ -1307,6 +1329,7 @@ fn show_search(
                     design::mix(tokens.text_dim, tokens.text, clear_hover),
                 );
                 let clear_resp = clear_resp.on_hover_text("Clear");
+                search_surface_focused |= clear_resp.has_focus();
                 clear_resp.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Clear search")
                 });
@@ -1328,6 +1351,7 @@ fn show_search(
                 "Match Case (Alt+C)",
                 Vec2::new(30.0, 30.0),
             );
+            search_surface_focused |= case_resp.has_focus();
             if case_resp.clicked() {
                 state.case_sensitive = !state.case_sensitive;
                 if !state.search.is_empty() {
@@ -1345,6 +1369,7 @@ fn show_search(
                 "Regular Expression (Alt+R)",
                 Vec2::new(36.0, 30.0),
             );
+            search_surface_focused |= regex_resp.has_focus();
             if regex_resp.clicked() {
                 state.regex = !state.regex;
                 if !state.search.is_empty() {
@@ -1394,30 +1419,30 @@ fn show_search(
             search_divider(ui, tokens);
 
             // 6. Previous Match Button
-            if search_icon_button(
+            let previous = search_icon_button(
                 ui,
                 tokens,
                 Icon::ArrowUp,
                 Vec2::splat(28.0),
                 "Previous Match (Shift+Enter)",
                 false,
-            )
-            .clicked()
-            {
+            );
+            search_surface_focused |= previous.has_focus();
+            if previous.clicked() {
                 actions.push(Action::Search(search_request(state, false)));
             }
 
             // 7. Next Match Button
-            if search_icon_button(
+            let next = search_icon_button(
                 ui,
                 tokens,
                 Icon::ArrowDown,
                 Vec2::splat(28.0),
                 "Next Match (Enter)",
                 false,
-            )
-            .clicked()
-            {
+            );
+            search_surface_focused |= next.has_focus();
+            if next.clicked() {
                 actions.push(Action::Search(search_request(state, true)));
             }
 
@@ -1425,19 +1450,22 @@ fn show_search(
             search_divider(ui, tokens);
 
             // 9. Close Button
-            if search_icon_button(
+            let close = search_icon_button(
                 ui,
                 tokens,
                 Icon::Close,
                 Vec2::splat(28.0),
                 "Close (Esc)",
                 true,
-            )
-            .clicked()
-            {
+            );
+            search_surface_focused |= close.has_focus();
+            if close.clicked() {
                 state.close();
             }
         });
+
+    state.search_keyboard_focused =
+        matches!(state.kind, OverlayKind::Search) && search_surface_focused;
 
     if search_focused {
         let shifted = ctx.input_mut(|input| input.consume_key(Modifiers::SHIFT, Key::Enter));
@@ -4433,6 +4461,7 @@ mod tests {
         };
         frame(&ctx, input, &mut state, &mut config, &tokens);
         assert!(ctx.text_edit_focused(), "search owns keys when it opens");
+        assert!(state.search_keyboard_focused);
 
         let terminal_point = Pos2::new(100.0, 300.0);
         frame(
@@ -4464,6 +4493,7 @@ mod tests {
             !ctx.text_edit_focused(),
             "the terminal click releases search"
         );
+        assert!(!state.search_keyboard_focused);
         let original_query = state.search.clone();
         frame(
             &ctx,
@@ -4479,6 +4509,51 @@ mod tests {
         assert_eq!(
             state.search, original_query,
             "typing does not refill search"
+        );
+
+        state.open_search();
+        frame(
+            &ctx,
+            egui::RawInput {
+                time: Some(0.5),
+                ..Default::default()
+            },
+            &mut state,
+            &mut config,
+            &tokens,
+        );
+        assert!(
+            ctx.text_edit_focused(),
+            "the search shortcut can refocus the bar"
+        );
+        assert!(state.search_keyboard_focused);
+    }
+
+    #[test]
+    fn focused_search_controls_keep_keyboard_ownership() {
+        let ctx = Context::default();
+        let tokens = Tokens::default();
+        let mut config = Config::default();
+        let mut state = OverlayState {
+            kind: OverlayKind::Search,
+            search: "needle".to_owned(),
+            ..Default::default()
+        };
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            let _ = show(&ctx, &mut state, &tokens, &mut config, &[], &[], 0);
+        })
+        .drop_without_applying_deltas();
+
+        ctx.memory_mut(|memory| memory.request_focus(Id::unique("illness_search_case")));
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            let _ = show(&ctx, &mut state, &tokens, &mut config, &[], &[], 0);
+        })
+        .drop_without_applying_deltas();
+
+        assert!(!ctx.text_edit_focused(), "the toggle is not a text field");
+        assert!(
+            state.search_keyboard_focused,
+            "a focused search toggle still owns the keyboard"
         );
     }
 
