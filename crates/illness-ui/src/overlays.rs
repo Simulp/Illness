@@ -696,11 +696,18 @@ fn show_palette(
             ui.scope_builder(egui::UiBuilder::new().max_rect(palette_rect), |ui| {
                 ui.set_width(width);
                 ui.set_opacity(entry);
-                ui.painter().rect_filled(palette_rect, 14.0, tokens.bg_elev);
+                ui.painter().add(egui::Shape::Rect(
+                    ui.style()
+                        .visuals
+                        .window_shadow
+                        .as_shape(palette_rect, tokens.radius_lg),
+                ));
+                ui.painter()
+                    .rect_filled(palette_rect, tokens.radius_lg, tokens.bg_elev);
                 ui.painter().rect_stroke(
                     palette_rect,
-                    14.0,
-                    Stroke::new(1.0, tokens.border),
+                    tokens.radius_lg,
+                    Stroke::new(1.0, tokens.card_border),
                     StrokeKind::Inside,
                 );
                 let mut content = ui.new_child(
@@ -722,11 +729,11 @@ fn show_palette(
                         Sense::hover(),
                     );
                     ui.painter()
-                        .rect_filled(search_bar_rect, tokens.radius_md, tokens.bg_sunken);
+                        .rect_filled(search_bar_rect, tokens.radius_md, tokens.control_bg);
                     ui.painter().rect_stroke(
                         search_bar_rect,
                         tokens.radius_md,
-                        Stroke::new(1.0, tokens.border),
+                        Stroke::new(1.0, tokens.control_border),
                         StrokeKind::Inside,
                     );
 
@@ -1206,7 +1213,7 @@ fn show_search(
             let (input_box_rect, _) =
                 ui.allocate_exact_size(Vec2::new(input_w, 32.0), Sense::hover());
             ui.painter()
-                .rect_filled(input_box_rect, tokens.radius_sm, tokens.bg_sunken);
+                .rect_filled(input_box_rect, tokens.radius_sm, tokens.control_bg);
 
             let clear_width = if !state.search.is_empty() { 26.0 } else { 8.0 };
             // Give TextEdit the full vertical bounds so its line height is never clipped
@@ -1386,8 +1393,13 @@ fn show_search(
                         design::fade(tokens.danger, 0.12),
                         design::fade(tokens.danger, 0.35),
                     ),
-                    Some(_) => (false, tokens.text, tokens.bg_sunken, tokens.border),
-                    None => (true, tokens.text_dim, tokens.bg_sunken, tokens.border),
+                    Some(_) => (false, tokens.text, tokens.control_bg, tokens.control_border),
+                    None => (
+                        true,
+                        tokens.text_dim,
+                        tokens.control_bg,
+                        tokens.control_border,
+                    ),
                 };
 
                 let (badge_rect, badge_resp) =
@@ -1504,13 +1516,13 @@ fn search_toggle_button(
     } else if hover_t > 0.0 {
         design::fade(tokens.hover, hover_t)
     } else {
-        tokens.bg_sunken
+        tokens.control_bg
     };
 
     let stroke_color = if active_t > 0.0 {
-        design::mix(tokens.border, tokens.accent, active_t)
+        design::mix(tokens.control_border, tokens.accent, active_t)
     } else {
-        tokens.border
+        tokens.control_border
     };
 
     ui.painter().rect_filled(rect, tokens.radius_sm, bg);
@@ -2443,6 +2455,7 @@ fn keybindings_section(
                         .frame(edit_frame(tokens).inner_margin(Margin::symmetric(8, 5))),
                 )
                 .accessible_name(format!("{} shortcut", action.label()));
+            paint_focus_ring(ui, tokens, response.rect, tokens.radius_sm, &response);
 
             if response.gained_focus() {
                 state.binding_edit = Some((action_id.to_string(), text.clone()));
@@ -2648,6 +2661,7 @@ fn profiles_section(
                                 .frame(profile_field_frame(tokens, ui.ctx().pixels_per_point())),
                         )
                         .accessible_name(format!("Profile {} program", index + 1));
+                    paint_focus_ring(ui, tokens, program.rect, tokens.radius_sm, &program);
 
                     if program.changed() {
                         changed = true;
@@ -2697,6 +2711,13 @@ fn profiles_section(
                                 )),
                         )
                         .accessible_name(format!("Profile {} arguments", index + 1));
+                    paint_focus_ring(
+                        ui,
+                        tokens,
+                        args_response.rect,
+                        tokens.radius_sm,
+                        &args_response,
+                    );
                     if args_response.changed() {
                         let args = profile_args_from_text(&args_text);
                         if args != profile.args {
@@ -2840,7 +2861,7 @@ fn about_section(ui: &mut Ui, tokens: &Tokens, theme: &Theme, state: &mut Overla
                     );
                 } else {
                     ui.painter()
-                        .rect_filled(icon_box, tokens.radius_md, tokens.bg_sunken);
+                        .rect_filled(icon_box, tokens.radius_md, tokens.control_bg);
                     ui.painter().rect_stroke(
                         icon_box,
                         tokens.radius_md,
@@ -3171,11 +3192,18 @@ fn show_confirm_close(
                 ui.set_width(width);
                 ui.set_opacity(entry);
 
-                ui.painter().rect_filled(card, 14.0, tokens.bg_elev);
+                ui.painter().add(egui::Shape::Rect(
+                    ui.style()
+                        .visuals
+                        .window_shadow
+                        .as_shape(card, tokens.radius_lg),
+                ));
+                ui.painter()
+                    .rect_filled(card, tokens.radius_lg, tokens.bg_elev);
                 ui.painter().rect_stroke(
                     card,
-                    14.0,
-                    Stroke::new(1.0, tokens.border),
+                    tokens.radius_lg,
+                    Stroke::new(1.0, tokens.card_border),
                     StrokeKind::Inside,
                 );
 
@@ -3337,8 +3365,8 @@ fn show_toast(ctx: &Context, state: &mut OverlayState, tokens: &Tokens) {
 
 fn edit_frame(tokens: &Tokens) -> Frame {
     Frame::new()
-        .fill(tokens.bg_sunken)
-        .stroke(Stroke::new(1.0, tokens.border))
+        .fill(tokens.control_bg)
+        .stroke(Stroke::new(1.0, tokens.control_border))
         .corner_radius(tokens.radius_sm)
 }
 
@@ -3356,17 +3384,12 @@ fn setting_card<R>(
         ui.allocate_exact_size(Vec2::new(desired_width, min_height), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
 
-    let hover = ui.ctx().animate_bool_with_time(
-        Id::unique(("illness_setting_card", title)),
-        response.hovered(),
-        HOVER_SECS,
-    );
-    let bg = design::mix(tokens.bg_elev, tokens.hover, hover);
-    ui.painter().rect_filled(rect, tokens.radius_md, bg);
+    ui.painter()
+        .rect_filled(rect, tokens.radius_md, tokens.card_bg);
     ui.painter().rect_stroke(
         rect,
         tokens.radius_md,
-        Stroke::new(1.0, tokens.border),
+        Stroke::new(1.0, tokens.card_border),
         StrokeKind::Inside,
     );
 
@@ -3439,7 +3462,7 @@ fn stepper_widget(
     });
 
     ui.painter()
-        .rect_filled(rect, tokens.radius_sm, tokens.bg_sunken);
+        .rect_filled(rect, tokens.radius_sm, tokens.control_bg);
     ui.painter().rect_stroke(
         rect,
         tokens.radius_sm,
@@ -3626,16 +3649,14 @@ fn pill_stroke(tokens: &Tokens) -> Color32 {
     design::mix(tokens.accent, tokens.text, 0.20)
 }
 
-/// Sunken field fill so a closed combo box reads as an input rather than a
-/// second elevated panel.
+/// Fluent filled control surface for a closed combo box.
 fn combo_fill(tokens: &Tokens) -> Color32 {
-    tokens.bg_sunken
+    tokens.control_bg
 }
 
-/// Stronger stroke for input controls: `tokens.border` over an equal elevated
-/// fill was too faint to reveal the control's edge.
+/// Resting stroke for filled combo boxes and their popups.
 fn combo_stroke(tokens: &Tokens) -> Color32 {
-    design::mix(tokens.border, tokens.text, 0.18)
+    tokens.control_border
 }
 
 /// Input styling for combo boxes and their popups.
@@ -3682,11 +3703,11 @@ fn segmented_cursor_widget(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_width, height), Sense::hover());
 
     ui.painter()
-        .rect_filled(rect, tokens.radius_sm, tokens.bg_sunken);
+        .rect_filled(rect, tokens.radius_sm, tokens.control_bg);
     ui.painter().rect_stroke(
         rect,
         tokens.radius_sm,
-        Stroke::new(1.0, tokens.border),
+        Stroke::new(1.0, tokens.control_border),
         StrokeKind::Inside,
     );
 
@@ -3871,9 +3892,9 @@ fn toggle(ui: &mut Ui, tokens: &Tokens, label: &str, value: &mut bool) -> bool {
         .animate_bool_with_time(response.id, *value, TOGGLE_SECS);
     let track = design::mix(
         if response.hovered() {
-            design::mix(tokens.bg_sunken, tokens.hover, 0.45)
+            design::mix(tokens.control_bg, tokens.hover, 0.45)
         } else {
-            tokens.bg_sunken
+            tokens.control_bg
         },
         tokens.accent,
         on,
@@ -3882,7 +3903,7 @@ fn toggle(ui: &mut Ui, tokens: &Tokens, label: &str, value: &mut bool) -> bool {
     ui.painter().rect_stroke(
         rect,
         radius,
-        Stroke::new(1.0, tokens.border),
+        Stroke::new(1.0, design::mix(tokens.control_border, tokens.accent, on)),
         StrokeKind::Inside,
     );
 

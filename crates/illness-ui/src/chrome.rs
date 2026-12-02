@@ -616,9 +616,9 @@ pub fn show(
         painter.rect_filled(
             plus_rect,
             CornerRadius {
-                nw: 6,
+                nw: tokens.radius_sm as u8,
                 ne: 0,
-                sw: 6,
+                sw: tokens.radius_sm as u8,
                 se: 0,
             },
             design::fade(tokens.hover, plus_hover),
@@ -652,9 +652,9 @@ pub fn show(
             chevron_rect,
             CornerRadius {
                 nw: 0,
-                ne: 6,
+                ne: tokens.radius_sm as u8,
                 sw: 0,
-                se: 6,
+                se: tokens.radius_sm as u8,
             },
             design::fade(tokens.hover, chevron_hover),
         );
@@ -775,6 +775,7 @@ pub fn show(
                 let framed = egui::Frame::NONE
                     .fill(tokens.bg_elev)
                     .corner_radius(tokens.radius_md)
+                    .shadow(ui.style().visuals.popup_shadow)
                     .inner_margin(6)
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(0.0, 2.0);
@@ -830,7 +831,7 @@ pub fn show(
                 ui.painter().rect_stroke(
                     framed.response.rect,
                     tokens.radius_md,
-                    Stroke::new(1.0, tokens.border),
+                    Stroke::new(1.0, tokens.card_border),
                     StrokeKind::Inside,
                 );
                 framed.inner

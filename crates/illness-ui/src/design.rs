@@ -158,6 +158,10 @@ pub struct Tokens {
     pub bg: Color32,
     pub bg_elev: Color32,
     pub bg_sunken: Color32,
+    /// Filled surface for editable controls, distinct from the page and card.
+    pub control_bg: Color32,
+    /// Resting border for editable controls and inactive switches.
+    pub control_border: Color32,
     pub card_bg: Color32,
     pub card_border: Color32,
     pub border: Color32,
@@ -199,6 +203,19 @@ impl Tokens {
         let bg_elev = mix(bg, Color32::WHITE, 0.06);
         let bg_sunken = mix(bg, Color32::BLACK, 0.05);
 
+        // Fluent controls sit on a quiet filled surface with a visible but
+        // restrained border. Keep the polarity correct in both theme families.
+        let control_bg = if light {
+            mix(bg, Color32::BLACK, 0.04)
+        } else {
+            bg_sunken
+        };
+        let control_border = if light {
+            mix(bg, Color32::BLACK, 0.18)
+        } else {
+            mix(bg, Color32::WHITE, 0.16)
+        };
+
         let card_bg = if light {
             mix(bg, Color32::BLACK, 0.025)
         } else {
@@ -232,7 +249,9 @@ impl Tokens {
             gap_md: 12.0,
             gap_lg: 20.0,
 
-            radius_sm: 6.0,
+            // Windows Fluent controls use a compact corner; larger surfaces
+            // retain the softer 8/12 point radii below.
+            radius_sm: 4.0,
             radius_md: 8.0,
             radius_lg: 12.0,
 
@@ -248,6 +267,8 @@ impl Tokens {
             bg,
             bg_elev,
             bg_sunken,
+            control_bg,
+            control_border,
             card_bg,
             card_border,
             border,
@@ -344,7 +365,7 @@ fn style_widget(widget: &mut egui::style::WidgetVisuals, fill: Color32, tokens: 
     widget.weak_bg_fill = fill;
     widget.bg_stroke = Stroke::new(1.0, tokens.border);
     widget.fg_stroke = Stroke::new(1.0, tokens.text);
-    widget.corner_radius = CornerRadius::same(tokens.radius_md as u8);
+    widget.corner_radius = CornerRadius::same(tokens.radius_sm as u8);
     widget.expansion = 0.0;
 }
 
@@ -444,7 +465,7 @@ pub fn install(ctx: &egui::Context, theme: &Theme, material: Material, ppp: f32)
     visuals.extreme_bg_color = tokens.bg;
     visuals.faint_bg_color = tokens.bg_elev;
     visuals.code_bg_color = tokens.bg_sunken;
-    visuals.text_edit_bg_color = Some(tokens.bg_sunken);
+    visuals.text_edit_bg_color = Some(tokens.control_bg);
     visuals.selection.bg_fill = tokens.selection;
     visuals.selection.stroke = Stroke::new(1.0, tokens.text);
     visuals.hyperlink_color = tokens.accent;
@@ -524,6 +545,7 @@ mod tests {
                 ("bg", tokens.bg),
                 ("card_bg", tokens.card_bg),
                 ("bg_sunken", tokens.bg_sunken),
+                ("control_bg", tokens.control_bg),
             ] {
                 let ratio = contrast_ratio(tokens.text_dim, bg);
                 assert!(
@@ -554,11 +576,35 @@ mod tests {
     #[test]
     fn test_tokens_radius() {
         let tokens = Tokens::from_theme(Theme::by_name("illness-dark"));
+        assert_eq!(tokens.radius_sm, 4.0);
         assert_eq!(tokens.radius_md, 8.0);
         assert_eq!(tokens.gap_xs, 4.0);
         assert_eq!(tokens.titlebar_h, 40.0);
         assert_eq!(tokens.tabbar_h, 34.0);
         assert_eq!(tokens.caption_w, 48.0);
+    }
+
+    #[test]
+    fn fluent_control_surfaces_are_distinct_and_legible() {
+        for theme in Theme::all() {
+            let tokens = Tokens::from_theme(theme);
+            assert_ne!(tokens.control_bg, tokens.bg, "{} control fill", theme.name);
+            assert_ne!(
+                tokens.control_bg, tokens.card_bg,
+                "{} control should read above a card",
+                theme.name
+            );
+            assert_ne!(
+                tokens.control_border, tokens.card_border,
+                "{} control edge should differ from card edge",
+                theme.name
+            );
+            assert!(
+                contrast_ratio(tokens.text, tokens.control_bg) >= 4.5,
+                "{} control text contrast",
+                theme.name
+            );
+        }
     }
 
     #[test]
