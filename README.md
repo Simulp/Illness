@@ -267,6 +267,10 @@ per-tab deadline and cancellation token mean a closed tab stops waiting, and a s
 started in ten seconds becomes a recovery card instead of a blank tab. A shell that `cd`ed into a
 deleted folder or an offline share falls back; a cold launch folder survives a probe timeout.
 
+Windows shells launch directly as ConPTY children so they keep Illness's terminal input and output.
+Illness does not pre-enable `ENABLE_VIRTUAL_TERMINAL_INPUT` before shell startup; console programs
+that need that mode must request it themselves.
+
 ### Explorer context menu
 
 There are two unrelated mechanisms, and the difference decides whether you see the entry without

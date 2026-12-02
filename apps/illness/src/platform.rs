@@ -7,7 +7,6 @@
 
 use anyhow::{Context, Result};
 use illness_core::{Material, Rgb};
-use illness_term::SpawnSpec;
 use raw_window_handle::HasWindowHandle;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -65,42 +64,6 @@ const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 const ACCENT_DISABLED: u32 = 0;
 
 pub const CONSOLE_BOOTSTRAP_FLAG: &str = "--console-bootstrap";
-
-/// Wrap a requested shell in this executable's pre-UI console bootstrap.
-///
-/// On non-Windows hosts there is no Win32 input mode to prepare, so the
-/// original launch specification is already complete.
-pub fn console_bootstrap_spec(spec: SpawnSpec, current_exe: &Path) -> SpawnSpec {
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = current_exe;
-        spec
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let SpawnSpec {
-            program,
-            args: original_args,
-            cwd,
-            env,
-            scrollback,
-            cursor,
-        } = spec;
-        let mut args = Vec::with_capacity(original_args.len() + 3);
-        args.push(CONSOLE_BOOTSTRAP_FLAG.to_owned());
-        args.push("--".to_owned());
-        args.push(program);
-        args.extend(original_args);
-        SpawnSpec {
-            program: current_exe.to_string_lossy().into_owned(),
-            args,
-            cwd,
-            env,
-            scrollback,
-            cursor,
-        }
-    }
-}
 
 /// Run a Windows child in the calling process's already-prepared console.
 ///
@@ -816,7 +779,7 @@ fn process_tree_order(root_pid: u32, parentages: &[(u32, u32)]) -> Vec<u32> {
 
 /// Select only one direct child; grandchildren and ambiguous children never
 /// stand in for the real shell.
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 fn unique_direct_child_pid(parent_pid: u32, parentages: &[(u32, u32)]) -> Option<u32> {
     let mut found = None;
     for &(pid, parent) in parentages {
@@ -832,16 +795,9 @@ fn unique_direct_child_pid(parent_pid: u32, parentages: &[(u32, u32)]) -> Option
 
 /// Resolve the real shell launched by a bootstrap process from one process
 /// snapshot. No snapshot, no child, or multiple direct children means unknown.
-#[cfg(target_os = "windows")]
+#[cfg(all(test, target_os = "windows"))]
 pub fn console_shell_pid(bootstrap_pid: u32) -> Option<u32> {
     unique_direct_child_pid(bootstrap_pid, &process_parentages())
-}
-
-/// Non-Windows spawn specifications are unwrapped, so the watcher PID already
-/// names the shell itself.
-#[cfg(not(target_os = "windows"))]
-pub fn console_shell_pid(shell_pid: u32) -> Option<u32> {
-    Some(shell_pid)
 }
 
 /// Terminate a bootstrap's complete process tree deepest-first.
@@ -1949,7 +1905,7 @@ fn system_time_to_filetime(time: std::time::SystemTime) -> u64 {
 /// after spawn. `ILLNESS_NO_PRIORITY_BOOST` disables the whole thing. Never
 /// panics.
 pub fn boost_console_priority(
-    bootstrap_pid: Option<u32>,
+    shell_pid: Option<u32>,
     spawn_at: std::time::SystemTime,
     cancelled: bool,
 ) {
@@ -1958,20 +1914,20 @@ pub fn boost_console_priority(
         if cancelled || !priority_boost_enabled() {
             return;
         }
-        if let Some(pid) = bootstrap_pid.and_then(console_shell_pid) {
+        if let Some(pid) = shell_pid {
             boost_shell_threads(pid);
         }
         let spawn_at = system_time_to_filetime(spawn_at);
         let spawned = std::thread::Builder::new()
             .name("illness-console-priority".to_string())
-            .spawn(move || boost_console_priority_blocking(bootstrap_pid, spawn_at));
+            .spawn(move || boost_console_priority_blocking(shell_pid, spawn_at));
         if let Err(error) = spawned {
             log::debug!("could not start the console priority worker: {error}");
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (bootstrap_pid, spawn_at, cancelled);
+        let _ = (shell_pid, spawn_at, cancelled);
     }
 }
 
@@ -2010,14 +1966,14 @@ enum HostBoost {
 /// Only ConPTY hosts are handled here; the shell's threads were boosted
 /// synchronously and are refreshed once shortly after.
 #[cfg(target_os = "windows")]
-fn boost_console_priority_blocking(bootstrap_pid: Option<u32>, spawn_at: u64) {
+fn boost_console_priority_blocking(shell_pid: Option<u32>, spawn_at: u64) {
     let our_pid = std::process::id();
     let mut scanned = 0usize;
     let mut already_boosted = 0usize;
     let mut skipped = 0usize;
     for attempt in 0..CONSOLE_PRIORITY_ATTEMPTS {
         if attempt == CONSOLE_PRIORITY_THREAD_REFRESH_ATTEMPT
-            && let Some(pid) = bootstrap_pid.and_then(console_shell_pid)
+            && let Some(pid) = shell_pid
         {
             // The shell was boosted synchronously at spawn; this refresh only
             // covers threads created since. A shell that exited in the
@@ -3065,8 +3021,8 @@ mod tests {
         CONSOLE_PRIORITY_FAST_ATTEMPTS, CONSOLE_PRIORITY_FAST_RETRY, CONSOLE_PRIORITY_RETRY,
         CONTEXT_MENU_VERBS, ContextMenuAction, MoveAccent, PEB_LAYOUT_32, PEB_LAYOUT_64, PathKind,
         PathProbeCache, ProbeBatch, accent_state_for_move, acrylic_state, acrylic_tint,
-        automatic_context_menu_allowed, conpty_pin_inbox, console_bootstrap_spec,
-        console_priority_delay, console_shell_pid, context_menu_action, context_menu_command,
+        automatic_context_menu_allowed, conpty_pin_inbox, console_priority_delay,
+        console_shell_pid, context_menu_action, context_menu_command,
         context_menu_command_executable, context_menu_command_valid, context_menu_verbs_complete,
         curdir_header_layout, decode_curdir_header, decode_curdir_text, entry_is_conpty_host,
         host_is_ours, is_executable_folder, is_network_path, machine_is_wow64,
@@ -4104,41 +4060,6 @@ mod tests {
         assert_eq!(acrylic_tint(theme_bg, 0.0) & 0x00ff_ffff, 0x0056_3412);
         assert_eq!(acrylic_tint(theme_bg, 50.0) & 0x00ff_ffff, 0x0056_3412);
         assert_eq!(acrylic_tint(theme_bg, 100.0) & 0x00ff_ffff, 0x0056_3412);
-    }
-
-    #[test]
-    fn console_bootstrap_spec_preserves_context_and_settings() {
-        use illness_term::SpawnSpec;
-
-        let spec = SpawnSpec {
-            program: "nu.exe".to_owned(),
-            args: vec!["-e".to_owned(), "print \"雪  snow\"".to_owned()],
-            cwd: Some(PathBuf::from(r"C:\work here")),
-            env: vec![("ILLNESS_TEST".to_owned(), "value 雪".to_owned())],
-            scrollback: 4321,
-            ..SpawnSpec::default()
-        };
-        let wrapped =
-            console_bootstrap_spec(spec, Path::new(r"C:\Program Files\Illness\illness.exe"));
-
-        assert_eq!(wrapped.program, r"C:\Program Files\Illness\illness.exe");
-        assert_eq!(
-            wrapped.args,
-            [
-                "--console-bootstrap",
-                "--",
-                "nu.exe",
-                "-e",
-                "print \"雪  snow\"",
-            ]
-        );
-        assert_eq!(wrapped.cwd.as_deref(), Some(Path::new(r"C:\work here")));
-        assert_eq!(
-            wrapped.env,
-            [("ILLNESS_TEST".to_owned(), "value 雪".to_owned())]
-        );
-        assert_eq!(wrapped.scrollback, 4321);
-        assert!(matches!(wrapped.cursor, illness_core::CursorKind::Block));
     }
 
     #[test]

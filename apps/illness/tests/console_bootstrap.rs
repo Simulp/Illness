@@ -2,19 +2,27 @@
 
 use std::ffi::OsStr;
 use std::io::Write;
+#[cfg(debug_assertions)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
+#[cfg(not(debug_assertions))]
+use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[cfg(not(debug_assertions))]
+use illness_term::{GridSize, Session, SpawnSpec};
 
 const BOOTSTRAP: &str = "--console-bootstrap";
 const HELPER_ACTION: &str = "ILLNESS_CONSOLE_BOOTSTRAP_TEST_ACTION";
 const ENV_SENTINEL: &str = "ILLNESS_CONSOLE_BOOTSTRAP_ENV_SENTINEL";
 const HELPER_TEST: &str = "console_bootstrap_child_helper";
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(15);
+#[cfg(debug_assertions)]
 const BASELINE_CONSOLE_MODE: u32 = 0x0001 | 0x0002 | 0x0040 | 0x0080;
+#[cfg(debug_assertions)]
 const VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
 
 struct TestDir(PathBuf);
@@ -46,6 +54,7 @@ fn bootstrap_command() -> Command {
     command
 }
 
+#[cfg(debug_assertions)]
 fn powershell_command() -> Command {
     let mut command = Command::new("powershell.exe");
     command.args([
@@ -215,6 +224,7 @@ fn console_bootstrap_preserves_cwd_and_environment() {
     assert_eq!(environment, sentinel);
 }
 
+#[cfg(debug_assertions)]
 const CONSOLE_MODE_SCRIPT: &str = r#"
 param(
     [Parameter(Mandatory = $true, Position = 0)]
@@ -303,6 +313,9 @@ try {
 }
 "#;
 
+// The release app uses the GUI subsystem and no longer runs as ConPTY's first
+// child; its shell path is covered by the release-only direct ConPTY test below.
+#[cfg(debug_assertions)]
 #[test]
 fn console_bootstrap_sets_vt_and_preserves_other_mode_bits() {
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
@@ -357,4 +370,139 @@ fn console_bootstrap_rejects_missing_program_without_opening_ui() {
     let output = run_bounded(bootstrap_command());
     assert!(!output.status.success());
     assert!(!stderr(&output).contains("panicked"));
+}
+
+/// Exercise a release shell directly under ConPTY. This catches the GUI
+/// subsystem wrapper regression and verifies input, argv, cwd, and environment.
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_shell_runs_inside_conpty_with_input_and_spawn_context() {
+    use std::sync::Arc;
+
+    const SCRIPT: &str = r#"
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ConsoleProbe {
+    [DllImport("kernel32.dll")]
+    public static extern IntPtr GetStdHandle(int kind);
+    [DllImport("kernel32.dll")]
+    public static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+}
+"@
+[uint32]$mode = 0
+$handle = [ConsoleProbe]::GetStdHandle(-10)
+if (-not [ConsoleProbe]::GetConsoleMode($handle, [ref]$mode)) {
+    [Console]::Out.Write('NO_CONSOLE_HANDLE')
+    exit 91
+}
+$json = ConvertTo-Json -InputObject @($args) -Compress
+[IO.File]::WriteAllText($env:ILLNESS_ARGV_RESULT, $json, [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($env:ILLNESS_ARGV_RESULT + '.cwd', $PWD.Path, [Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($env:ILLNESS_ARGV_RESULT + '.env', $env:ILLNESS_PROBE_ENV, [Text.UTF8Encoding]::new($false))
+[Console]::Out.WriteLine("CONSOLE_MODE:$mode")
+[Console]::Out.WriteLine('READY')
+$inputText = [Console]::ReadLine()
+[Console]::Out.WriteLine("INPUT_OK:$inputText")
+"#;
+
+    let directory = TestDir::new("release-conpty");
+    let script = directory.0.join("pseudoconsole probe.ps1");
+    let argv_result = directory.0.join("argv.json");
+    std::fs::write(&script, SCRIPT).expect("write pseudoconsole probe");
+    let session = Session::spawn(
+        SpawnSpec {
+            program: "powershell.exe".to_owned(),
+            args: vec![
+                "-NoLogo".to_owned(),
+                "-NoProfile".to_owned(),
+                "-ExecutionPolicy".to_owned(),
+                "Bypass".to_owned(),
+                "-File".to_owned(),
+                script.to_string_lossy().into_owned(),
+                "--skip".to_owned(),
+                String::new(),
+                "--skip".to_owned(),
+                "literal \"quotes\" snow".to_owned(),
+                "folder with space\\".to_owned(),
+            ],
+            cwd: Some(directory.0.clone()),
+            env: vec![
+                (
+                    "ILLNESS_ARGV_RESULT".to_owned(),
+                    argv_result.to_string_lossy().into_owned(),
+                ),
+                ("ILLNESS_PROBE_ENV".to_owned(), "preserved".to_owned()),
+            ],
+            ..SpawnSpec::default()
+        },
+        GridSize::new(100, 10),
+        (8, 16),
+        Arc::new(|| {}),
+    )
+    .expect("spawn release PowerShell directly under ConPTY");
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut text = String::new();
+    let mut sent_input = false;
+    let mut exit_code = None;
+    while Instant::now() < deadline {
+        text = session
+            .snapshot()
+            .cells
+            .iter()
+            .map(|cell| cell.ch)
+            .collect();
+        if text.contains("READY") && !sent_input {
+            session.write(b"input marker\r");
+            sent_input = true;
+        }
+        exit_code = session
+            .events()
+            .try_iter()
+            .find_map(|event| match event {
+                illness_term::SessionEvent::ChildExit(code) => Some(code),
+                _ => None,
+            })
+            .or(exit_code);
+        if text.contains("INPUT_OK:input marker") && exit_code.is_some() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    assert!(
+        !text.contains("NO_CONSOLE_HANDLE"),
+        "PowerShell did not receive a console input handle: {text:?}"
+    );
+    let _mode = text
+        .split_once("CONSOLE_MODE:")
+        .and_then(|(_, tail)| {
+            tail.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+                .parse::<u32>()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("PowerShell did not report its console mode: {text:?}"));
+    assert!(
+        text.contains("INPUT_OK:input marker"),
+        "PowerShell did not receive terminal input: {text:?}"
+    );
+    assert_eq!(exit_code, Some(0), "shell exit status did not reach ConPTY");
+    let argv_json = std::fs::read_to_string(&argv_result).unwrap_or_else(|error| {
+        panic!("PowerShell did not write the argument probe file: {error}; output={text:?}")
+    });
+    assert_eq!(
+        argv_json, r#"["--skip","","--skip","literal \"quotes\" snow","folder with space\\"]"#,
+        "direct ConPTY launch must preserve empty arguments, embedded quotes, Unicode, and trailing slashes"
+    );
+    assert_eq!(
+        std::fs::read_to_string(argv_result.with_extension("json.cwd")).unwrap(),
+        directory.0.to_string_lossy()
+    );
+    assert_eq!(
+        std::fs::read_to_string(argv_result.with_extension("json.env")).unwrap(),
+        "preserved"
+    );
 }
