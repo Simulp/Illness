@@ -830,6 +830,7 @@ fn is_recognized_interactive_shell(program: &str) -> bool {
     )
 }
 
+#[cfg(target_os = "windows")]
 fn process_tree_has_descendants(root_pid: u32, parentages: &[(u32, u32)]) -> Option<bool> {
     if root_pid == 0 || !parentages.iter().any(|(pid, _)| *pid == root_pid) {
         return None;

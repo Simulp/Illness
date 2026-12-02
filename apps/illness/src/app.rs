@@ -285,6 +285,9 @@ struct Tab {
     /// Program captured at spawn time, used to avoid trusting a Windows-side
     /// cwd for WSL shells.
     program: String,
+    /// Profile arguments captured at spawn time. Command/script modes cannot
+    /// be treated as an idle interactive shell just because they have no child.
+    profile_args: Vec<String>,
     /// Working directory used at spawn and last read from the live shell.
     cwd: Option<PathBuf>,
     accent: Rgb,
@@ -334,6 +337,7 @@ impl Tab {
             title: profile.name.clone(),
             profile_name: profile.name.clone(),
             program: profile.program.clone(),
+            profile_args: profile.args.clone(),
             cwd,
             accent: profile.accent,
             focus_reported: false,
@@ -2582,9 +2586,14 @@ impl IllnessApp {
                 if session.is_exited() {
                     return None;
                 }
-                let active_descendants = session
-                    .child_pid()
-                    .and_then(|pid| platform::interactive_shell_has_descendants(&tab.program, pid));
+                let active_descendants =
+                    if profile_runs_noninteractive_command(&tab.program, &tab.profile_args) {
+                        Some(true)
+                    } else {
+                        session.child_pid().and_then(|pid| {
+                            platform::interactive_shell_has_descendants(&tab.program, pid)
+                        })
+                    };
                 tab_close_requires_confirmation(active_descendants).then_some(tab.id)
             }),
             _ => None,
@@ -4968,6 +4977,43 @@ fn powershell_runs_a_command(args: &[String]) -> bool {
     })
 }
 
+/// Whether a profile starts a shell directly in command/script mode.
+///
+/// Process-tree checks cannot see work evaluated inside the shell process (for
+/// example PowerShell `-File` or `-Command`), so those profiles remain
+/// conservative even when the shell has no descendants.
+fn profile_runs_noninteractive_command(program: &str, args: &[String]) -> bool {
+    if is_power_shell(program) {
+        return powershell_runs_a_command(args);
+    }
+
+    let executable = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+
+    match executable.as_str() {
+        "cmd" | "cmd.exe" => args.iter().any(|arg| {
+            let arg = arg.to_ascii_lowercase();
+            arg == "/c" || arg == "/k" || arg.starts_with("/c") || arg.starts_with("/k")
+        }),
+        "bash" | "bash.exe" | "zsh" | "zsh.exe" | "sh" | "sh.exe" => args.iter().any(|arg| {
+            arg == "--command"
+                || arg.starts_with("--command=")
+                || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
+        }),
+        "nu" | "nu.exe" | "fish" | "fish.exe" => args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-c" | "--command" | "--commands" | "--execute"
+            ) || arg.starts_with("--command=")
+                || arg.starts_with("--commands=")
+        }),
+        _ => false,
+    }
+}
+
 fn shell_args(profile: &Profile, inherit_cwd: bool) -> Vec<String> {
     let mut args = profile.args.clone();
     if inherit_cwd && is_power_shell(&profile.program) && !powershell_runs_a_command(&args) {
@@ -6653,6 +6699,30 @@ mod tests {
             tab_close_requires_confirmation(None),
             "custom shells and unavailable process snapshots stay conservative"
         );
+    }
+
+    #[test]
+    fn command_profile_close_stays_confirmed_without_child_processes() {
+        let profile = Profile {
+            name: "PowerShell script".to_string(),
+            program: "pwsh.exe".to_string(),
+            args: vec!["-File".to_string(), "long-running.ps1".to_string()],
+            ..Profile::default()
+        };
+        let mut tab = Tab::pending(42, &profile, None);
+        tab.session = Some(Session::without_pty(20, 5, Some(u32::MAX)));
+        let mut tabs = vec![TabEntry::Terminal(Box::new(tab))];
+        let mut active = 0;
+        let mut overlays = OverlayState::default();
+
+        IllnessApp::request_close_tab(&mut tabs, &mut active, &mut overlays, 0);
+
+        assert_eq!(
+            overlays.kind,
+            OverlayKind::ConfirmCloseTab(42),
+            "script profiles are not treated as idle interactive shells"
+        );
+        assert_eq!(tabs.len(), 1);
     }
 
     fn exited_tab(id: u64) -> TabEntry {
@@ -8907,6 +8977,42 @@ mod tests {
         profile.args = vec!["-NoProfile".into(), "-Command".into(), "Get-Date".into()];
 
         assert_eq!(shell_args(&profile, true), profile.args);
+    }
+
+    #[test]
+    fn noninteractive_profile_arguments_keep_close_confirmation_conservative() {
+        let command = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+
+        assert!(profile_runs_noninteractive_command(
+            "pwsh.exe",
+            &command(&["-File", "build.ps1"])
+        ));
+        assert!(profile_runs_noninteractive_command(
+            "powershell.exe",
+            &command(&["-NoProfile", "-Command", "Start-Sleep 30"])
+        ));
+        assert!(profile_runs_noninteractive_command(
+            "cmd.exe",
+            &command(&["/c", "ping localhost"])
+        ));
+        assert!(profile_runs_noninteractive_command(
+            "bash.exe",
+            &command(&["-lc", "sleep 30"])
+        ));
+        assert!(profile_runs_noninteractive_command(
+            "nu.exe",
+            &command(&["-c", "sleep 30"])
+        ));
+
+        assert!(!profile_runs_noninteractive_command("pwsh.exe", &[]));
+        assert!(!profile_runs_noninteractive_command(
+            "cmd.exe",
+            &command(&["/q"])
+        ));
+        assert!(!profile_runs_noninteractive_command(
+            "nu.exe",
+            &command(&["--no-config-file"])
+        ));
     }
 
     #[test]
