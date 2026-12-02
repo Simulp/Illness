@@ -2586,15 +2586,12 @@ impl IllnessApp {
                 if session.is_exited() {
                     return None;
                 }
-                let active_descendants =
-                    if profile_runs_noninteractive_command(&tab.program, &tab.profile_args) {
-                        Some(true)
-                    } else {
-                        session.child_pid().and_then(|pid| {
+                let needs_confirmation =
+                    profile_args_require_close_confirmation(&tab.program, &tab.profile_args)
+                        || tab_close_requires_confirmation(session.child_pid().and_then(|pid| {
                             platform::interactive_shell_has_descendants(&tab.program, pid)
-                        })
-                    };
-                tab_close_requires_confirmation(active_descendants).then_some(tab.id)
+                        }));
+                needs_confirmation.then_some(tab.id)
             }),
             _ => None,
         };
@@ -4977,16 +4974,13 @@ fn powershell_runs_a_command(args: &[String]) -> bool {
     })
 }
 
-/// Whether a profile starts a shell directly in command/script mode.
+/// Whether profile arguments are known to run a command or cannot be proven
+/// to start an interactive prompt.
 ///
 /// Process-tree checks cannot see work evaluated inside the shell process (for
-/// example PowerShell `-File` or `-Command`), so those profiles remain
-/// conservative even when the shell has no descendants.
-fn profile_runs_noninteractive_command(program: &str, args: &[String]) -> bool {
-    if is_power_shell(program) {
-        return powershell_runs_a_command(args);
-    }
-
+/// example PowerShell `-File` or a positional Nushell script), so those
+/// profiles remain conservative even when the shell has no descendants.
+fn profile_args_require_close_confirmation(program: &str, args: &[String]) -> bool {
     let executable = Path::new(program)
         .file_name()
         .and_then(|name| name.to_str())
@@ -4994,24 +4988,71 @@ fn profile_runs_noninteractive_command(program: &str, args: &[String]) -> bool {
         .to_ascii_lowercase();
 
     match executable.as_str() {
-        "cmd" | "cmd.exe" => args.iter().any(|arg| {
-            let arg = arg.to_ascii_lowercase();
-            arg == "/c" || arg == "/k" || arg.starts_with("/c") || arg.starts_with("/k")
-        }),
-        "bash" | "bash.exe" | "zsh" | "zsh.exe" | "sh" | "sh.exe" => args.iter().any(|arg| {
-            arg == "--command"
-                || arg.starts_with("--command=")
-                || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('c'))
-        }),
-        "nu" | "nu.exe" | "fish" | "fish.exe" => args.iter().any(|arg| {
-            matches!(
-                arg.as_str(),
-                "-c" | "--command" | "--commands" | "--execute"
-            ) || arg.starts_with("--command=")
-                || arg.starts_with("--commands=")
-        }),
+        "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe" => {
+            !powershell_args_are_confidently_interactive(args)
+        }
+        "cmd" | "cmd.exe" => !cmd_args_are_confidently_interactive(args),
+        "bash" | "bash.exe" | "zsh" | "zsh.exe" | "sh" | "sh.exe" => {
+            !posix_shell_args_are_confidently_interactive(args)
+        }
+        // Nu and fish accept both command flags and positional script paths.
+        // Their option sets grow over time, so only a no-argument profile is
+        // confidently interactive until those modes can be parsed precisely.
+        "nu" | "nu.exe" | "fish" | "fish.exe" => !args.is_empty(),
         _ => false,
     }
+}
+
+fn powershell_args_are_confidently_interactive(args: &[String]) -> bool {
+    let mut index = 0;
+    while index < args.len() {
+        let flag = args[index].to_ascii_lowercase();
+        match flag.as_str() {
+            "-nologo" | "-noprofile" | "-noexit" | "-noprofileloadtime" | "-mta" | "-sta" => {
+                index += 1;
+            }
+            // These switches take a value but do not start a command by
+            // themselves. Missing values are treated as unknown conservatively.
+            "-executionpolicy" | "-inputformat" | "-outputformat" | "-psconsolefile"
+            | "-version" | "-windowstyle" | "-workingdirectory" => {
+                if index + 1 >= args.len() {
+                    return false;
+                }
+                index += 2;
+            }
+            // -Command, -File, -EncodedCommand and newer execution modes are
+            // never safe to classify as idle from process ancestry alone.
+            "-command" | "-c" | "-encodedcommand" | "-e" | "-ec" | "-file" | "-f"
+            | "-commandwithargs" | "-noninteractive" | "-encodedarguments" => return false,
+            // A positional script path or any option this code does not know
+            // about is not proof of an interactive prompt.
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn cmd_args_are_confidently_interactive(args: &[String]) -> bool {
+    args.iter().all(|arg| {
+        let arg = arg.to_ascii_lowercase();
+        matches!(arg.as_str(), "/d" | "/q" | "/a" | "/u" | "/s")
+            || ["/e:on", "/e:off", "/f:on", "/f:off", "/v:on", "/v:off"].contains(&arg.as_str())
+            || (arg.starts_with("/t:")
+                && arg[3..].len() == 2
+                && arg[3..].bytes().all(|byte| byte.is_ascii_hexdigit()))
+    })
+}
+
+fn posix_shell_args_are_confidently_interactive(args: &[String]) -> bool {
+    args.iter().all(|arg| match arg.as_str() {
+        "-i" | "-l" | "--login" => true,
+        // Combined short flags are accepted only when every option is a
+        // known interactive flag. In particular `-c` and `-s` stay unknown.
+        _ if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 => {
+            arg[1..].chars().all(|flag| matches!(flag, 'i' | 'l' | 'r'))
+        }
+        _ => false,
+    })
 }
 
 fn shell_args(profile: &Profile, inherit_cwd: bool) -> Vec<String> {
@@ -8983,33 +9024,69 @@ mod tests {
     fn noninteractive_profile_arguments_keep_close_confirmation_conservative() {
         let command = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
 
-        assert!(profile_runs_noninteractive_command(
+        assert!(profile_args_require_close_confirmation(
             "pwsh.exe",
             &command(&["-File", "build.ps1"])
         ));
-        assert!(profile_runs_noninteractive_command(
+        assert!(profile_args_require_close_confirmation(
             "powershell.exe",
             &command(&["-NoProfile", "-Command", "Start-Sleep 30"])
         ));
-        assert!(profile_runs_noninteractive_command(
+        assert!(profile_args_require_close_confirmation(
             "cmd.exe",
             &command(&["/c", "ping localhost"])
         ));
-        assert!(profile_runs_noninteractive_command(
+        assert!(profile_args_require_close_confirmation(
             "bash.exe",
             &command(&["-lc", "sleep 30"])
         ));
-        assert!(profile_runs_noninteractive_command(
+        assert!(profile_args_require_close_confirmation(
+            "bash.exe",
+            &command(&["build.sh"])
+        ));
+        assert!(profile_args_require_close_confirmation(
             "nu.exe",
             &command(&["-c", "sleep 30"])
         ));
+        assert!(profile_args_require_close_confirmation(
+            "nu.exe",
+            &command(&["-e", "sleep 30"])
+        ));
+        assert!(profile_args_require_close_confirmation(
+            "nu.exe",
+            &command(&["build.nu"])
+        ));
+        assert!(profile_args_require_close_confirmation(
+            "pwsh.exe",
+            &command(&["build.ps1"])
+        ));
+        assert!(profile_args_require_close_confirmation(
+            "pwsh.exe",
+            &command(&["-UnknownStartupMode"])
+        ));
 
-        assert!(!profile_runs_noninteractive_command("pwsh.exe", &[]));
-        assert!(!profile_runs_noninteractive_command(
+        assert!(!profile_args_require_close_confirmation("pwsh.exe", &[]));
+        assert!(!profile_args_require_close_confirmation(
+            "pwsh.exe",
+            &command(&["-NoLogo", "-NoProfile"])
+        ));
+        assert!(!profile_args_require_close_confirmation(
             "cmd.exe",
             &command(&["/q"])
         ));
-        assert!(!profile_runs_noninteractive_command(
+        assert!(!profile_args_require_close_confirmation(
+            "bash.exe",
+            &command(&["-li"])
+        ));
+        assert!(!profile_args_require_close_confirmation(
+            "cmd.exe",
+            &command(&["/t:0A"])
+        ));
+        assert!(profile_args_require_close_confirmation(
+            "cmd.exe",
+            &command(&["/t:unknown"])
+        ));
+        assert!(profile_args_require_close_confirmation(
             "nu.exe",
             &command(&["--no-config-file"])
         ));
