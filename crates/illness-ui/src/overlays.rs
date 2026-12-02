@@ -2680,6 +2680,7 @@ fn profiles_section(
                 ui.horizontal_top(|ui| {
                     ui.add_space(profile_field_origin(tokens));
                     let mut args_text = profile_args_text(&profile.args);
+                    let args_alignment = profile_args_alignment(&args_text);
                     let args_response = ui
                         .add(
                             TextEdit::multiline(&mut args_text)
@@ -2687,9 +2688,13 @@ fn profiles_section(
                                 .hint_text("Arguments, one per line")
                                 .desired_width(ui.available_width())
                                 .desired_rows(2)
+                                .align(args_alignment)
                                 .font(design::snapped_mono_font(ui, 11.5))
                                 .text_color(tokens.text)
-                                .frame(profile_field_frame(tokens, ui.ctx().pixels_per_point())),
+                                .frame(profile_args_field_frame(
+                                    tokens,
+                                    ui.ctx().pixels_per_point(),
+                                )),
                         )
                         .accessible_name(format!("Profile {} arguments", index + 1));
                     if args_response.changed() {
@@ -3552,6 +3557,7 @@ fn profile_row_inset(tokens: &Tokens) -> f32 {
 /// Requested logical padding between a profile's program text and the field
 /// border, before pixel snapping.
 const PROFILE_FIELD_TEXT_INSET: f32 = 12.0;
+const PROFILE_ARGS_VERTICAL_INSET: f32 = 5.0;
 
 /// Inner margin of the program field, snapped to physical pixels so the text
 /// does not land on a half-pixel. Horizontal padding only; the 30 pt row
@@ -3561,6 +3567,27 @@ fn profile_field_margin(ppp: f32) -> Margin {
         .round()
         .max(8.0) as i8;
     Margin::symmetric(inset, 0)
+}
+
+fn profile_args_field_margin(ppp: f32) -> Margin {
+    let horizontal = profile_field_margin(ppp);
+    let vertical = design::snap_ui_size(PROFILE_ARGS_VERTICAL_INSET, ppp)
+        .round()
+        .max(4.0) as i8;
+    Margin {
+        left: horizontal.left,
+        right: horizontal.right,
+        top: vertical,
+        bottom: vertical,
+    }
+}
+
+fn profile_args_alignment(text: &str) -> Align2 {
+    if text.contains('\n') {
+        Align2::LEFT_TOP
+    } else {
+        Align2::LEFT_CENTER
+    }
 }
 
 /// Left padding the program text gets from its field border.
@@ -3579,6 +3606,10 @@ fn profile_field_origin(tokens: &Tokens) -> f32 {
 /// custom [`Frame`] replaces `TextEdit::margin`, so the inset must live here.
 fn profile_field_frame(tokens: &Tokens, ppp: f32) -> Frame {
     edit_frame(tokens).inner_margin(profile_field_margin(ppp))
+}
+
+fn profile_args_field_frame(tokens: &Tokens, ppp: f32) -> Frame {
+    edit_frame(tokens).inner_margin(profile_args_field_margin(ppp))
 }
 
 /// Fill for the selected segment of a segmented control.
@@ -5844,6 +5875,77 @@ mod tests {
                 "program field must start on the profile name's column at {ppp} ppp"
             );
         }
+    }
+
+    #[test]
+    fn profile_arguments_have_snapped_vertical_insets() {
+        for ppp in [1.0, 1.25, 1.5, 2.0, 3.0] {
+            let margin = profile_args_field_margin(ppp);
+            assert_eq!(
+                margin.top, margin.bottom,
+                "argument lines need symmetric vertical padding at {ppp} ppp"
+            );
+            assert!(margin.top >= 4, "vertical inset is too small at {ppp} ppp");
+            let horizontal = profile_field_margin(ppp);
+            assert_eq!(margin.left, horizontal.left);
+            assert_eq!(margin.right, horizontal.right);
+        }
+        assert_eq!(profile_args_alignment(""), Align2::LEFT_CENTER);
+        assert_eq!(profile_args_alignment("one argument"), Align2::LEFT_CENTER);
+        assert_eq!(profile_args_alignment("first\nsecond"), Align2::LEFT_TOP);
+    }
+
+    #[test]
+    fn profile_argument_placeholder_centers_and_multiple_lines_start_inset() {
+        fn layout(text: &str) -> (Rect, Pos2, Vec2) {
+            let ctx = Context::default();
+            let tokens = Tokens::default();
+            let mut text = text.to_owned();
+            let mut result = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(420.0, 120.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.set_width(380.0);
+                    let alignment = profile_args_alignment(&text);
+                    let edit = TextEdit::multiline(&mut text)
+                        .hint_text("Arguments, one per line")
+                        .desired_width(360.0)
+                        .desired_rows(2)
+                        .align(alignment)
+                        .font(design::snapped_mono_font(ui, 11.5))
+                        .frame(profile_args_field_frame(
+                            &tokens,
+                            ui.ctx().pixels_per_point(),
+                        ))
+                        .show(ui);
+                    result = Some((edit.response.rect, edit.galley_pos, edit.galley.size()));
+                },
+            );
+            output.textures_delta.clear();
+            result.expect("argument TextEdit was rendered")
+        }
+
+        let (placeholder_rect, placeholder_pos, placeholder_size) = layout("");
+        let placeholder_center = placeholder_pos.y + placeholder_size.y * 0.5;
+        assert!(
+            (placeholder_center - placeholder_rect.center().y).abs() <= 1.0,
+            "placeholder center {placeholder_center} should match field center {}",
+            placeholder_rect.center().y
+        );
+
+        let (multiline_rect, multiline_pos, multiline_size) = layout("first\nsecond");
+        let top_inset = multiline_pos.y - multiline_rect.top();
+        assert!(
+            top_inset >= f32::from(profile_args_field_margin(1.0).top),
+            "multiple lines must start below the snapped top inset: {top_inset}"
+        );
+        assert!(
+            multiline_size.y > placeholder_size.y,
+            "real multiple lines must retain their full height"
+        );
     }
 
     #[test]
