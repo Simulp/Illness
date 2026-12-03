@@ -1,9 +1,8 @@
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use egui::{
     self, Color32, Event, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
@@ -584,11 +583,8 @@ pub struct IllnessApp {
     last_terminal_id: Option<u64>,
     /// Monotonic id source for terminal tabs.
     next_terminal_id: u64,
-    /// Image-paste staging: one unique file per paste, newest only.
+    /// Image-paste staging: every file remains readable until this window closes.
     paste_staging: PasteStaging,
-    /// Frames left before the bounded temp-dir paste prune runs. Two means
-    /// "after the first painted frame", zero means it already ran.
-    paste_prune_frames: u8,
     /// Whether the window can currently present native translucent materials:
     /// the swapchain exposes a transparent alpha mode and Windows transparency
     /// effects are enabled. The host keeps the static surface-alpha support and
@@ -802,8 +798,7 @@ impl IllnessApp {
 
         let (backdrop_warm_tx, backdrop_warm_rx) = mpsc::channel();
         let (spawn_tx, spawn_rx) = mpsc::channel();
-        // Image pastes stage one unique file per paste. Stale files from older
-        // releases are pruned after the first frame; see `ui`.
+        // Image pastes stage unique files per window and clean them up on close.
         let mut app = Self {
             ctx,
             window: Arc::clone(&window),
@@ -813,7 +808,6 @@ impl IllnessApp {
             last_terminal_id: None,
             next_terminal_id: 1,
             paste_staging: PasteStaging::new(),
-            paste_prune_frames: 2,
             native_transparency,
             theme,
             tokens,
@@ -2488,7 +2482,8 @@ impl IllnessApp {
         }
         self.saved = true;
 
-        // Remove the staged image files this window still owns.
+        // Keep staged image paths readable until the window closes, then remove
+        // only the files this window successfully created.
         self.paste_staging.discard();
 
         for entry in &self.tabs {
@@ -3586,23 +3581,6 @@ impl IllnessApp {
                 .collect()
         });
         let hovered_files = ctx.input(|input| input.raw.hovered_files.len());
-        // Stale `illness-paste-*` files from older releases are cleared once,
-        // after the first frame is painted, with a bounded scan: walking the
-        // whole temp dir before the first paint added tens of milliseconds to
-        // startup.
-        if self.paste_prune_frames > 0 {
-            self.paste_prune_frames -= 1;
-            if self.paste_prune_frames == 0 {
-                let pruned = prune_stale_paste_images(
-                    &std::env::temp_dir(),
-                    PASTE_PRUNE_SCAN_LIMIT,
-                    SystemTime::now(),
-                );
-                if pruned > 0 {
-                    log::info!("pruned {pruned} stale paste image(s)");
-                }
-            }
-        }
         if let Some(toast) = hover_toast(&mut self.hovered_files_seen, hovered_files) {
             self.overlays.set_toast(toast);
         }
@@ -5473,8 +5451,10 @@ fn staged_paths_text(paths: &[PathBuf]) -> (String, usize) {
 
 /// Staging for image pastes: one unique file per paste.
 ///
-/// Exclusive creation avoids overwriting a path belonging to another window
-/// that happens to use the same process id.
+/// Agent TUIs often read a pasted image path only when the user submits the
+/// line, which can be minutes and several pastes later. Keep every path this
+/// window created until shutdown. Exclusive creation avoids overwriting a path
+/// belonging to another window that happens to use the same process id.
 #[derive(Debug)]
 struct PasteStaging {
     dir: PathBuf,
@@ -5482,11 +5462,8 @@ struct PasteStaging {
     counter: u64,
     /// Only files successfully created by this owner; cleanup never removes a
     /// path that merely collided with another instance's file.
-    ring: VecDeque<PathBuf>,
+    files: Vec<PathBuf>,
 }
-
-/// Bounds staged image files per window.
-const STAGED_PASTE_RING: usize = 8;
 
 impl PasteStaging {
     fn new() -> Self {
@@ -5494,7 +5471,7 @@ impl PasteStaging {
             dir: std::env::temp_dir(),
             pid: std::process::id(),
             counter: 0,
-            ring: VecDeque::new(),
+            files: Vec::new(),
         }
     }
 
@@ -5536,19 +5513,14 @@ impl PasteStaging {
                 let _ = std::fs::remove_file(&path);
                 return Err(error.to_string());
             }
-            self.ring.push_back(path.clone());
-            while self.ring.len() > STAGED_PASTE_RING {
-                if let Some(oldest) = self.ring.pop_front() {
-                    let _ = std::fs::remove_file(oldest);
-                }
-            }
+            self.files.push(path.clone());
             return Ok(path);
         }
     }
 
     /// Delete every staged file this owner successfully created.
     fn discard(&mut self) {
-        for path in self.ring.drain(..) {
+        for path in self.files.drain(..) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -5558,46 +5530,6 @@ impl Drop for PasteStaging {
     fn drop(&mut self) {
         self.discard();
     }
-}
-
-/// Whether a temp entry is an `illness-paste-*` PNG left over from an older
-/// run. Age is required so a live second window's newest file is never pruned.
-fn stale_paste_image(name: &str, modified: Option<SystemTime>, now: SystemTime) -> bool {
-    if !name.starts_with("illness-paste-") || !name.ends_with(".png") {
-        return false;
-    }
-    modified.is_some_and(|modified| {
-        now.duration_since(modified)
-            .is_ok_and(|age| age >= PASTE_IMAGE_MAX_AGE)
-    })
-}
-
-/// Files left by an older release become stale after a day.
-const PASTE_IMAGE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-
-/// Entries examined by the startup prune. The temp dir can hold tens of
-/// thousands of entries, so a stale paste file past this budget waits for the
-/// next startup instead of delaying this one.
-const PASTE_PRUNE_SCAN_LIMIT: usize = 2000;
-
-/// Delete `illness-paste-*.png` files older than [`PASTE_IMAGE_MAX_AGE`],
-/// stopping after `max_entries` directory entries.
-fn prune_stale_paste_images(dir: &Path, max_entries: usize, now: SystemTime) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut pruned = 0;
-    for entry in entries.take(max_entries).flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
-        if stale_paste_image(name, modified, now) && std::fs::remove_file(entry.path()).is_ok() {
-            pruned += 1;
-        }
-    }
-    pruned
 }
 
 /// Largest clipboard image that is staged for a paste, in pixels. Encoding is
@@ -8294,21 +8226,21 @@ mod tests {
             dir: dir.to_path_buf(),
             pid,
             counter: 0,
-            ring: VecDeque::new(),
+            files: Vec::new(),
         }
     }
 
     #[test]
-    fn image_pastes_stage_unique_paths_until_owner_shutdown() {
+    fn image_pastes_keep_every_path_until_owner_shutdown() {
         let dir = std::env::temp_dir().join(format!("illness-paste-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp test dir");
         let mut staging = test_staging(&dir, 4242);
-        let staged: Vec<_> = (0..2)
+        let staged: Vec<_> = (0..10)
             .map(|index| staging.write_png(format!("image-{index}").as_bytes()))
             .collect::<Result<_, _>>()
             .expect("all image paths stay staged");
-        assert_eq!(staged.len(), 2);
+        assert_eq!(staged.len(), 10);
         assert!(staged.iter().all(|path| path.exists()));
         for (index, path) in staged.iter().enumerate() {
             assert_eq!(
@@ -8368,7 +8300,7 @@ mod tests {
             .write_png(b"image")
             .expect_err("unsafe path refused");
         assert!(error.contains("cannot be safely quoted for the shell"));
-        assert!(staging.ring.is_empty(), "nothing was staged");
+        assert!(staging.files.is_empty(), "nothing was staged");
         assert_eq!(
             std::fs::read_dir(&dir).expect("temp dir").count(),
             0,
@@ -8392,21 +8324,6 @@ mod tests {
         staging.discard();
         assert!(!kept.exists());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn stale_paste_images_need_the_prefix_a_png_suffix_and_a_day() {
-        let now = SystemTime::now();
-        let old = now - Duration::from_secs(2 * 24 * 60 * 60);
-        assert!(stale_paste_image("illness-paste-1-2.png", Some(old), now));
-        assert!(
-            !stale_paste_image("illness-paste-1-2.png", Some(now), now),
-            "a live second window's newest file is not pruned"
-        );
-        assert!(
-            !stale_paste_image("illness-paste.png", Some(old), now),
-            "the old fixed name is not pruned by prefix alone"
-        );
     }
 
     #[test]
