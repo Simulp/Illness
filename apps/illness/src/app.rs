@@ -1,8 +1,10 @@
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use egui::{
     self, Color32, Event, Id, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2,
@@ -583,8 +585,11 @@ pub struct IllnessApp {
     last_terminal_id: Option<u64>,
     /// Monotonic id source for terminal tabs.
     next_terminal_id: u64,
-    /// Image-paste staging: every file remains readable until this window closes.
+    /// Image-paste staging: paths stay readable until shutdown; its owner lock
+    /// lets a later run clean files left by a crash.
     paste_staging: PasteStaging,
+    /// Frames left before the bounded, owner-verified temp cleanup runs.
+    paste_prune_frames: u8,
     /// Whether the window can currently present native translucent materials:
     /// the swapchain exposes a transparent alpha mode and Windows transparency
     /// effects are enabled. The host keeps the static surface-alpha support and
@@ -798,7 +803,8 @@ impl IllnessApp {
 
         let (backdrop_warm_tx, backdrop_warm_rx) = mpsc::channel();
         let (spawn_tx, spawn_rx) = mpsc::channel();
-        // Image pastes stage unique files per window and clean them up on close.
+        // Image pastes stage unique files per window and clean up crashed owners
+        // only after proving their OS lock has been released.
         let mut app = Self {
             ctx,
             window: Arc::clone(&window),
@@ -808,6 +814,7 @@ impl IllnessApp {
             last_terminal_id: None,
             next_terminal_id: 1,
             paste_staging: PasteStaging::new(),
+            paste_prune_frames: 2,
             native_transparency,
             theme,
             tokens,
@@ -3581,6 +3588,19 @@ impl IllnessApp {
                 .collect()
         });
         let hovered_files = ctx.input(|input| input.raw.hovered_files.len());
+        // Stale owner directories are removed only when their exclusive OS
+        // lock can be acquired and their marker matches the directory token.
+        // Keep the scan bounded and let the first frame paint before it runs.
+        if self.paste_prune_frames > 0 {
+            self.paste_prune_frames -= 1;
+            if self.paste_prune_frames == 0 {
+                let pruned =
+                    prune_stale_paste_images(&std::env::temp_dir(), PASTE_PRUNE_SCAN_LIMIT);
+                if pruned > 0 {
+                    log::info!("pruned {pruned} stale paste image(s)");
+                }
+            }
+        }
         if let Some(toast) = hover_toast(&mut self.hovered_files_seen, hovered_files) {
             self.overlays.set_toast(toast);
         }
@@ -5449,20 +5469,53 @@ fn staged_paths_text(paths: &[PathBuf]) -> (String, usize) {
     dropped_paths_text(paths)
 }
 
-/// Staging for image pastes: one unique file per paste.
-///
-/// Agent TUIs often read a pasted image path only when the user submits the
-/// line, which can be minutes and several pastes later. Keep every path this
-/// window created until shutdown. Exclusive creation avoids overwriting a path
-/// belonging to another window that happens to use the same process id.
+/// Per-window cap for files handed to a shell. Reject later images instead of
+/// deleting a path the consumer may still submit.
+const MAX_STAGED_PASTE_BYTES: u64 = 512 * 1024 * 1024;
+/// Charge at least one typical filesystem allocation unit per PNG so repeated
+/// tiny images cannot bypass the aggregate disk budget through file overhead.
+const STAGED_PASTE_FILE_OVERHEAD_BYTES: u64 = 4096;
+const PASTE_STAGING_BUDGET_ERROR: &str =
+    "Image staging reached its 512 MiB limit. Close this window to release staged images";
+
+/// Keep temp scans and work within one dead owner's directory bounded.
+const PASTE_PRUNE_SCAN_LIMIT: usize = 2000;
+const PASTE_OWNER_PRUNE_SCAN_LIMIT: usize = 2000;
+
+const PASTE_OWNER_DIR_PREFIX: &str = "illness-paste-owner-";
+const PASTE_OWNER_MARKER: &str = ".owner.lock";
+const PASTE_OWNER_PENDING_MARKER: &str = ".owner.pending";
+const PASTE_OWNER_MARKER_MAGIC: &str = "ILLNESS_PASTE_OWNER_V1";
+
+static NEXT_PASTE_OWNER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+/// The locked marker distinguishes a live staging owner from crash leftovers.
+#[derive(Debug)]
+struct PasteOwner {
+    dir: PathBuf,
+    lock_path: PathBuf,
+    pending_path: PathBuf,
+    /// Held until every handed-out PNG has been removed.
+    _lock_file: File,
+}
+
+#[derive(Debug)]
+struct StagedPasteFile {
+    path: PathBuf,
+    budget_bytes: u64,
+}
+
+/// Image paths stay valid for a window's lifetime. A unique owner directory
+/// isolates concurrent windows; its exclusive lock lets a later run remove
+/// only files left behind after that exact owner exits or crashes.
 #[derive(Debug)]
 struct PasteStaging {
     dir: PathBuf,
     pid: u32,
     counter: u64,
-    /// Only files successfully created by this owner; cleanup never removes a
-    /// path that merely collided with another instance's file.
-    files: Vec<PathBuf>,
+    owner: Option<PasteOwner>,
+    files: Vec<StagedPasteFile>,
+    staged_bytes: u64,
 }
 
 impl PasteStaging {
@@ -5471,25 +5524,62 @@ impl PasteStaging {
             dir: std::env::temp_dir(),
             pid: std::process::id(),
             counter: 0,
+            owner: None,
             files: Vec::new(),
+            staged_bytes: 0,
         }
     }
 
-    /// The next candidate name. A collision is retried by `write_png`.
+    fn ensure_owner(&mut self) -> Result<(), String> {
+        if self.owner.is_none() {
+            self.owner = Some(create_paste_owner(&self.dir, self.pid)?);
+        }
+        Ok(())
+    }
+
+    /// The next candidate inside this owner's private directory. A collision
+    /// is retried by `write_png` without touching the existing file.
     fn next_path(&mut self) -> Result<PathBuf, String> {
         self.counter = self
             .counter
             .checked_add(1)
             .ok_or_else(|| "ran out of unique image staging names".to_owned())?;
-        Ok(self
-            .dir
-            .join(format!("illness-paste-{}-{}.png", self.pid, self.counter)))
+        let owner_dir = self
+            .owner
+            .as_ref()
+            .map(|owner| owner.dir.clone())
+            .ok_or_else(|| "image staging owner is unavailable".to_owned())?;
+        Ok(owner_dir.join(format!("illness-paste-{}.png", self.counter)))
     }
 
-    /// Exclusively create a shell-safe name, retrying names owned by another
-    /// window or left behind by a previous run. A partial failed write is
-    /// removed only after this call created it.
+    /// Exclusively create a shell-safe name. Once the byte budget is reached,
+    /// later pastes fail visibly while all paths already sent remain readable.
     fn write_png(&mut self, bytes: &[u8]) -> Result<PathBuf, String> {
+        let image_bytes =
+            u64::try_from(bytes.len()).map_err(|_| "image staging size is too large".to_owned())?;
+        let budget_bytes = image_bytes
+            .checked_add(STAGED_PASTE_FILE_OVERHEAD_BYTES)
+            .ok_or_else(|| PASTE_STAGING_BUDGET_ERROR.to_owned())?;
+        let staged_bytes = self
+            .staged_bytes
+            .checked_add(budget_bytes)
+            .filter(|total| *total <= MAX_STAGED_PASTE_BYTES)
+            .ok_or_else(|| PASTE_STAGING_BUDGET_ERROR.to_owned())?;
+
+        // The owner id contains only safe ASCII. Check the temp root before
+        // creating any owner metadata or image files.
+        let path_probe = self
+            .dir
+            .join("illness-paste-owner-1-1-1")
+            .join("illness-paste-1.png");
+        if dropped_path(&path_probe).is_none() {
+            return Err(
+                "the temporary path contains characters that cannot be safely quoted for the shell"
+                    .to_owned(),
+            );
+        }
+
+        self.ensure_owner()?;
         loop {
             let path = self.next_path()?;
             if dropped_path(&path).is_none() {
@@ -5499,29 +5589,73 @@ impl PasteStaging {
                 );
             }
 
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
+            let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(error.to_string()),
             };
-            if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
+            if let Err(error) = file.write_all(bytes) {
                 drop(file);
-                let _ = std::fs::remove_file(&path);
+                if let Err(remove_error) = std::fs::remove_file(&path)
+                    && remove_error.kind() != std::io::ErrorKind::NotFound
+                {
+                    let partial_bytes = std::fs::metadata(&path)
+                        .map(|metadata| metadata.len())
+                        .unwrap_or(0)
+                        .saturating_add(STAGED_PASTE_FILE_OVERHEAD_BYTES);
+                    self.files.push(StagedPasteFile {
+                        path,
+                        budget_bytes: partial_bytes,
+                    });
+                    self.staged_bytes = self.staged_bytes.saturating_add(partial_bytes);
+                }
                 return Err(error.to_string());
             }
-            self.files.push(path.clone());
+            drop(file);
+            self.files.push(StagedPasteFile {
+                path: path.clone(),
+                budget_bytes,
+            });
+            self.staged_bytes = staged_bytes;
             return Ok(path);
         }
     }
 
-    /// Delete every staged file this owner successfully created.
+    /// Delete this owner's staged files. Keep the lock marker if any file
+    /// cannot be removed so a later startup can safely retry after a crash.
     fn discard(&mut self) {
-        for path in self.files.drain(..) {
-            let _ = std::fs::remove_file(path);
+        let mut remaining = Vec::new();
+        for staged in self.files.drain(..) {
+            match std::fs::remove_file(&staged.path) {
+                Ok(()) => self.staged_bytes = self.staged_bytes.saturating_sub(staged.budget_bytes),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    self.staged_bytes = self.staged_bytes.saturating_sub(staged.budget_bytes)
+                }
+                Err(_) => remaining.push(staged),
+            }
+        }
+        self.files = remaining;
+
+        if self.files.is_empty()
+            && let Some(owner) = self.owner.take()
+        {
+            let dir = owner.dir.clone();
+            let lock_path = owner.lock_path.clone();
+            let pending_path = owner.pending_path.clone();
+            drop(owner);
+            let pending_removed = match std::fs::remove_file(pending_path) {
+                Ok(()) => true,
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+            };
+            if pending_removed {
+                let marker_removed = match std::fs::remove_file(lock_path) {
+                    Ok(()) => true,
+                    Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                };
+                if marker_removed {
+                    let _ = std::fs::remove_dir(dir);
+                }
+            }
         }
     }
 }
@@ -5530,6 +5664,222 @@ impl Drop for PasteStaging {
     fn drop(&mut self) {
         self.discard();
     }
+}
+
+/// Create and lock a private owner directory before publishing its marker.
+/// The pending file is invisible to the pruner; a rename publishes the
+/// already-locked marker so cleanup cannot win an initialization
+/// race and mistake a live owner for a crash leftover. Rename also works on
+/// temp filesystems that do not support hard links.
+fn create_paste_owner(root: &Path, pid: u32) -> Result<PasteOwner, String> {
+    loop {
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let sequence = NEXT_PASTE_OWNER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{pid:x}-{since_epoch:x}-{sequence:x}");
+        let dir = root.join(format!("{PASTE_OWNER_DIR_PREFIX}{id}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        }
+
+        let pending_path = dir.join(PASTE_OWNER_PENDING_MARKER);
+        let lock_path = dir.join(PASTE_OWNER_MARKER);
+        let mut lock_file = match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&pending_path)
+        {
+            Ok(file) => file,
+            Err(error) => {
+                let _ = std::fs::remove_dir(&dir);
+                return Err(error.to_string());
+            }
+        };
+
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Do not unlink a file another handle may have locked.
+                drop(lock_file);
+                return Err("could not acquire the image staging owner lock".to_owned());
+            }
+            Err(error) => {
+                drop(lock_file);
+                let _ = std::fs::remove_file(&pending_path);
+                let _ = std::fs::remove_dir(&dir);
+                return Err(error.to_string());
+            }
+        }
+
+        let marker = format!("{PASTE_OWNER_MARKER_MAGIC}\n{id}\n");
+        if let Err(error) = lock_file
+            .write_all(marker.as_bytes())
+            .and_then(|()| lock_file.sync_all())
+        {
+            drop(lock_file);
+            let _ = std::fs::remove_file(&pending_path);
+            let _ = std::fs::remove_dir(&dir);
+            return Err(error.to_string());
+        }
+        if let Err(error) = std::fs::rename(&pending_path, &lock_path) {
+            drop(lock_file);
+            let _ = std::fs::remove_file(&pending_path);
+            let _ = std::fs::remove_dir(&dir);
+            return Err(error.to_string());
+        }
+
+        return Ok(PasteOwner {
+            dir,
+            lock_path,
+            pending_path,
+            _lock_file: lock_file,
+        });
+    }
+}
+
+fn paste_owner_id_from_dir_name(name: &str) -> Option<&str> {
+    let id = name.strip_prefix(PASTE_OWNER_DIR_PREFIX)?;
+    let mut parts = id.split('-');
+    let valid_hex =
+        |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_hexdigit());
+    (parts.next().is_some_and(valid_hex)
+        && parts.next().is_some_and(valid_hex)
+        && parts.next().is_some_and(valid_hex)
+        && parts.next().is_none())
+    .then_some(id)
+}
+
+fn paste_owner_marker_matches(file: &mut File, id: &str) -> bool {
+    if file
+        .metadata()
+        .map_or(true, |metadata| metadata.len() > 256)
+        || file.seek(SeekFrom::Start(0)).is_err()
+    {
+        return false;
+    }
+    let mut contents = String::new();
+    file.read_to_string(&mut contents).is_ok()
+        && contents == format!("{PASTE_OWNER_MARKER_MAGIC}\n{id}\n")
+}
+
+fn staged_paste_image_name(name: &str) -> bool {
+    let Some(counter) = name
+        .strip_prefix("illness-paste-")
+        .and_then(|name| name.strip_suffix(".png"))
+    else {
+        return false;
+    };
+    !counter.is_empty() && counter.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Remove PNGs only from an owner directory whose marker lock can be acquired
+/// and whose contents match its generated owner token. Failed deletions retain
+/// the marker for a later retry.
+fn prune_stale_paste_images(dir: &Path, max_entries: usize) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let entries: Vec<_> = entries.take(max_entries).flatten().collect();
+    let mut pruned = 0;
+    let mut owner_entry_budget = PASTE_OWNER_PRUNE_SCAN_LIMIT;
+
+    for entry in entries {
+        if owner_entry_budget == 0 {
+            break;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        let Some(id) = paste_owner_id_from_dir_name(&name) else {
+            continue;
+        };
+
+        let owner_dir = entry.path();
+        let lock_path = owner_dir.join(PASTE_OWNER_MARKER);
+        let pending_path = owner_dir.join(PASTE_OWNER_PENDING_MARKER);
+        let marker_type =
+            std::fs::symlink_metadata(&lock_path).map(|metadata| metadata.file_type());
+        if !marker_type.is_ok_and(|kind| kind.is_file() && !kind.is_symlink()) {
+            continue;
+        }
+        let Ok(mut lock_file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+            continue;
+        };
+        if lock_file.try_lock().is_err() || !paste_owner_marker_matches(&mut lock_file, id) {
+            continue;
+        }
+
+        let Ok(inner_entries) = std::fs::read_dir(&owner_dir) else {
+            continue;
+        };
+        let mut clean_entries = Vec::new();
+        let mut complete = true;
+        for item in inner_entries.take(owner_entry_budget + 1) {
+            match item {
+                Ok(inner) if clean_entries.len() < owner_entry_budget => clean_entries.push(inner),
+                Ok(_) => complete = false,
+                Err(_) => complete = false,
+            }
+        }
+        owner_entry_budget = owner_entry_budget.saturating_sub(clean_entries.len());
+
+        for inner in clean_entries {
+            let Some(inner_name) = inner.file_name().to_str().map(str::to_owned) else {
+                complete = false;
+                continue;
+            };
+            if inner_name == PASTE_OWNER_MARKER || inner_name == PASTE_OWNER_PENDING_MARKER {
+                continue;
+            }
+            let Ok(inner_type) = inner.file_type() else {
+                complete = false;
+                continue;
+            };
+            if !inner_type.is_file()
+                || inner_type.is_symlink()
+                || !staged_paste_image_name(&inner_name)
+            {
+                complete = false;
+                continue;
+            }
+            match std::fs::remove_file(inner.path()) {
+                Ok(()) => pruned += 1,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => complete = false,
+            }
+        }
+
+        if !complete {
+            continue;
+        }
+        drop(lock_file);
+        let pending_removed = match std::fs::remove_file(&pending_path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if !pending_removed {
+            continue;
+        }
+        let marker_removed = match std::fs::remove_file(&lock_path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        };
+        if marker_removed {
+            let _ = std::fs::remove_dir(owner_dir);
+        }
+    }
+    pruned
 }
 
 /// Largest clipboard image that is staged for a paste, in pixels. Encoding is
@@ -8226,7 +8576,9 @@ mod tests {
             dir: dir.to_path_buf(),
             pid,
             counter: 0,
+            owner: None,
             files: Vec::new(),
+            staged_bytes: 0,
         }
     }
 
@@ -8258,35 +8610,101 @@ mod tests {
     }
 
     #[test]
-    fn staging_instances_retry_collisions_and_cleanup_only_owned_files() {
+    fn staging_retries_collisions_without_overwriting_or_deleting_them() {
         let dir =
             std::env::temp_dir().join(format!("illness-paste-collision-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp test dir");
-        let mut first_owner = test_staging(&dir, 4242);
-        let mut second_owner = test_staging(&dir, 4242);
-
-        let first = first_owner
-            .write_png(b"first owner")
-            .expect("first owner write");
-        let second = second_owner
-            .write_png(b"second owner")
-            .expect("retry past first owner's path");
+        let mut staging = test_staging(&dir, 4242);
+        let first = staging.write_png(b"first").expect("first write");
+        let owner_dir = staging.owner.as_ref().expect("owner created").dir.clone();
+        let collision = owner_dir.join("illness-paste-2.png");
+        std::fs::write(&collision, b"another file").expect("pre-existing collision");
+        let second = staging
+            .write_png(b"second")
+            .expect("retry past the colliding path");
         assert_ne!(first, second);
-        assert_eq!(std::fs::read(&first).expect("first file"), b"first owner");
+        assert_eq!(std::fs::read(&first).expect("first file"), b"first");
+        assert_eq!(std::fs::read(&second).expect("second file"), b"second");
         assert_eq!(
-            std::fs::read(&second).expect("second file"),
-            b"second owner"
+            std::fs::read(&collision).expect("collision stays intact"),
+            b"another file"
         );
 
-        first_owner.discard();
+        staging.discard();
         assert!(!first.exists(), "owner removes its own file");
         assert_eq!(
-            std::fs::read(&second).expect("other owner's file stays live"),
-            b"second owner"
+            std::fs::read(&collision).expect("collision is not owned by this staging window"),
+            b"another file"
         );
-        second_owner.discard();
-        assert!(!second.exists(), "the second owner cleans up its own file");
+        assert!(!second.exists());
+        std::fs::remove_file(&collision).expect("remove test collision");
+        std::fs::remove_dir(&owner_dir).expect("remove test owner directory");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cleanup_keeps_live_owner_and_removes_only_dead_same_pid_owner() {
+        let dir = std::env::temp_dir().join(format!("illness-paste-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp test dir");
+
+        let live_owner = create_paste_owner(&dir, 4242).expect("live owner");
+        let live_image = live_owner.dir.join("illness-paste-1.png");
+        std::fs::write(&live_image, b"live image").expect("live image");
+
+        // Reusing the same PID cannot make the new owner look live or stale:
+        // the separate token and its OS lock identify the owner instance.
+        let dead_owner = create_paste_owner(&dir, 4242).expect("dead owner");
+        assert_ne!(dead_owner.dir, live_owner.dir);
+        let dead_dir = dead_owner.dir.clone();
+        let dead_image = dead_dir.join("illness-paste-1.png");
+        std::fs::write(&dead_image, b"crash leftover").expect("dead image");
+        drop(dead_owner); // Simulate the OS releasing a crashed process's lock.
+
+        assert_eq!(prune_stale_paste_images(&dir, PASTE_PRUNE_SCAN_LIMIT), 1);
+        assert!(live_image.exists(), "a held owner lock protects live files");
+        assert!(
+            !dead_image.exists(),
+            "a released owner lock proves this file is stale"
+        );
+        assert!(
+            !dead_dir.exists(),
+            "the empty dead owner directory is removed"
+        );
+
+        drop(live_owner);
+        assert_eq!(prune_stale_paste_images(&dir, PASTE_PRUNE_SCAN_LIMIT), 1);
+        assert!(!live_image.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_cleanup_keeps_the_marker_when_owner_directory_has_unknown_files() {
+        let dir =
+            std::env::temp_dir().join(format!("illness-paste-unknown-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp test dir");
+
+        let owner = create_paste_owner(&dir, 4242).expect("owner");
+        let owner_dir = owner.dir.clone();
+        let image = owner_dir.join("illness-paste-1.png");
+        let unknown = owner_dir.join("keep-me.txt");
+        std::fs::write(&image, b"crash leftover").expect("staged image");
+        std::fs::write(&unknown, b"unrecognized entry").expect("unknown file");
+        drop(owner);
+
+        assert_eq!(prune_stale_paste_images(&dir, PASTE_PRUNE_SCAN_LIMIT), 1);
+        assert!(!image.exists(), "recognized staged PNG is removed");
+        assert!(unknown.exists(), "unrecognized files are preserved");
+        assert!(
+            owner_dir.join(PASTE_OWNER_MARKER).exists(),
+            "owner marker stays so cleanup can be retried"
+        );
+
+        std::fs::remove_file(&unknown).expect("remove unknown file");
+        assert_eq!(prune_stale_paste_images(&dir, PASTE_PRUNE_SCAN_LIMIT), 0);
+        assert!(!owner_dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8301,6 +8719,10 @@ mod tests {
             .expect_err("unsafe path refused");
         assert!(error.contains("cannot be safely quoted for the shell"));
         assert!(staging.files.is_empty(), "nothing was staged");
+        assert!(
+            staging.owner.is_none(),
+            "unsafe root creates no owner marker"
+        );
         assert_eq!(
             std::fs::read_dir(&dir).expect("temp dir").count(),
             0,
@@ -8316,11 +8738,41 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp test dir");
         let mut staging = test_staging(&dir, 4243);
         let kept = staging.write_png(b"one").expect("first write");
-        // A missing parent makes the next candidate fail without touching the
-        // first staged file.
-        staging.dir = dir.join("missing-parent");
+        // Exhausting the monotonic name source fails without touching earlier
+        // paths (the limit is unreachable in normal use).
+        staging.counter = u64::MAX;
         assert!(staging.write_png(b"two").is_err());
         assert!(kept.exists(), "a failed write deletes nothing");
+        assert_eq!(std::fs::read(&kept).expect("kept image"), b"one");
+        staging.discard();
+        assert!(!kept.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_byte_budget_rejects_new_images_without_removing_existing_paths() {
+        let dir = std::env::temp_dir().join(format!("illness-paste-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp test dir");
+        let mut staging = test_staging(&dir, 4244);
+        let kept = staging.write_png(b"kept image").expect("first image");
+        staging.staged_bytes = MAX_STAGED_PASTE_BYTES;
+
+        let error = staging
+            .write_png(b"new image")
+            .expect_err("the per-window budget refuses another image");
+        assert_eq!(error, PASTE_STAGING_BUDGET_ERROR);
+        assert_eq!(staging.counter, 1, "refusal happens before path creation");
+        assert_eq!(
+            std::fs::read(&kept).expect("previous path stays readable"),
+            b"kept image"
+        );
+        assert_eq!(
+            staging.files.len(),
+            1,
+            "the handed-out path remains tracked"
+        );
+
         staging.discard();
         assert!(!kept.exists());
         let _ = std::fs::remove_dir_all(&dir);
