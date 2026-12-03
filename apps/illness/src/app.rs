@@ -2890,10 +2890,11 @@ impl IllnessApp {
         self.paste_quoted_paths(text, skipped)
     }
 
-    /// Paste paths this process generated, bypassing the drop filter.
+    /// Paste paths this process generated, using the same shell-safe quoting
+    /// rules as dropped paths.
     fn paste_generated_paths(&mut self, paths: &[PathBuf]) -> bool {
-        let text = staged_paths_text(paths);
-        self.paste_quoted_paths(text, 0)
+        let (text, skipped) = staged_paths_text(paths);
+        self.paste_quoted_paths(text, skipped)
     }
 
     /// Write already-quoted paths, toasting any that the filter skipped.
@@ -5466,19 +5467,9 @@ fn dropped_paths_text(paths: &[PathBuf]) -> (String, usize) {
     (text, skipped)
 }
 
-/// The paste text for generated staging files.
-///
-/// These names are ours, so the shell-hostile filter does not apply: a temp
-/// directory containing `$`, `!`, backtick or `%` must not turn an image paste
-/// into a "cannot be quoted" skip. Everything is skipped instead only when the
-/// name is not valid UTF-8.
-fn staged_paths_text(paths: &[PathBuf]) -> String {
-    paths
-        .iter()
-        .filter_map(|path| path.to_str())
-        .map(quoted_path)
-        .collect::<Vec<_>>()
-        .join(" ")
+/// Format generated paths with the same shell-safe rules as dropped paths.
+fn staged_paths_text(paths: &[PathBuf]) -> (String, usize) {
+    dropped_paths_text(paths)
 }
 
 /// Staging for image pastes: one unique file per process and paste.
@@ -8429,16 +8420,15 @@ mod tests {
     }
 
     #[test]
-    fn generated_staging_paths_skip_the_shell_filter() {
-        // `%TEMP%` may legitimately contain a character the drop filter
-        // rejects; our own generated names must still be pasted.
-        let path = PathBuf::from("temp$dir!with`odd/illness-paste-1-1.png");
-        assert_eq!(dropped_path(&path), None);
+    fn generated_staging_paths_use_the_shell_safe_filter() {
+        let unsafe_path = PathBuf::from("temp$dir!with`odd/illness-paste-1-1.png");
+        assert_eq!(staged_paths_text(&[unsafe_path]), (String::new(), 1));
+
+        let safe_path = PathBuf::from("some temp/illness-paste-1-1.png");
         assert_eq!(
-            staged_paths_text(std::slice::from_ref(&path)),
-            format!("\"{}\"", path.display())
+            staged_paths_text(std::slice::from_ref(&safe_path)),
+            (format!("\"{}\"", safe_path.display()), 0)
         );
-        assert_eq!(staged_paths_text(&[]), "");
     }
 
     #[test]
