@@ -3187,6 +3187,7 @@ fn close_confirmation_message(tab_count: usize) -> String {
 const CONFIRM_CARD_WIDTH: f32 = 480.0;
 const CONFIRM_MARGIN: f32 = 26.0;
 const CONFIRM_BUTTON_HEIGHT: f32 = 34.0;
+const CONFIRM_BUTTON_WIDTH: f32 = 112.0;
 
 fn confirm_close_card_height(title_height: f32, message_height: f32) -> f32 {
     CONFIRM_MARGIN * 2.0 + title_height + 10.0 + message_height + 24.0 + CONFIRM_BUTTON_HEIGHT
@@ -3272,16 +3273,25 @@ fn show_confirm_close(
                     ui.style()
                         .visuals
                         .window_shadow
-                        .as_shape(card, tokens.radius_lg),
+                        .as_shape(card, tokens.radius_md),
                 ));
                 ui.painter()
-                    .rect_filled(card, tokens.radius_lg, tokens.bg_elev);
+                    .rect_filled(card, tokens.radius_md, tokens.bg_elev);
                 ui.painter().rect_stroke(
                     card,
-                    tokens.radius_lg,
+                    tokens.radius_md,
                     Stroke::new(1.0, tokens.card_border),
                     StrokeKind::Inside,
                 );
+                let dialog = ui.interact(
+                    card,
+                    Id::unique("illness_confirm_close_accessibility"),
+                    Sense::hover(),
+                );
+                dialog.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Dialog, true, title));
+                ctx.accesskit_node_builder(dialog.id, |node| {
+                    node.set_description(message.clone());
+                });
 
                 let mut content = ui.new_child(
                     egui::UiBuilder::new()
@@ -3293,24 +3303,11 @@ fn show_confirm_close(
                     ui.set_width(content_width);
                     ui.spacing_mut().item_spacing.y = 0.0;
 
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                        ui.painter()
-                            .circle_filled(dot_rect.center(), 5.5, tokens.danger);
-
-                        ui.label(
-                            RichText::new(title)
-                                .size(design::snap_ui_size(
-                                    tokens.font_title + 2.0,
-                                    ui.ctx().pixels_per_point(),
-                                ))
-                                .strong()
-                                .color(tokens.text),
-                        );
-                    });
+                    ui.label(
+                        RichText::new(title)
+                            .font(semibold_font(ui, tokens.font_title + 2.0))
+                            .color(tokens.text),
+                    );
 
                     ui.add_space(8.0);
 
@@ -3330,7 +3327,7 @@ fn show_confirm_close(
                             ui,
                             tokens,
                             primary_label,
-                            Vec2::new(124.0, CONFIRM_BUTTON_HEIGHT),
+                            Vec2::new(CONFIRM_BUTTON_WIDTH, CONFIRM_BUTTON_HEIGHT),
                             confirm_close_primary_id(),
                         );
                         // The card takes the keyboard when it appears, so Enter
@@ -3353,7 +3350,7 @@ fn show_confirm_close(
                             tokens,
                             "Cancel",
                             false,
-                            Vec2::new(84.0, CONFIRM_BUTTON_HEIGHT),
+                            Vec2::new(CONFIRM_BUTTON_WIDTH, CONFIRM_BUTTON_HEIGHT),
                         )
                         .clicked()
                         {
@@ -3756,11 +3753,15 @@ fn semibold_font(ui: &Ui, size: f32) -> FontId {
 }
 
 fn paint_focus_ring(ui: &Ui, tokens: &Tokens, rect: Rect, radius: f32, response: &Response) {
+    paint_focus_ring_color(ui, tokens.accent, rect, radius, response);
+}
+
+fn paint_focus_ring_color(ui: &Ui, color: Color32, rect: Rect, radius: f32, response: &Response) {
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect.shrink(2.0),
             radius,
-            Stroke::new(2.0, tokens.accent),
+            Stroke::new(2.0, color),
             StrokeKind::Inside,
         );
     }
@@ -3944,9 +3945,9 @@ fn danger_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2, id: Id) 
         StrokeKind::Inside,
     );
 
-    // The card focuses this button when it opens, so the ring must stay
-    // visible whenever it owns the keyboard.
-    paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
+    // Use the neutral foreground for the focus ring so the destructive red
+    // button does not carry an unrelated accent color around its edge.
+    paint_focus_ring_color(ui, tokens.text, rect, tokens.radius_sm, &response);
 
     ui.painter().text(
         rect.center(),
@@ -5041,6 +5042,18 @@ mod tests {
         assert_eq!(primary.role(), egui::accesskit::Role::Button);
         assert_eq!(primary.label(), Some("Close Tab"));
         assert!(primary.supports_action(egui::accesskit::Action::Click));
+        let dialog = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| {
+                node.role() == egui::accesskit::Role::Dialog && node.label() == Some("Close tab?")
+            })
+            .expect("the confirmation surface is an accessible dialog");
+        assert_eq!(
+            dialog.description(),
+            Some("This tab has a running session. Closing it ends that session.")
+        );
         let cancel = update
             .nodes
             .iter()
