@@ -1760,7 +1760,7 @@ pub fn show_settings_panel(
                             .max_height(ui.available_height())
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 6.0;
+                                ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.add_space(2.0);
 
                                 changed |= appearance_section(
@@ -3456,14 +3456,23 @@ fn setting_card<R>(
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(desired_width, min_height), Sense::hover());
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+    if let Some(description) = description {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(description.to_owned());
+        });
+    }
 
-    ui.painter()
-        .rect_filled(rect, tokens.radius_md, tokens.card_bg);
-    ui.painter().rect_stroke(
-        rect,
-        tokens.radius_md,
-        Stroke::new(1.0, tokens.card_border),
-        StrokeKind::Inside,
+    // Settings rows share a quiet page surface and use a fine divider between
+    // options. Controls keep their own filled surface and stroke, so each row
+    // stays easy to scan without wrapping every setting in another card.
+    let divider = design::mix(tokens.border, tokens.bg, 0.45);
+    ui.painter().rect_filled(
+        Rect::from_min_size(
+            Pos2::new(rect.left() + 16.0, rect.bottom() - 1.0),
+            Vec2::new((rect.width() - 32.0).max(0.0), 1.0),
+        ),
+        0.0,
+        divider,
     );
 
     let controls_width = 340.0_f32.min(rect.width() * 0.55);
@@ -4800,6 +4809,18 @@ mod tests {
         assert!(
             find("Decrease Font Size", egui::accesskit::Role::Button)
                 .supports_action(egui::accesskit::Action::Click)
+        );
+        let theme_row = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| {
+                node.role() == egui::accesskit::Role::Label && node.value() == Some("Theme")
+            })
+            .expect("the Theme row is exposed as a label value");
+        assert_eq!(
+            theme_row.description(),
+            Some("Application color palette across windows and tabs")
         );
         find("Theme", egui::accesskit::Role::ComboBox);
         find("Background Opacity", egui::accesskit::Role::Slider);
