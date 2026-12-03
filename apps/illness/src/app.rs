@@ -2488,8 +2488,7 @@ impl IllnessApp {
         }
         self.saved = true;
 
-        // The staged paste images exist only for this run; remove the ring on
-        // exit instead of leaving it for the next startup prune.
+        // Remove the staged image files this window still owns.
         self.paste_staging.discard();
 
         for entry in &self.tabs {
@@ -5472,23 +5471,21 @@ fn staged_paths_text(paths: &[PathBuf]) -> (String, usize) {
     dropped_paths_text(paths)
 }
 
-/// Staging for image pastes: one unique file per process and paste.
+/// Staging for image pastes: one unique file per paste.
 ///
-/// The last [`STAGED_PASTE_RING`] paths are kept readable, not just the newest:
-/// an agent TUI (Claude Code, Codex) receives the path as text and only reads it
-/// when the user submits the line, which can be minutes and several pastes
-/// later. A fixed name would rewrite an image path already sent to a TUI and
-/// would make two windows race.
+/// Exclusive creation avoids overwriting a path belonging to another window
+/// that happens to use the same process id.
 #[derive(Debug)]
 struct PasteStaging {
     dir: PathBuf,
     pid: u32,
     counter: u64,
-    /// Oldest first; every entry is still on disk until it leaves the ring.
+    /// Only files successfully created by this owner; cleanup never removes a
+    /// path that merely collided with another instance's file.
     ring: VecDeque<PathBuf>,
 }
 
-/// Staged images kept on disk. Bounds disk use to eight PNGs per window.
+/// Bounds staged image files per window.
 const STAGED_PASTE_RING: usize = 8;
 
 impl PasteStaging {
@@ -5501,31 +5498,55 @@ impl PasteStaging {
         }
     }
 
-    /// The next unique name. The process id separates windows; the counter
-    /// separates pastes inside one window.
-    fn next_path(&mut self) -> PathBuf {
-        self.counter = self.counter.wrapping_add(1);
-        self.dir
-            .join(format!("illness-paste-{}-{}.png", self.pid, self.counter))
+    /// The next candidate name. A collision is retried by `write_png`.
+    fn next_path(&mut self) -> Result<PathBuf, String> {
+        self.counter = self
+            .counter
+            .checked_add(1)
+            .ok_or_else(|| "ran out of unique image staging names".to_owned())?;
+        Ok(self
+            .dir
+            .join(format!("illness-paste-{}-{}.png", self.pid, self.counter)))
     }
 
-    /// Write `bytes` to a fresh name and add it to the ring.
-    ///
-    /// Nothing is deleted unless this write succeeded: a failed write leaves
-    /// every path already handed to a shell readable.
+    /// Exclusively create a shell-safe name, retrying names owned by another
+    /// window or left behind by a previous run. A partial failed write is
+    /// removed only after this call created it.
     fn write_png(&mut self, bytes: &[u8]) -> Result<PathBuf, String> {
-        let path = self.next_path();
-        std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
-        self.ring.push_back(path.clone());
-        while self.ring.len() > STAGED_PASTE_RING {
-            if let Some(oldest) = self.ring.pop_front() {
-                let _ = std::fs::remove_file(oldest);
+        loop {
+            let path = self.next_path()?;
+            if dropped_path(&path).is_none() {
+                return Err(
+                    "the temporary path contains characters that cannot be safely quoted for the shell"
+                        .to_owned(),
+                );
             }
+
+            let mut file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.to_string()),
+            };
+            if let Err(error) = std::io::Write::write_all(&mut file, bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(error.to_string());
+            }
+            self.ring.push_back(path.clone());
+            while self.ring.len() > STAGED_PASTE_RING {
+                if let Some(oldest) = self.ring.pop_front() {
+                    let _ = std::fs::remove_file(oldest);
+                }
+            }
+            return Ok(path);
         }
-        Ok(path)
     }
 
-    /// Delete every staged file this process still owns.
+    /// Delete every staged file this owner successfully created.
     fn discard(&mut self) {
         for path in self.ring.drain(..) {
             let _ = std::fs::remove_file(path);
@@ -8273,44 +8294,85 @@ mod tests {
             dir: dir.to_path_buf(),
             pid,
             counter: 0,
-            ring: std::collections::VecDeque::new(),
+            ring: VecDeque::new(),
         }
     }
 
     #[test]
-    fn image_pastes_stage_unique_files_and_keep_the_last_eight() {
+    fn image_pastes_stage_unique_paths_until_owner_shutdown() {
         let dir = std::env::temp_dir().join(format!("illness-paste-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp test dir");
         let mut staging = test_staging(&dir, 4242);
-        let first = staging.write_png(b"one").expect("first write");
-        let second = staging.write_png(b"two").expect("second write");
-        assert_ne!(first, second, "every paste gets its own path");
-        assert!(
-            first.exists(),
-            "a path already typed into a TUI stays readable"
-        );
-        assert_eq!(std::fs::read(&second).expect("second file"), b"two");
-        let name = second.file_name().and_then(|name| name.to_str()).unwrap();
-        assert!(name.starts_with("illness-paste-4242-"), "{name}");
-        assert!(name.ends_with(".png"), "{name}");
-        let mut staged = vec![first, second];
-        while staged.len() < STAGED_PASTE_RING {
-            staged.push(staging.write_png(b"x").expect("write"));
-        }
-        assert!(
-            staged.iter().all(|path| path.exists()),
-            "the ring keeps every recent paste"
-        );
-        let oldest = staged.remove(0);
-        let overflow = staging.write_png(b"y").expect("write past the ring");
-        assert!(!oldest.exists(), "only the oldest leaves the ring");
+        let staged: Vec<_> = (0..2)
+            .map(|index| staging.write_png(format!("image-{index}").as_bytes()))
+            .collect::<Result<_, _>>()
+            .expect("all image paths stay staged");
+        assert_eq!(staged.len(), 2);
         assert!(staged.iter().all(|path| path.exists()));
+        for (index, path) in staged.iter().enumerate() {
+            assert_eq!(
+                std::fs::read(path).expect("staged file"),
+                format!("image-{index}").as_bytes(),
+                "a path already typed into a TUI remains readable after later pastes"
+            );
+        }
         staging.discard();
-        assert!(!overflow.exists(), "exit removes the staged files");
         assert!(
             staged.iter().all(|path| !path.exists()),
-            "exit removes the whole ring"
+            "shutdown cleans up"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staging_instances_retry_collisions_and_cleanup_only_owned_files() {
+        let dir =
+            std::env::temp_dir().join(format!("illness-paste-collision-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp test dir");
+        let mut first_owner = test_staging(&dir, 4242);
+        let mut second_owner = test_staging(&dir, 4242);
+
+        let first = first_owner
+            .write_png(b"first owner")
+            .expect("first owner write");
+        let second = second_owner
+            .write_png(b"second owner")
+            .expect("retry past first owner's path");
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(&first).expect("first file"), b"first owner");
+        assert_eq!(
+            std::fs::read(&second).expect("second file"),
+            b"second owner"
+        );
+
+        first_owner.discard();
+        assert!(!first.exists(), "owner removes its own file");
+        assert_eq!(
+            std::fs::read(&second).expect("other owner's file stays live"),
+            b"second owner"
+        );
+        second_owner.discard();
+        assert!(!second.exists(), "the second owner cleans up its own file");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shell_hostile_temp_paths_are_rejected_before_staging() {
+        let dir = std::env::temp_dir().join(format!("illness-paste-$temp!-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp test dir");
+        let mut staging = test_staging(&dir, 4242);
+        let error = staging
+            .write_png(b"image")
+            .expect_err("unsafe path refused");
+        assert!(error.contains("cannot be safely quoted for the shell"));
+        assert!(staging.ring.is_empty(), "nothing was staged");
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("temp dir").count(),
+            0,
+            "unsafe name was rejected before creating a file"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8322,9 +8384,9 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("temp test dir");
         let mut staging = test_staging(&dir, 4243);
         let kept = staging.write_png(b"one").expect("first write");
-        // A directory where the next file must go makes that write fail.
-        let blocked = dir.join(format!("illness-paste-4243-{}.png", staging.counter + 1));
-        std::fs::create_dir(&blocked).expect("blocking dir");
+        // A missing parent makes the next candidate fail without touching the
+        // first staged file.
+        staging.dir = dir.join("missing-parent");
         assert!(staging.write_png(b"two").is_err());
         assert!(kept.exists(), "a failed write deletes nothing");
         staging.discard();
