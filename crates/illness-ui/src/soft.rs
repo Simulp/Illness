@@ -1188,6 +1188,45 @@ mod tests {
         );
     }
 
+    /// TUI surfaces can set the same explicit background across adjacent
+    /// cells. The software compositor must cover their shared edge while
+    /// retaining the window material alpha.
+    #[test]
+    fn adjacent_explicit_background_cells_have_no_material_seams() {
+        let ctx = egui::Context::default();
+        let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let cell_width = metrics.width_px as usize;
+        let cell_height = metrics.height_px as usize;
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2((cell_width * 2) as f32, cell_height as f32),
+        );
+        let mut spec = themed_spec(rect, theme, &tokens);
+        spec.material = Material::Acrylic;
+        let mut snapshot = Snapshot::empty(2, 1);
+        let background = illness_term::Color::Indexed(234);
+        for cell in &mut snapshot.cells {
+            cell.bg = background;
+        }
+
+        let image = render_surface(&mut atlas, &snapshot, &spec).expect("software surface");
+        let alpha = design::material_alpha(spec.material);
+        let background_rgb = crate::terminal::cell_colors(&snapshot.cells[0], theme).1;
+        let expected = [
+            premultiply(background_rgb.r(), alpha),
+            premultiply(background_rgb.g(), alpha),
+            premultiply(background_rgb.b(), alpha),
+        ];
+        assert!(
+            image.pixels.iter().all(|pixel| {
+                pixel.a() == alpha && [pixel.r(), pixel.g(), pixel.b()] == expected
+            })
+        );
+    }
+
     #[test]
     fn soft_wide_highlight() {
         let ctx = egui::Context::default();
