@@ -640,6 +640,7 @@ pub fn show(
         Id::unique("illness_new_tab_menu_button"),
         Sense::CLICK,
     );
+    let chevron_id = chevron.id;
     chevron.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "New tab menu"));
     drop_stale_focus(&chevron);
     let chevron_hover = ctx.animate_bool_with_time(
@@ -769,6 +770,9 @@ pub fn show(
         let menu_x = menu_left(chevron_rect, bar);
         let menu = egui::Area::new(Id::unique("illness_new_tab_dropdown"))
             .order(Order::Foreground)
+            .role(egui::accesskit::Role::Menu)
+            .accessible_name("New tab menu")
+            .accessibility_parent(chevron_id)
             .fixed_pos(Pos2::new(menu_x, bar.bottom() + 4.0))
             .constrain_to(ctx.content_rect())
             .show(ctx, |ui| {
@@ -1400,7 +1404,7 @@ fn menu_item(
     if let Some(shortcut) = shortcut {
         let font = design::snapped_font(ui, 10.5);
         let galley = painter.layout_no_wrap(shortcut.to_owned(), font, tokens.text_dim);
-        let badge_size = galley.size() + Vec2::new(10.0, 4.0);
+        let badge_size = galley.size() + Vec2::new(8.0, 2.0);
         let badge_rect = Rect::from_min_size(
             Pos2::new(
                 rect.right() - badge_size.x - 8.0,
@@ -1409,10 +1413,9 @@ fn menu_item(
             badge_size,
         );
 
-        painter.rect_filled(badge_rect, tokens.radius_sm - 1.0, tokens.bg_sunken);
         painter.rect_stroke(
             badge_rect,
-            tokens.radius_sm - 1.0,
+            tokens.radius_xs,
             Stroke::new(1.0, tokens.border),
             StrokeKind::Inside,
         );
@@ -1438,6 +1441,13 @@ fn menu_item(
         tokens.text,
     );
 
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::MenuItem, ui.is_enabled(), label));
+    if let Some(shortcut) = shortcut {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description(shortcut.to_owned());
+        });
+    }
     response
 }
 
@@ -2568,6 +2578,7 @@ mod tests {
     #[test]
     fn dropdown_keeps_menu_width() {
         let ctx = egui::Context::default();
+        ctx.enable_accesskit();
         let tokens = Tokens::default();
         let tabs = vec![TabInfo::default()];
         let profiles = [Profile {
@@ -2606,6 +2617,44 @@ mod tests {
             "dropdown width {} should be {MENU_WIDTH}",
             rect.width()
         );
+        output.drop_without_applying_deltas();
+        output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |_| {
+                let _ = show(
+                    &ctx,
+                    &mut state,
+                    &tokens,
+                    &tabs,
+                    &profiles,
+                    0,
+                    Material::Solid,
+                );
+            },
+        );
+        let update = output
+            .platform_output
+            .accesskit_update
+            .take()
+            .expect("dropdown items export an accessibility tree");
+        assert!(
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::MenuItem
+                    && node.label() == Some("Settings")
+                    && node.description() == Some("Ctrl+,")
+            }),
+            "menu node missing: {:?}",
+            update
+                .nodes
+                .iter()
+                .map(|(_, node)| (node.role(), node.label(), node.description()))
+                .collect::<Vec<_>>()
+        );
+        output.textures_delta.clear();
     }
 
     #[test]

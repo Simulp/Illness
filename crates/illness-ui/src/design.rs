@@ -142,6 +142,7 @@ pub struct Tokens {
     pub gap_md: f32,
     pub gap_lg: f32,
 
+    pub radius_xs: f32,
     pub radius_sm: f32,
     pub radius_md: f32,
     pub radius_lg: f32,
@@ -251,6 +252,7 @@ impl Tokens {
 
             // Windows Fluent controls use a compact corner; larger surfaces
             // retain the softer 8/12 point radii below.
+            radius_xs: 2.0,
             radius_sm: 4.0,
             radius_md: 8.0,
             radius_lg: 12.0,
@@ -578,6 +580,7 @@ mod tests {
         let tokens = Tokens::from_theme(Theme::by_name("illness-dark"));
         assert_eq!(tokens.radius_sm, 4.0);
         assert_eq!(tokens.radius_md, 8.0);
+        assert_eq!(tokens.radius_xs, 2.0);
         assert_eq!(tokens.gap_xs, 4.0);
         assert_eq!(tokens.titlebar_h, 40.0);
         assert_eq!(tokens.tabbar_h, 34.0);

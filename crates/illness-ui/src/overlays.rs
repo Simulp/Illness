@@ -418,7 +418,8 @@ enum Command {
 #[derive(Debug, Clone)]
 struct PaletteItem {
     label: String,
-    hint: String,
+    shortcut: Option<String>,
+    detail: Option<String>,
     icon: Icon,
     command: Command,
 }
@@ -463,44 +464,53 @@ fn palette_items(
     let mut items = vec![
         PaletteItem {
             label: "New Tab".to_string(),
-            hint: shortcut_hint(bindings, "new-tab").unwrap_or_default(),
+            shortcut: shortcut_hint(bindings, "new-tab"),
+            detail: None,
             icon: Icon::Plus,
             command: Command::NewTab(None),
         },
         PaletteItem {
             label: "Copy".to_string(),
-            hint: shortcut_hint(bindings, "copy").unwrap_or_default(),
+            shortcut: shortcut_hint(bindings, "copy"),
+            detail: None,
             icon: Icon::Copy,
             command: Command::Copy,
         },
         PaletteItem {
             label: "Paste".to_string(),
-            hint: shortcut_hint(bindings, "paste").unwrap_or_default(),
+            shortcut: shortcut_hint(bindings, "paste"),
+            detail: None,
             icon: Icon::Paste,
             command: Command::Paste,
         },
         PaletteItem {
             label: "Find".to_string(),
-            hint: shortcut_hint(bindings, "search").unwrap_or_default(),
+            shortcut: shortcut_hint(bindings, "search"),
+            detail: None,
             icon: Icon::Search,
             command: Command::Find,
         },
         PaletteItem {
             label: "Reset Terminal".to_string(),
-            hint: "Clears leftover keyboard and mouse/focus reports; restart a running app"
-                .to_string(),
+            shortcut: None,
+            detail: Some(
+                "Clears leftover keyboard and mouse/focus reports; restart a running app"
+                    .to_string(),
+            ),
             icon: Icon::Restore,
             command: Command::ResetTerminal,
         },
         PaletteItem {
             label: "Settings".to_string(),
-            hint: shortcut_hint(bindings, "settings").unwrap_or_default(),
+            shortcut: shortcut_hint(bindings, "settings"),
+            detail: None,
             icon: Icon::Settings,
             command: Command::Settings,
         },
         PaletteItem {
             label: "Toggle Material".to_string(),
-            hint: String::new(),
+            shortcut: None,
+            detail: None,
             icon: Icon::Palette,
             command: Command::ToggleMaterial,
         },
@@ -509,7 +519,8 @@ fn palette_items(
     for theme in Theme::all() {
         items.push(PaletteItem {
             label: format!("Theme: {}", theme.name),
-            hint: theme.accent.hex(),
+            shortcut: None,
+            detail: Some(theme.accent.hex()),
             icon: Icon::Palette,
             command: Command::SetTheme(theme.name.to_string()),
         });
@@ -518,7 +529,8 @@ fn palette_items(
     for profile in profiles {
         items.push(PaletteItem {
             label: format!("New {} tab", profile.name),
-            hint: profile.program.clone(),
+            shortcut: None,
+            detail: (!profile.program.is_empty()).then(|| profile.program.clone()),
             icon: Icon::Terminal,
             command: Command::NewTab(Some(profile.name.clone())),
         });
@@ -528,7 +540,8 @@ fn palette_items(
         if !tab.title.is_empty() {
             items.push(PaletteItem {
                 label: format!("Switch: {}", tab.title),
-                hint: "Tab".to_string(),
+                shortcut: None,
+                detail: Some("Tab".to_string()),
                 icon: Icon::Terminal,
                 command: Command::ActivateTab(index),
             });
@@ -610,9 +623,7 @@ fn palette_list(
                 let response = menu_row(
                     ui,
                     tokens,
-                    &item.label,
-                    &item.hint,
-                    item.icon,
+                    item,
                     Id::unique(("illness_palette_row", index)),
                     index == state.selected,
                 );
@@ -700,16 +711,27 @@ fn show_palette(
                     ui.style()
                         .visuals
                         .window_shadow
-                        .as_shape(palette_rect, tokens.radius_lg),
+                        .as_shape(palette_rect, tokens.radius_md),
                 ));
                 ui.painter()
-                    .rect_filled(palette_rect, tokens.radius_lg, tokens.bg_elev);
+                    .rect_filled(palette_rect, tokens.radius_md, tokens.bg_elev);
                 ui.painter().rect_stroke(
                     palette_rect,
-                    tokens.radius_lg,
+                    tokens.radius_md,
                     Stroke::new(1.0, tokens.card_border),
                     StrokeKind::Inside,
                 );
+                let dialog = ui.interact(
+                    palette_rect,
+                    Id::unique("illness_palette_accessibility"),
+                    Sense::hover(),
+                );
+                dialog.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Dialog, true, "Command Palette")
+                });
+                ctx.accesskit_node_builder(dialog.id, |node| {
+                    node.set_description("Search commands, profiles, and tabs");
+                });
                 let mut content = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(palette_rect.shrink(12.0))
@@ -948,7 +970,7 @@ fn palette_footer_hint(ui: &mut Ui, tokens: &Tokens, key: &str, label: &str) {
         &label_font,
         tokens.text_dim,
     );
-    let badge_size = key_galley.size() + Vec2::new(10.0, 4.0);
+    let badge_size = key_galley.size() + Vec2::new(8.0, 2.0);
     let total = Vec2::new(
         badge_size.x + 6.0 + label_galley.size().x,
         badge_size.y.max(label_galley.size().y).max(20.0),
@@ -959,10 +981,9 @@ fn palette_footer_hint(ui: &mut Ui, tokens: &Tokens, key: &str, label: &str) {
         badge_size,
     );
 
-    ui.painter().rect_filled(badge_rect, 4.0, tokens.bg_sunken);
     ui.painter().rect_stroke(
         badge_rect,
-        4.0,
+        tokens.radius_xs,
         Stroke::new(1.0, tokens.border),
         StrokeKind::Inside,
     );
@@ -989,9 +1010,7 @@ fn palette_footer_hint(ui: &mut Ui, tokens: &Tokens, key: &str, label: &str) {
 fn menu_row(
     ui: &mut Ui,
     tokens: &Tokens,
-    label: &str,
-    hint: &str,
-    icon: Icon,
+    item: &PaletteItem,
     row_id: Id,
     selected: bool,
 ) -> Response {
@@ -1016,19 +1035,6 @@ fn menu_row(
             tokens.radius_sm,
             design::fade(tokens.hover, selected_t),
         );
-        painter.rect_stroke(
-            rect,
-            tokens.radius_sm,
-            Stroke::new(1.0, design::fade(tokens.border, selected_t)),
-            StrokeKind::Inside,
-        );
-
-        // Accent indicator
-        let indicator = Rect::from_min_size(
-            Pos2::new(rect.left() + 2.0, rect.top() + 7.0),
-            Vec2::new(3.0, rect.height() - 14.0),
-        );
-        painter.rect_filled(indicator, 1.5, design::fade(tokens.accent, selected_t));
     } else if hovered_t > 0.0 {
         painter.rect_filled(
             rect,
@@ -1037,8 +1043,6 @@ fn menu_row(
         );
     }
 
-    // Content is inset by a pixel so the selected row's inside stroke is not
-    // clipped; the background stroke above uses the full rect instead.
     let content = ui.painter().with_clip_rect(rect.shrink(1.0));
 
     // Centered icon
@@ -1049,52 +1053,94 @@ fn menu_row(
     icons::paint_icon(
         &content,
         icon_rect,
-        icon,
-        design::mix(tokens.text_dim, tokens.accent, selected_t),
+        item.icon,
+        design::mix(tokens.text_dim, tokens.text, selected_t),
     );
 
-    // Centered label
-    paint_single_line(
+    let label_font = design::snapped_font(ui, tokens.font_body);
+    let detail_font = design::snapped_font(ui, 10.5);
+    let shortcut = item.shortcut.as_deref();
+    let detail = item.detail.as_deref();
+    let trailing_text = shortcut.or(detail);
+    let trailing_galley = trailing_text.map(|text| {
+        single_line_galley(ui, &content, text.to_owned(), &detail_font, tokens.text_dim)
+    });
+    let trailing_is_shortcut = shortcut.is_some();
+    let trailing_padding = if trailing_is_shortcut { 8.0 } else { 0.0 };
+    let max_trailing_width = (rect.width() - 72.0).max(0.0) * 0.48;
+    let trailing_width = trailing_galley.as_ref().map_or(0.0, |galley| {
+        galley.size().x.min(max_trailing_width) + trailing_padding
+    });
+    let trailing_left = rect.right() - 12.0 - trailing_width;
+    let label_rect = Rect::from_min_max(
+        Pos2::new(rect.left() + 46.0, rect.top()),
+        Pos2::new(
+            (trailing_left - 10.0).max(rect.left() + 46.0),
+            rect.bottom(),
+        ),
+    );
+    let label_galley = fitted_single_line_galley(
         ui,
         &content,
-        rect.left() + 46.0,
-        rect.center().y,
-        label,
-        design::snapped_font(ui, tokens.font_body),
+        &item.label,
+        &label_font,
+        label_rect.width(),
         tokens.text,
     );
+    let label_pos = Pos2::new(
+        label_rect.left(),
+        rect.center().y + design::cap_center_offset(ui, &label_font) - label_galley.size().y * 0.5,
+    );
+    content.galley(label_pos, label_galley, tokens.text);
 
-    // Centered shortcut badge. Long profile paths are elided so the badge
-    // cannot grow wider than the row.
-    if !hint.is_empty() {
-        let hint = elide_path(hint, 44);
-        let font = design::snapped_font(ui, 10.5);
-        let galley = single_line_galley(ui, &content, hint, &font, tokens.text_dim);
-        let badge_size = galley.size() + Vec2::new(10.0, 4.0);
-        let badge_rect = Rect::from_center_size(
-            Pos2::new(rect.right() - badge_size.x * 0.5 - 10.0, rect.center().y),
-            badge_size,
-        );
-
-        content.rect_filled(badge_rect, tokens.radius_sm - 1.0, tokens.bg_sunken);
-        content.rect_stroke(
-            badge_rect,
-            tokens.radius_sm - 1.0,
-            Stroke::new(1.0, tokens.border),
-            StrokeKind::Inside,
-        );
-        content.galley(
-            Pos2::new(
-                badge_rect.center().x - galley.size().x * 0.5,
-                badge_rect.center().y + design::cap_center_offset(ui, &font)
-                    - galley.size().y * 0.5,
-            ),
-            galley,
-            tokens.text_dim,
-        );
+    if let (Some(text), Some(galley)) = (trailing_text, trailing_galley) {
+        let fitted = if galley.size().x <= max_trailing_width {
+            galley
+        } else {
+            fitted_single_line_galley(
+                ui,
+                &content,
+                text,
+                &detail_font,
+                max_trailing_width,
+                tokens.text_dim,
+            )
+        };
+        let fitted_size = fitted.size();
+        if trailing_is_shortcut {
+            let badge = Rect::from_min_size(
+                Pos2::new(trailing_left, rect.center().y - fitted_size.y * 0.5 - 2.0),
+                fitted_size + Vec2::new(trailing_padding, 4.0),
+            );
+            content.rect_stroke(
+                badge,
+                tokens.radius_xs,
+                Stroke::new(1.0, tokens.border),
+                StrokeKind::Inside,
+            );
+            content.galley(
+                Pos2::new(
+                    badge.center().x - fitted_size.x * 0.5,
+                    badge.center().y + design::cap_center_offset(ui, &detail_font)
+                        - fitted_size.y * 0.5,
+                ),
+                fitted,
+                tokens.text_dim,
+            );
+        } else {
+            content.galley(
+                Pos2::new(
+                    trailing_left,
+                    rect.center().y + design::cap_center_offset(ui, &detail_font)
+                        - fitted_size.y * 0.5,
+                ),
+                fitted,
+                tokens.text_dim,
+            );
+        }
     }
 
-    let accessible_label = label.to_owned();
+    let accessible_label = item.label.clone();
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::Role::ListBoxOption,
@@ -1103,11 +1149,41 @@ fn menu_row(
         )
     });
     ui.ctx().accesskit_node_builder(response.id, |node| {
-        if !hint.is_empty() {
-            node.set_description(hint.to_owned());
+        if let Some(description) = shortcut.or(detail) {
+            node.set_description(description.to_owned());
         }
     });
     response
+}
+
+fn fitted_single_line_galley(
+    ui: &Ui,
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let full = single_line_galley(ui, painter, text.to_owned(), font, color);
+    if full.size().x <= max_width || text.is_empty() {
+        return full;
+    }
+
+    let characters: Vec<char> = text.chars().collect();
+    let mut low = 0;
+    let mut high = characters.len();
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        let candidate = characters[..middle].iter().collect::<String>() + "…";
+        let galley = single_line_galley(ui, painter, candidate, font, color);
+        if galley.size().x <= max_width {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let candidate = characters[..low].iter().collect::<String>() + "…";
+    single_line_galley(ui, painter, candidate, font, color)
 }
 
 fn show_search(
@@ -4225,6 +4301,19 @@ mod tests {
         assert_eq!(option.position_in_set(), Some(0));
         assert_eq!(option.description(), Some("Ctrl+Shift+T"));
         assert!(option.supports_action(egui::accesskit::Action::Click));
+        let reset = update
+            .nodes
+            .iter()
+            .map(|(_, node)| node)
+            .find(|node| {
+                node.role() == egui::accesskit::Role::ListBoxOption
+                    && node.label() == Some("Reset Terminal")
+            })
+            .expect("the reset command exports its detail");
+        assert_eq!(
+            reset.description(),
+            Some("Clears leftover keyboard and mouse/focus reports; restart a running app")
+        );
         assert_eq!(query.active_descendant(), Some(*option_id));
         assert_ne!(query_id, option_id);
         output.drop_without_applying_deltas();
@@ -5335,10 +5424,11 @@ mod tests {
             .iter()
             .position(|label| *label == "Reset Terminal")
             .expect("palette must offer Reset Terminal");
+        assert_eq!(items[reset].shortcut, None);
         assert_eq!(
-            items[reset].hint,
-            "Clears leftover keyboard and mouse/focus reports; restart a running app",
-            "the hint explains what the command does"
+            items[reset].detail.as_deref(),
+            Some("Clears leftover keyboard and mouse/focus reports; restart a running app"),
+            "the detail explains what the command does without looking like a shortcut"
         );
         assert!(matches!(items[reset].command, Command::ResetTerminal));
         assert_eq!(labels.get(reset + 1), Some(&"Settings"));
@@ -5409,19 +5499,23 @@ mod tests {
         bindings.insert("search".to_string(), "Ctrl+Alt+F".to_string());
 
         let items = palette_items("", &[], &[], &bindings);
-        let hint = |label: &str| {
+        let shortcut = |label: &str| {
             items
                 .iter()
                 .find(|item| item.label == label)
                 .expect("palette command exists")
-                .hint
-                .as_str()
+                .shortcut
+                .as_deref()
         };
-        assert_eq!(hint("New Tab"), "Alt+N");
-        assert_eq!(hint("Copy"), "", "empty bindings have no shortcut hint");
-        assert_eq!(hint("Paste"), "", "missing bindings have no hint");
-        assert_eq!(hint("Find"), "Ctrl+Alt+F");
-        assert_eq!(hint("Settings"), "Ctrl+,");
+        assert_eq!(shortcut("New Tab"), Some("Alt+N"));
+        assert_eq!(
+            shortcut("Copy"),
+            None,
+            "empty bindings have no shortcut hint"
+        );
+        assert_eq!(shortcut("Paste"), None, "missing bindings have no hint");
+        assert_eq!(shortcut("Find"), Some("Ctrl+Alt+F"));
+        assert_eq!(shortcut("Settings"), Some("Ctrl+,"));
 
         let configured_settings = shortcut_hint(&bindings, "settings");
         assert_eq!(
