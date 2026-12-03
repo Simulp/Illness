@@ -735,7 +735,8 @@ fn show_palette(
                 let mut content = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(palette_rect.shrink(12.0))
-                        .layout(Layout::top_down(Align::Min)),
+                        .layout(Layout::top_down(Align::Min))
+                        .accessibility_parent(dialog.id),
                 );
                 {
                     let ui = &mut content;
@@ -3296,7 +3297,8 @@ fn show_confirm_close(
                 let mut content = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(card.shrink(CONFIRM_MARGIN))
-                        .layout(Layout::top_down(Align::Min)),
+                        .layout(Layout::top_down(Align::Min))
+                        .accessibility_parent(dialog.id),
                 );
                 {
                     let ui = &mut content;
@@ -4148,6 +4150,19 @@ mod tests {
 
     static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
 
+    fn accessibility_has_descendant(
+        update: &egui::accesskit::TreeUpdate,
+        parent: egui::accesskit::NodeId,
+        target: egui::accesskit::NodeId,
+    ) -> bool {
+        let Some((_, node)) = update.nodes.iter().find(|(id, _)| *id == parent) else {
+            return false;
+        };
+        node.children()
+            .iter()
+            .any(|child| *child == target || accessibility_has_descendant(update, *child, target))
+    }
+
     fn temp_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "illness-overlays-test-{}-{}",
@@ -4298,6 +4313,14 @@ mod tests {
                         .collect::<Vec<_>>()
                 )
             });
+        let (dialog_id, _) = update
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::Dialog
+                    && node.label() == Some("Command Palette")
+            })
+            .expect("the palette surface is an accessible dialog");
         let (option_id, option) = update
             .nodes
             .iter()
@@ -4326,6 +4349,14 @@ mod tests {
         );
         assert_eq!(query.active_descendant(), Some(*option_id));
         assert_ne!(query_id, option_id);
+        assert!(
+            accessibility_has_descendant(&update, *dialog_id, *query_id),
+            "the palette search field must be inside the dialog in the accessibility tree"
+        );
+        assert!(
+            accessibility_has_descendant(&update, *dialog_id, *option_id),
+            "palette commands must be inside the dialog in the accessibility tree"
+        );
         output.drop_without_applying_deltas();
 
         let mut enter_actions = Vec::new();
@@ -5053,36 +5084,41 @@ mod tests {
             .expect("an enabled accessibility tree");
         output.textures_delta.clear();
 
-        let primary = update
+        let (primary_id, primary) = update
             .nodes
             .iter()
-            .find_map(|(id, node)| {
-                (*id == confirm_close_primary_id().accesskit_id()).then_some(node)
-            })
+            .find(|(id, _)| *id == confirm_close_primary_id().accesskit_id())
             .expect("the primary confirmation node");
         assert_eq!(primary.role(), egui::accesskit::Role::Button);
         assert_eq!(primary.label(), Some("Close Tab"));
         assert!(primary.supports_action(egui::accesskit::Action::Click));
-        let dialog = update
+        let (dialog_id, dialog) = update
             .nodes
             .iter()
-            .map(|(_, node)| node)
-            .find(|node| {
-                node.role() == egui::accesskit::Role::Dialog && node.label() == Some("Close tab?")
+            .find(|(_, node)| {
+                node.role() == egui::accesskit::Role::Dialog
+                    && node.label() == Some("Close tab?")
             })
             .expect("the confirmation surface is an accessible dialog");
         assert_eq!(
             dialog.description(),
             Some("This tab has a running session. Closing it ends that session.")
         );
-        let cancel = update
+        let (cancel_id, cancel) = update
             .nodes
             .iter()
-            .map(|(_, node)| node)
-            .find(|node| node.label() == Some("Cancel"))
+            .find(|(_, node)| node.label() == Some("Cancel"))
             .expect("the cancellation node");
         assert_eq!(cancel.role(), egui::accesskit::Role::Button);
         assert!(cancel.supports_action(egui::accesskit::Action::Click));
+        assert!(
+            accessibility_has_descendant(&update, *dialog_id, *primary_id),
+            "the destructive choice must be inside the dialog in the accessibility tree"
+        );
+        assert!(
+            accessibility_has_descendant(&update, *dialog_id, *cancel_id),
+            "the cancellation choice must be inside the dialog in the accessibility tree"
+        );
     }
 
     #[test]
