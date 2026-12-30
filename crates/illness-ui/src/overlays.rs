@@ -2553,7 +2553,9 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
         ui,
         tokens,
         "Warn on Multi-line Paste",
-        Some("Ask before pasting text with newlines or control characters when bracketed paste is off"),
+        Some(
+            "Ask before pasting text with newlines or control characters when bracketed paste is off",
+        ),
         |ui| {
             toggle(
                 ui,
@@ -5568,8 +5570,7 @@ mod tests {
             .nodes
             .iter()
             .find(|(_, node)| {
-                node.role() == egui::accesskit::Role::Dialog
-                    && node.label() == Some("Close tab?")
+                node.role() == egui::accesskit::Role::Dialog && node.label() == Some("Close tab?")
             })
             .expect("the confirmation surface is an accessible dialog");
         assert_eq!(

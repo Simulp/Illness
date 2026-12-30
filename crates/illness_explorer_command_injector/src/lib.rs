@@ -22,9 +22,7 @@ use windows::{
         System::{
             Com::{CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl},
             LibraryLoader::GetModuleFileNameW,
-            SystemServices::{
-                DLL_PROCESS_ATTACH, SFGAO_FILESYSTEM, SFGAO_FOLDER, SFGAO_STREAM,
-            },
+            SystemServices::{DLL_PROCESS_ATTACH, SFGAO_FILESYSTEM, SFGAO_FOLDER, SFGAO_STREAM},
         },
         UI::Shell::{
             ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IExplorerCommand,
@@ -104,10 +102,9 @@ impl IExplorerCommand_Impl for ExplorerCommandInjector_Impl {
             let count = unsafe { items.GetCount() }.unwrap_or(0);
             if count > 0 {
                 let item = unsafe { items.GetItemAt(0)? };
-                let attrs = unsafe {
-                    item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM)
-                }
-                .unwrap_or_default();
+                let attrs =
+                    unsafe { item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM) }
+                        .unwrap_or_default();
                 let is_filesystem = (attrs & SFGAO_FILESYSTEM) == SFGAO_FILESYSTEM;
                 let is_compressed =
                     (attrs & (SFGAO_FOLDER | SFGAO_STREAM)) == (SFGAO_FOLDER | SFGAO_STREAM);

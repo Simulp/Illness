@@ -776,7 +776,10 @@ mod tests {
             ..KeyModes::default()
         };
         // Flag 1 (+4) keeps Shift-only printables as plain text; Alt/Ctrl emit CSI-u.
-        assert_eq!(encode_key(key(Key::Char(';'), SHIFT), kitty_alternate), b";");
+        assert_eq!(
+            encode_key(key(Key::Char(';'), SHIFT), kitty_alternate),
+            b";"
+        );
         assert_eq!(
             encode_key(typed(Key::Char(';'), ":", SHIFT), kitty_alternate),
             b":"
@@ -1027,10 +1030,7 @@ mod tests {
             encode_key(typed(Key::Tab, "ignored", SHIFT), plain()),
             b"\x1b[Z"
         );
-        assert_eq!(
-            encode_key(key(Key::Tab, SHIFT_ALT), plain()),
-            b"\x1b\x1b[Z"
-        );
+        assert_eq!(encode_key(key(Key::Tab, SHIFT_ALT), plain()), b"\x1b\x1b[Z");
     }
 
     #[test]
@@ -1222,14 +1222,66 @@ mod tests {
     #[test]
     fn utf8_and_x10_mouse_bounds() {
         // X10 drops coordinates > 222 instead of clamping.
-        assert!(encode_mouse_mode(MousePhase::Press, MouseButton::Left, 223, 0, NONE, false, false).is_empty());
-        assert!(encode_mouse_mode(MousePhase::Press, MouseButton::Left, 0, 223, NONE, false, false).is_empty());
-        assert!(!encode_mouse_mode(MousePhase::Press, MouseButton::Left, 222, 222, NONE, false, false).is_empty());
+        assert!(
+            encode_mouse_mode(
+                MousePhase::Press,
+                MouseButton::Left,
+                223,
+                0,
+                NONE,
+                false,
+                false
+            )
+            .is_empty()
+        );
+        assert!(
+            encode_mouse_mode(
+                MousePhase::Press,
+                MouseButton::Left,
+                0,
+                223,
+                NONE,
+                false,
+                false
+            )
+            .is_empty()
+        );
+        assert!(
+            !encode_mouse_mode(
+                MousePhase::Press,
+                MouseButton::Left,
+                222,
+                222,
+                NONE,
+                false,
+                false
+            )
+            .is_empty()
+        );
 
         // UTF-8 mouse encodes column 100 (100 + 33 = 133 = U+0085 -> C2 85).
-        let encoded = encode_mouse_mode(MousePhase::Press, MouseButton::Left, 100, 0, NONE, false, true);
+        let encoded = encode_mouse_mode(
+            MousePhase::Press,
+            MouseButton::Left,
+            100,
+            0,
+            NONE,
+            false,
+            true,
+        );
         assert_eq!(encoded, b"\x1b[M \xc2\x85!");
-        assert!(encode_mouse_mode(MousePhase::Press, MouseButton::Left, 2016, 0, NONE, false, true).is_empty());
+        assert!(
+            encode_mouse_mode(
+                MousePhase::Press,
+                MouseButton::Left,
+                2016,
+                0,
+                NONE,
+                false,
+                true
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1443,7 +1495,10 @@ mod tests {
     #[test]
     fn bracketed_paste_strips_c0_del_and_c1_csi() {
         let input = "a\x1b[201~b\x03c\x00d\x18e\x1af\x7fg\u{009b}201~h\ti\nj";
-        assert_eq!(encode_paste(input, true), b"\x1b[200~a[201~bcdefg201~h\ti\nj\x1b[201~");
+        assert_eq!(
+            encode_paste(input, true),
+            b"\x1b[200~a[201~bcdefg201~h\ti\nj\x1b[201~"
+        );
     }
 
     #[test]

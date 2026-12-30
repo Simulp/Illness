@@ -837,14 +837,8 @@ pub fn show(
                         }
                         let palette_hint = (!state.dropdown_shortcuts.palette.is_empty())
                             .then_some(state.dropdown_shortcuts.palette.as_str());
-                        if menu_item(
-                            ui,
-                            tokens,
-                            "Command Palette",
-                            Icon::Palette,
-                            palette_hint,
-                        )
-                        .clicked()
+                        if menu_item(ui, tokens, "Command Palette", Icon::Palette, palette_hint)
+                            .clicked()
                         {
                             chosen = Some(Action::OpenPalette);
                         }

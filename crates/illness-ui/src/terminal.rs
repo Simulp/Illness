@@ -1749,8 +1749,7 @@ impl TerminalView {
                         snapshot_time
                     );
                 }
-                self.cached_snapshot =
-                    Some((session_key.0, session_key.1, Arc::clone(&snapshot)));
+                self.cached_snapshot = Some((session_key.0, session_key.1, Arc::clone(&snapshot)));
                 snapshot
             }
         };
@@ -1791,7 +1790,10 @@ impl TerminalView {
 
         let origin = grid_rect.min;
         let selection = selection_ranges(&snapshot, cols, rows);
-        let accesskit_active = ui.ctx().accesskit_node_builder(response.id, |_| ()).is_some();
+        let accesskit_active = ui
+            .ctx()
+            .accesskit_node_builder(response.id, |_| ())
+            .is_some();
         let projection = self.project_grid_with(&snapshot, accesskit_active);
         let mut accessibility = if accesskit_active {
             TerminalAccessSnapshot::from_terminal_parts(
@@ -1820,7 +1822,8 @@ impl TerminalView {
         let (window_focused, occluded) = ui
             .ctx()
             .input(|i| (i.focused, i.viewport().occluded.unwrap_or(false)));
-        let blinking = config.cursor_blink && snapshot.cursor.blinking && window_focused && !occluded;
+        let blinking =
+            config.cursor_blink && snapshot.cursor.blinking && window_focused && !occluded;
         let show_cursor =
             snapshot.cursor.visible && (!blinking || blink_phase(now - self.blink_epoch) < 0.53);
         // The block caret replaces its cell's normal ink; the transparent
@@ -2937,7 +2940,8 @@ impl TerminalView {
             let sgr = self.modes.sgr_mouse;
             let utf8 = self.modes.utf8_mouse;
             for button in mouse_presses(pointer) {
-                let bytes = encode_mouse_mode(MousePhase::Press, button, col, row, mouse_mods, sgr, utf8);
+                let bytes =
+                    encode_mouse_mode(MousePhase::Press, button, col, row, mouse_mods, sgr, utf8);
                 if !bytes.is_empty() {
                     session.write(&bytes);
                 }
@@ -2950,7 +2954,8 @@ impl TerminalView {
             // (scrollbar drag, another tab) must not reach the child. The
             // press survives while another reported button is still down.
             for button in tracked_releases(&mut self.reported, pointer) {
-                let bytes = encode_mouse_mode(MousePhase::Release, button, col, row, mouse_mods, sgr, utf8);
+                let bytes =
+                    encode_mouse_mode(MousePhase::Release, button, col, row, mouse_mods, sgr, utf8);
                 if !bytes.is_empty() {
                     session.write(&bytes);
                 }
@@ -4543,10 +4548,7 @@ fn paint_ime_preview(
         if start < end {
             let prefix: String = chars[..start].iter().collect();
             let active: String = chars[..end].iter().collect();
-            let start_w = painter
-                .layout_no_wrap(prefix, font.clone(), fg)
-                .size()
-                .x;
+            let start_w = painter.layout_no_wrap(prefix, font.clone(), fg).size().x;
             let end_w = painter.layout_no_wrap(active, font, fg).size().x;
             (text_rect.left() + start_w, text_rect.left() + end_w)
         } else {

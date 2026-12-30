@@ -3497,7 +3497,8 @@ impl IllnessApp {
                     SessionEvent::PtyWrite(bytes) => session.write(&bytes),
                     SessionEvent::ColorRequest(index, format) => {
                         let dynamic = session.dynamic_color(index);
-                        session.write(color_response(index, theme, dynamic, Some(&format)).as_bytes());
+                        session
+                            .write(color_response(index, theme, dynamic, Some(&format)).as_bytes());
                     }
                     SessionEvent::TextAreaSizeRequest(format) => {
                         // Alacritty builds the reply; `CSI 14 t` must report pixels, and the
@@ -3788,10 +3789,8 @@ impl IllnessApp {
                 let _ = std::thread::Builder::new()
                     .name("illness-paste-prune".to_owned())
                     .spawn(|| {
-                        let pruned = prune_stale_paste_images(
-                            &std::env::temp_dir(),
-                            PASTE_PRUNE_SCAN_LIMIT,
-                        );
+                        let pruned =
+                            prune_stale_paste_images(&std::env::temp_dir(), PASTE_PRUNE_SCAN_LIMIT);
                         if pruned > 0 {
                             log::info!("pruned {pruned} stale paste image(s)");
                         }
@@ -9396,10 +9395,19 @@ mod tests {
             "\x1b]4;232;rgb:0808/0808/0808\x07"
         );
         // Dynamic override and ST formatter are preserved.
-        let formatter: illness_term::ColorFormatter =
-            std::sync::Arc::new(|rgb| format!("\x1b]11;rgb:{:02x}/{:02x}/{:02x}\x1b\\", rgb.r, rgb.g, rgb.b));
+        let formatter: illness_term::ColorFormatter = std::sync::Arc::new(|rgb| {
+            format!(
+                "\x1b]11;rgb:{:02x}/{:02x}/{:02x}\x1b\\",
+                rgb.r, rgb.g, rgb.b
+            )
+        });
         assert_eq!(
-            color_response(257, theme, Some(Rgb::new(0x11, 0x22, 0x33)), Some(&formatter)),
+            color_response(
+                257,
+                theme,
+                Some(Rgb::new(0x11, 0x22, 0x33)),
+                Some(&formatter)
+            ),
             "\x1b]11;rgb:11/22/33\x1b\\"
         );
     }

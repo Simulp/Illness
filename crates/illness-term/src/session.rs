@@ -1836,7 +1836,10 @@ mod tests {
         let snapshot = session.snapshot();
         let cell = snapshot.cell(0, 0).expect("cell");
         assert_eq!(cell.ch, 'a');
-        assert_eq!(snapshot.zero_width(cell).len(), MAX_COMBINING_MARKS_PER_CELL);
+        assert_eq!(
+            snapshot.zero_width(cell).len(),
+            MAX_COMBINING_MARKS_PER_CELL
+        );
     }
 
     #[test]
@@ -2520,7 +2523,11 @@ mod tests {
         let gen3 = session.content_generation();
         proxy.send_event(Event::Wakeup);
         assert!(session.content_generation() > gen3);
-        assert_eq!(wakes.load(Ordering::Relaxed), 0, "inactive tab skips wakeup");
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            0,
+            "inactive tab skips wakeup"
+        );
         assert!(
             session.events().is_empty(),
             "Wakeup must not enqueue into the event channel"
@@ -2578,7 +2585,13 @@ mod tests {
         let id_a = snap.cell(0, 0).and_then(|c| c.hyperlink).expect("link A");
         let id_b = snap.cell(1, 0).and_then(|c| c.hyperlink).expect("link B");
         assert_ne!(id_a, id_b);
-        assert_eq!(session.hyperlink(id_a).as_deref(), Some("https://good.example"));
-        assert_eq!(session.hyperlink(id_b).as_deref(), Some("https://evil.example"));
+        assert_eq!(
+            session.hyperlink(id_a).as_deref(),
+            Some("https://good.example")
+        );
+        assert_eq!(
+            session.hyperlink(id_b).as_deref(),
+            Some("https://evil.example")
+        );
     }
 }

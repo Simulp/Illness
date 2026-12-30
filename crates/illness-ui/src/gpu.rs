@@ -2080,7 +2080,10 @@ mod tests {
     #[test]
     fn vertex_buffer_allocation_respects_max_buffer_size() {
         let limit = 256 * 1024 * 1024;
-        assert_eq!(allocated_vertex_buffer_size(0, limit), Some(MIN_VERTEX_BYTES));
+        assert_eq!(
+            allocated_vertex_buffer_size(0, limit),
+            Some(MIN_VERTEX_BYTES)
+        );
         assert_eq!(allocated_vertex_buffer_size(limit, limit), Some(limit));
         assert_eq!(allocated_vertex_buffer_size(limit - 1, limit), Some(limit));
         assert_eq!(allocated_vertex_buffer_size(limit + 1, limit), None);
@@ -2540,7 +2543,10 @@ mod tests {
             .iter()
             .map(|q| i64::from(q.bounds[2] - q.bounds[0]) * i64::from(q.bounds[3] - q.bounds[1]))
             .sum();
-        assert_eq!(total_area, expected_area, "background must cover surface once");
+        assert_eq!(
+            total_area, expected_area,
+            "background must cover surface once"
+        );
         for i in 0..quads.len() {
             for j in (i + 1)..quads.len() {
                 let a = quads[i].bounds;
@@ -2690,18 +2696,10 @@ mod tests {
         }
         let left = [0, 0, 2 * width, height];
         let right = [2 * width, 0, 4 * width, height];
-        assert!(
-            (quad(&first, left).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 0.01
-        );
-        assert!(
-            (quad(&first, right).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 0.01
-        );
-        assert!(
-            (quad(&second, left).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 0.01
-        );
-        assert!(
-            (quad(&second, right).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 0.01
-        );
+        assert!((quad(&first, left).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 0.01);
+        assert!((quad(&first, right).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 0.01);
+        assert!((quad(&second, left).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 0.01);
+        assert!((quad(&second, right).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 0.01);
     }
 
     #[test]

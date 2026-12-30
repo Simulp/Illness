@@ -807,9 +807,7 @@ impl ApplicationHandler<UserEvent> for Host {
                 is_synthetic,
                 ..
             } => {
-                if !is_synthetic
-                    && matches!(key_event.logical_key, winit::keyboard::Key::Dead(_))
-                {
+                if !is_synthetic && matches!(key_event.logical_key, winit::keyboard::Key::Dead(_)) {
                     return;
                 }
                 if let Some(state) = self.state.as_mut() {
