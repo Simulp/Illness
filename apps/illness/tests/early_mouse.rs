@@ -117,7 +117,7 @@ public static class EarlyMouseConsole
         uint mode;
         if (input == IntPtr.Zero || input == new IntPtr(-1) || !GetConsoleMode(input, out mode))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
-        if (!SetConsoleMode(input, mode & ~7u) || !GetConsoleMode(input, out mode))
+        if (!SetConsoleMode(input, (mode & ~7u) | 0x0200u) || !GetConsoleMode(input, out mode))
             throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
         if ((mode & 0x0200u) == 0)
             throw new InvalidOperationException("ENABLE_VIRTUAL_TERMINAL_INPUT is missing");
@@ -150,11 +150,8 @@ fn early_mouse_decset_reaches_alacritty_and_child() {
     let session = SessionGuard(
         Session::spawn(
             SpawnSpec {
-                program: env!("CARGO_BIN_EXE_illness").to_owned(),
+                program: "powershell.exe".to_owned(),
                 args: vec![
-                    "--console-bootstrap".to_owned(),
-                    "--".to_owned(),
-                    "powershell.exe".to_owned(),
                     "-NoProfile".to_owned(),
                     "-NonInteractive".to_owned(),
                     "-ExecutionPolicy".to_owned(),

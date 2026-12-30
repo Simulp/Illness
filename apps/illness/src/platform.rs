@@ -63,103 +63,6 @@ const ACCENT_ENABLE_BLURBEHIND: u32 = 3;
 #[cfg(target_os = "windows")]
 const ACCENT_DISABLED: u32 = 0;
 
-pub const CONSOLE_BOOTSTRAP_FLAG: &str = "--console-bootstrap";
-
-/// Run a Windows child in the calling process's already-prepared console.
-///
-/// `None` means this process is not a bootstrap invocation and should continue
-/// through ordinary CLI and UI startup. Every malformed invocation is caught
-/// here, before logging, registry work, or a native window can be created.
-pub fn console_bootstrap_entrypoint() -> Option<i32> {
-    #[cfg(target_os = "windows")]
-    {
-        console_bootstrap_entrypoint_windows()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        None
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn console_bootstrap_entrypoint_windows() -> Option<i32> {
-    use std::process::{Command, Stdio};
-
-    let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(OsStr::new(CONSOLE_BOOTSTRAP_FLAG)) {
-        return None;
-    }
-    let reject = |message: &str| {
-        eprintln!("Illness console bootstrap: {message}");
-        Some(2)
-    };
-    if args.next().as_deref() != Some(OsStr::new("--")) {
-        return reject("expected '--' and a program");
-    }
-    let Some(program) = args.next() else {
-        return reject("a program is required after '--'");
-    };
-    if program.is_empty() {
-        return reject("the program must not be empty");
-    }
-    if let Err(error) = enable_console_virtual_terminal_input() {
-        eprintln!("Illness console bootstrap could not enable VT input: {error}");
-        return Some(1);
-    }
-
-    // The tail is passed as raw OS strings. Keeping the parent's cwd and full
-    // environment preserves the SpawnSpec those settings already established.
-    let mut child = match Command::new(&program)
-        .args(args)
-        .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(error) => {
-            eprintln!(
-                "Illness console bootstrap could not start {}: {error}",
-                program.to_string_lossy()
-            );
-            return Some(1);
-        }
-    };
-    match child.wait() {
-        Ok(status) => Some(status.code().unwrap_or(1)),
-        Err(error) => {
-            eprintln!("Illness console bootstrap could not wait for its child: {error}");
-            Some(1)
-        }
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn enable_console_virtual_terminal_input() -> std::io::Result<()> {
-    use windows_sys::Win32::System::Console::{
-        ENABLE_VIRTUAL_TERMINAL_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE,
-        SetConsoleMode,
-    };
-
-    // Safety: GetStdHandle returns a process-held OS handle, not borrowed
-    // memory. The mode pointer refers to an initialized u32 for the complete
-    // GetConsoleMode call, and no Win32 call retains a Rust pointer.
-    let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
-    if input.is_null() {
-        return Ok(());
-    }
-    let mut mode = 0;
-    // A redirected stdin has no console mode. It remains a valid launch
-    // environment; actual console handles take the VT-enabling path below.
-    if unsafe { GetConsoleMode(input, &mut mode) } == 0 {
-        return Ok(());
-    }
-    if unsafe { SetConsoleMode(input, mode | ENABLE_VIRTUAL_TERMINAL_INPUT) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Unique id for the window subclass that observes the modal move loop.
 #[cfg(target_os = "windows")]
 const ACRYLIC_MOVE_SUBCLASS_ID: usize = 0x494C_4E53;
@@ -854,14 +757,7 @@ fn unique_direct_child_pid(parent_pid: u32, parentages: &[(u32, u32)]) -> Option
     found
 }
 
-/// Resolve the real shell launched by a bootstrap process from one process
-/// snapshot. No snapshot, no child, or multiple direct children means unknown.
-#[cfg(all(test, target_os = "windows"))]
-pub fn console_shell_pid(bootstrap_pid: u32) -> Option<u32> {
-    unique_direct_child_pid(bootstrap_pid, &process_parentages())
-}
-
-/// Terminate a bootstrap's complete process tree deepest-first.
+/// Terminate a process's complete process tree deepest-first.
 ///
 /// Descendant relationships and traversal come from one process snapshot;
 /// every process is visited at most once and the root is always last.
@@ -3132,7 +3028,7 @@ mod tests {
         CONTEXT_MENU_VERBS, ContextMenuAction, MoveAccent, PEB_LAYOUT_32, PEB_LAYOUT_64, PathKind,
         PathProbeCache, ProbeBatch, accent_state_for_move, acrylic_state, acrylic_tint,
         automatic_context_menu_allowed, conpty_pin_inbox, console_priority_delay,
-        console_shell_pid, context_menu_action, context_menu_command,
+        context_menu_action, context_menu_command,
         context_menu_command_executable, context_menu_command_key, context_menu_command_valid,
         context_menu_verbs_complete,
         curdir_header_layout, decode_curdir_header, decode_curdir_text, entry_is_conpty_host,
@@ -3397,13 +3293,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn console_shell_pid_requires_a_unique_direct_child() {
-        assert_eq!(unique_direct_child_pid(1, &[(2, 1), (3, 2)]), Some(2));
-        assert_eq!(unique_direct_child_pid(1, &[(2, 1), (3, 1)]), None);
-        assert_eq!(unique_direct_child_pid(99, &[(2, 1), (3, 2)]), None);
-    }
-
     struct ProcessFixture {
         root: std::process::Child,
         directory: std::path::PathBuf,
@@ -3518,7 +3407,9 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut actual = None;
         while Instant::now() < deadline {
-            if let Some(shell_pid) = console_shell_pid(fixture.root_pid()) {
+            if let Some(shell_pid) =
+                unique_direct_child_pid(fixture.root_pid(), &process_parentages())
+            {
                 if process_cwd(shell_pid).as_deref() == Some(expected.as_path()) {
                     actual = process_cwd(shell_pid);
                     break;
@@ -3546,7 +3437,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut shell_ready = false;
         while Instant::now() < deadline {
-            if let Some(shell_pid) = console_shell_pid(root_pid)
+            if let Some(shell_pid) = unique_direct_child_pid(root_pid, &process_parentages())
                 && process_cwd(shell_pid).as_deref() == Some(expected.as_path())
             {
                 shell_ready = true;
@@ -3598,7 +3489,8 @@ mod tests {
             "bootstrap, shell, and grandchild were observed: {order:?}"
         );
         assert_eq!(order.last().copied(), Some(fixture.root_pid()));
-        let shell_pid = console_shell_pid(fixture.root_pid()).expect("real direct shell");
+        let shell_pid = unique_direct_child_pid(fixture.root_pid(), &process_parentages())
+            .expect("real direct shell");
         assert_eq!(order.get(1), Some(&shell_pid));
 
         terminate_process_tree(fixture.root_pid());
