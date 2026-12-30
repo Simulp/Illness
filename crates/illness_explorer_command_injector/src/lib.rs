@@ -10,26 +10,28 @@
 use std::{
     os::windows::{ffi::OsStringExt, process::CommandExt},
     path::PathBuf,
+    sync::atomic::{AtomicPtr, Ordering},
 };
 
 use windows::{
     Win32::{
         Foundation::{
-            CLASS_E_CLASSNOTAVAILABLE, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER,
-            ERROR_INSUFFICIENT_BUFFER, GetLastError, HINSTANCE, MAX_PATH,
+            CLASS_E_CLASSNOTAVAILABLE, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HINSTANCE,
+            MAX_PATH,
         },
-        Globalization::u_strlen,
         System::{
-            Com::{IBindCtx, IClassFactory, IClassFactory_Impl},
+            Com::{CoTaskMemFree, IBindCtx, IClassFactory, IClassFactory_Impl},
             LibraryLoader::GetModuleFileNameW,
-            SystemServices::DLL_PROCESS_ATTACH,
+            SystemServices::{
+                DLL_PROCESS_ATTACH, SFGAO_FILESYSTEM, SFGAO_FOLDER, SFGAO_STREAM,
+            },
         },
         UI::Shell::{
-            ECF_DEFAULT, ECS_ENABLED, IEnumExplorerCommand, IExplorerCommand,
+            ECF_DEFAULT, ECS_ENABLED, ECS_HIDDEN, IEnumExplorerCommand, IExplorerCommand,
             IExplorerCommand_Impl, IShellItemArray, SHStrDupW, SIGDN_FILESYSPATH,
         },
     },
-    core::{BOOL, GUID, HRESULT, HSTRING, Interface, Ref, Result, implement},
+    core::{BOOL, GUID, HRESULT, HSTRING, Interface, PWSTR, Ref, Result, implement},
 };
 
 /// Menu entry label shown in the Explorer context menu.
@@ -41,19 +43,36 @@ const EXECUTABLE_NAME: &str = "illness.exe";
 /// `CREATE_NO_WINDOW`: keep the spawned process from allocating a console window.
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-static mut DLL_INSTANCE: HINSTANCE = HINSTANCE(std::ptr::null_mut());
+/// Maximum UTF-16 code units allocated when resolving this DLL's path.
+const MAX_MODULE_PATH_CHARS: usize = 32_768;
+
+/// Cap simultaneous launches from a large Explorer multi-selection.
+const MAX_INVOKE_ITEMS: u32 = 16;
+
+static DLL_INSTANCE: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Frees a COM-allocated `PWSTR` with `CoTaskMemFree` on drop.
+struct CoTaskMemPwstr(PWSTR);
+
+impl Drop for CoTaskMemPwstr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
+        }
+    }
+}
 
 #[unsafe(no_mangle)]
 extern "system" fn DllMain(
     hinstdll: HINSTANCE,
     fdwreason: u32,
     _lpvreserved: *mut core::ffi::c_void,
-) -> bool {
+) -> BOOL {
     if fdwreason == DLL_PROCESS_ATTACH {
-        unsafe { DLL_INSTANCE = hinstdll };
+        DLL_INSTANCE.store(hinstdll.0, Ordering::Release);
     }
 
-    true
+    BOOL(1)
 }
 
 #[implement(IExplorerCommand)]
@@ -77,10 +96,26 @@ impl IExplorerCommand_Impl for ExplorerCommandInjector_Impl {
     }
 
     fn GetCanonicalName(&self) -> Result<windows_core::GUID> {
-        Ok(GUID::zeroed())
+        Ok(MODULE_ID)
     }
 
-    fn GetState(&self, _: Ref<IShellItemArray>, _: BOOL) -> Result<u32> {
+    fn GetState(&self, psiitemarray: Ref<IShellItemArray>, _: BOOL) -> Result<u32> {
+        if let Ok(items) = psiitemarray.ok() {
+            let count = unsafe { items.GetCount() }.unwrap_or(0);
+            if count > 0 {
+                let item = unsafe { items.GetItemAt(0)? };
+                let attrs = unsafe {
+                    item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER | SFGAO_STREAM)
+                }
+                .unwrap_or_default();
+                let is_filesystem = (attrs & SFGAO_FILESYSTEM) == SFGAO_FILESYSTEM;
+                let is_compressed =
+                    (attrs & (SFGAO_FOLDER | SFGAO_STREAM)) == (SFGAO_FOLDER | SFGAO_STREAM);
+                if !is_filesystem || is_compressed {
+                    return Ok(ECS_HIDDEN.0 as _);
+                }
+            }
+        }
         Ok(ECS_ENABLED.0 as _)
     }
 
@@ -92,10 +127,11 @@ impl IExplorerCommand_Impl for ExplorerCommandInjector_Impl {
             return Ok(());
         };
 
-        let count = unsafe { items.GetCount()? };
+        let count = unsafe { items.GetCount()? }.min(MAX_INVOKE_ITEMS);
         for idx in 0..count {
             let item = unsafe { items.GetItemAt(idx)? };
-            let item_path = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)?.to_string()? };
+            let raw_path = CoTaskMemPwstr(unsafe { item.GetDisplayName(SIGDN_FILESYSPATH)? });
+            let item_path = unsafe { raw_path.0.to_string()? };
             // A failing spawn is not actionable from the menu; drop the error.
             let _ = std::process::Command::new(&exe_path)
                 .arg(&item_path)
@@ -174,21 +210,28 @@ extern "system" fn DllGetClassObject(
 /// Directory that contains `illness.exe`, i.e. two levels above the `appx` folder holding
 /// this DLL.
 fn install_folder() -> Option<PathBuf> {
-    let mut buf = vec![0u16; MAX_PATH as usize];
-    unsafe { GetModuleFileNameW(Some(DLL_INSTANCE.into()), &mut buf) };
-
-    while unsafe { GetLastError() } == ERROR_INSUFFICIENT_BUFFER {
-        buf = vec![0u16; buf.len() * 2];
-        unsafe { GetModuleFileNameW(Some(DLL_INSTANCE.into()), &mut buf) };
-    }
-
-    let len = unsafe { u_strlen(buf.as_ptr()) } as usize;
-    if len == 0 {
+    let instance = DLL_INSTANCE.load(Ordering::Acquire);
+    if instance.is_null() {
         return None;
     }
-    let module_path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
-    let install_folder = module_path.parent()?.parent()?;
-    Some(install_folder.to_path_buf())
+    let hinstance = HINSTANCE(instance);
+    let mut cap = MAX_PATH as usize;
+    loop {
+        let mut buf = vec![0u16; cap];
+        let len = unsafe { GetModuleFileNameW(Some(hinstance.into()), &mut buf) } as usize;
+        if len == 0 {
+            return None;
+        }
+        if len < buf.len() {
+            let module_path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+            let install_folder = module_path.parent()?.parent()?;
+            return Some(install_folder.to_path_buf());
+        }
+        if cap >= MAX_MODULE_PATH_CHARS {
+            return None;
+        }
+        cap = (cap * 2).min(MAX_MODULE_PATH_CHARS);
+    }
 }
 
 /// Absolute path of `illness.exe` next to the install folder.
