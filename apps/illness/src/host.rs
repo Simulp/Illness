@@ -782,6 +782,50 @@ impl ApplicationHandler<UserEvent> for Host {
                 }
                 window.request_redraw();
             }
+            WindowEvent::KeyboardInput {
+                event: ref key_event,
+                is_synthetic,
+                ..
+            } => {
+                if !is_synthetic
+                    && matches!(key_event.logical_key, winit::keyboard::Key::Dead(_))
+                {
+                    return;
+                }
+                if let Some(state) = self.state.as_mut() {
+                    let response = state.on_window_event(&window, &event);
+                    let mut recovered_text = false;
+                    if !is_synthetic && key_event.state == ElementState::Pressed {
+                        let key_mods = state.egui_input().events.last().and_then(|e| match e {
+                            egui::Event::Key {
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } => Some(*modifiers),
+                            _ => None,
+                        });
+                        if let Some(mods) = key_mods
+                            && let Some(text) = altgr_recovered_text(
+                                mods.ctrl || mods.command,
+                                mods.alt,
+                                key_event
+                                    .text
+                                    .as_deref()
+                                    .or_else(|| key_event.logical_key.to_text()),
+                            )
+                        {
+                            state
+                                .egui_input_mut()
+                                .events
+                                .push(egui::Event::Text(text.to_owned()));
+                            recovered_text = true;
+                        }
+                    }
+                    if response.repaint || recovered_text {
+                        window.request_redraw();
+                    }
+                }
+            }
             WindowEvent::Occluded(occluded) => {
                 self.info.occluded = Some(occluded);
                 if let Some(state) = self.state.as_mut()
@@ -1195,12 +1239,26 @@ fn log_gpu(window: &Arc<Window>, painter: &egui_wgpu::winit::Painter) -> (bool, 
     }
 }
 
+/// Recover printable text produced by AltGr (`Ctrl+Alt`) key presses that
+/// `egui-winit` suppresses whenever `ctrl`/`command` is held.
+fn altgr_recovered_text(ctrl: bool, alt: bool, text: Option<&str>) -> Option<&str> {
+    if !(ctrl && alt) {
+        return None;
+    }
+    let text = text?;
+    if text.is_empty() || text.chars().any(char::is_control) {
+        return None;
+    }
+    Some(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        CloseDecision, DownButtons, SurfaceResize, cancel_close_requested, close_decision,
-        close_paint_retry_needed, coalesce_pointer_moves, event_needs_redraw, exit_config_warning,
-        pointer_event_needs_redraw, pointer_position_points, surface_resize, terminal_button,
+        CloseDecision, DownButtons, SurfaceResize, altgr_recovered_text, cancel_close_requested,
+        close_decision, close_paint_retry_needed, coalesce_pointer_moves, event_needs_redraw,
+        exit_config_warning, pointer_event_needs_redraw, pointer_position_points, surface_resize,
+        terminal_button,
     };
     use egui::ViewportCommand;
     use winit::dpi::{PhysicalPosition, PhysicalSize};
@@ -1571,5 +1629,18 @@ mod tests {
             surface_resize(Some((1180, 760)), true, false, (0, 760), (0, 760)),
             SurfaceResize::Deferred
         );
+    }
+
+    #[test]
+    fn altgr_recovered_text_accepts_only_printable_ctrl_alt_text() {
+        assert_eq!(altgr_recovered_text(true, true, Some("@")), Some("@"));
+        assert_eq!(altgr_recovered_text(true, true, Some("€")), Some("€"));
+        assert_eq!(altgr_recovered_text(true, true, Some("\\")), Some("\\"));
+        assert_eq!(altgr_recovered_text(true, false, Some("q")), None);
+        assert_eq!(altgr_recovered_text(false, true, Some("q")), None);
+        assert_eq!(altgr_recovered_text(true, true, Some("")), None);
+        assert_eq!(altgr_recovered_text(true, true, Some("\x11")), None);
+        assert_eq!(altgr_recovered_text(true, true, Some("\r")), None);
+        assert_eq!(altgr_recovered_text(true, true, None), None);
     }
 }

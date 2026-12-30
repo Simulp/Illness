@@ -3146,6 +3146,9 @@ impl TerminalView {
         let has_text = events
             .iter()
             .any(|event| matches!(event, Event::Text(_) | Event::Ime(ImeEvent::Commit(_))));
+        let has_ime_commit = events
+            .iter()
+            .any(|event| matches!(event, Event::Ime(ImeEvent::Commit(_))));
         let mut bytes = Vec::new();
         let mut encoded_text_keys = 0_usize;
         let mut paired_text_modifiers = None;
@@ -3168,7 +3171,8 @@ impl TerminalView {
                         _ => None,
                     });
                     let report_all_keys = modes.kitty_keyboard & KITTY_REPORT_ALL_KEYS != 0;
-                    let alt_gr_text = mods.ctrl && mods.alt && has_text;
+                    let alt_gr_text =
+                        mods.ctrl && mods.alt && (paired_text.is_some() || has_ime_commit);
                     paired_text_modifiers = paired_text.map(|_| {
                         if alt_gr_text {
                             Modifiers::default()
@@ -3185,7 +3189,8 @@ impl TerminalView {
                         bytes.extend_from_slice(&encode_key(KeyInput::new(key, mods, None), modes));
                     } else if let Some(ch) = printable_char(*key)
                         && ((report_all_keys && paired_text.is_some() && !alt_gr_text)
-                            || (mods.ctrl && (!mods.alt || !has_text))
+                            || (mods.ctrl
+                                && (!mods.alt || (paired_text.is_none() && !has_ime_commit)))
                             || (modes.kitty_keyboard & KITTY_DISAMBIGUATE != 0
                                 && (mods.shift || mods.ctrl || mods.alt)
                                 && !alt_gr_text
@@ -6663,6 +6668,22 @@ mod tests {
                 Event::Text("@".to_string())
             ]),
             Some(b"@".to_vec())
+        );
+    }
+
+    #[test]
+    fn unrelated_text_in_frame_does_not_suppress_ctrl_alt_chord() {
+        let ctrl_alt = Modifiers {
+            alt: true,
+            ..ctrl_mods()
+        };
+        assert_eq!(
+            encode_input_with(vec![
+                key_event(EguiKey::Q, ctrl_alt),
+                key_event(EguiKey::A, Modifiers::default()),
+                Event::Text("a".to_string()),
+            ]),
+            Some(b"\x1b\x11a".to_vec())
         );
     }
 
