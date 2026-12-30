@@ -153,6 +153,8 @@ pub(crate) struct QueryScanner {
     /// DEC mode 1004 (focus reporting), mirrored atomically so the UI never has
     /// to lock `FairMutex<Term>` on background tabs every frame.
     focus_reporting: Arc<AtomicBool>,
+    /// Current theme polarity (`true` = dark) for synchronous `CSI ? 996 n` DSR queries.
+    scheme_dark: Arc<AtomicBool>,
 }
 
 impl QueryScanner {
@@ -161,17 +163,33 @@ impl QueryScanner {
         color_scheme_reporting: Arc<AtomicBool>,
         color_scheme_generation: Arc<AtomicU32>,
     ) -> Self {
-        Self::with_focus(
+        Self::with_handles(
             color_scheme_reporting,
             color_scheme_generation,
             Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(true)),
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_focus(
         color_scheme_reporting: Arc<AtomicBool>,
         color_scheme_generation: Arc<AtomicU32>,
         focus_reporting: Arc<AtomicBool>,
+    ) -> Self {
+        Self::with_handles(
+            color_scheme_reporting,
+            color_scheme_generation,
+            focus_reporting,
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    pub(crate) fn with_handles(
+        color_scheme_reporting: Arc<AtomicBool>,
+        color_scheme_generation: Arc<AtomicU32>,
+        focus_reporting: Arc<AtomicBool>,
+        scheme_dark: Arc<AtomicBool>,
     ) -> Self {
         let mut csi = CsiParams {
             prefix: 0,
@@ -188,6 +206,7 @@ impl QueryScanner {
             color_scheme_reporting,
             color_scheme_generation,
             focus_reporting,
+            scheme_dark,
         }
     }
 
@@ -316,7 +335,7 @@ impl QueryScanner {
         let params = csi.as_slice();
 
         match (csi.prefix, final_byte) {
-            (b'>', b'q') if params == b"0" => {
+            (b'>', b'q') if params.is_empty() || params == b"0" => {
                 if replies.len() < MAX_REPLIES_PER_FEED {
                     push_xtversion_reply(replies);
                 }
@@ -324,6 +343,13 @@ impl QueryScanner {
             (0, b't') if params == b"16" => {
                 if replies.len() < MAX_REPLIES_PER_FEED {
                     push_cell_size_reply(replies, cell_px);
+                }
+            }
+            (b'?', b'n') if params == b"996" => {
+                if replies.len() < MAX_REPLIES_PER_FEED {
+                    replies.extend_from_slice(color_scheme_report(
+                        self.scheme_dark.load(Ordering::Acquire),
+                    ));
                 }
             }
             (0, b'~') if params == b"200" => {
@@ -455,6 +481,7 @@ pub(crate) struct QueryShared {
 }
 
 impl QueryShared {
+    #[cfg(test)]
     pub(crate) fn new(
         color_scheme_reporting: Arc<AtomicBool>,
         color_scheme_generation: Arc<AtomicU32>,
@@ -466,16 +493,32 @@ impl QueryShared {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn with_focus(
         color_scheme_reporting: Arc<AtomicBool>,
         color_scheme_generation: Arc<AtomicU32>,
         focus_reporting: Arc<AtomicBool>,
     ) -> Self {
+        Self::with_handles(
+            color_scheme_reporting,
+            color_scheme_generation,
+            focus_reporting,
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    pub(crate) fn with_handles(
+        color_scheme_reporting: Arc<AtomicBool>,
+        color_scheme_generation: Arc<AtomicU32>,
+        focus_reporting: Arc<AtomicBool>,
+        scheme_dark: Arc<AtomicBool>,
+    ) -> Self {
         Self {
-            scanner: QueryScanner::with_focus(
+            scanner: QueryScanner::with_handles(
                 color_scheme_reporting,
                 color_scheme_generation,
                 focus_reporting,
+                scheme_dark,
             ),
             pending: Vec::new(),
             pending_since: None,
@@ -828,6 +871,7 @@ pub(crate) struct QueryAnsweringPty<P: EventedPty> {
     color_scheme_reporting: Arc<AtomicBool>,
     color_scheme_generation: Arc<AtomicU32>,
     focus_reporting: Arc<AtomicBool>,
+    scheme_dark: Arc<AtomicBool>,
     state: Arc<Mutex<QueryShared>>,
 }
 
@@ -838,10 +882,12 @@ impl<P: EventedPty> QueryAnsweringPty<P> {
         let color_scheme_reporting = Arc::new(AtomicBool::new(false));
         let color_scheme_generation = Arc::new(AtomicU32::new(0));
         let focus_reporting = Arc::new(AtomicBool::new(false));
-        let state = Arc::new(Mutex::new(QueryShared::with_focus(
+        let scheme_dark = Arc::new(AtomicBool::new(true));
+        let state = Arc::new(Mutex::new(QueryShared::with_handles(
             color_scheme_reporting.clone(),
             color_scheme_generation.clone(),
             focus_reporting.clone(),
+            scheme_dark.clone(),
         )));
 
         Self {
@@ -859,6 +905,7 @@ impl<P: EventedPty> QueryAnsweringPty<P> {
             color_scheme_reporting,
             color_scheme_generation,
             focus_reporting,
+            scheme_dark,
             state,
         }
     }
@@ -889,6 +936,12 @@ impl<P: EventedPty> QueryAnsweringPty<P> {
     /// without locking `FairMutex<Term>`.
     pub(crate) fn focus_reporting_handle(&self) -> Arc<AtomicBool> {
         self.focus_reporting.clone()
+    }
+
+    /// Handle shared with [`crate::Session`] so `CSI ? 996 n` answers with the
+    /// current theme polarity.
+    pub(crate) fn scheme_dark_handle(&self) -> Arc<AtomicBool> {
+        self.scheme_dark.clone()
     }
 }
 
@@ -1837,5 +1890,28 @@ mod tests {
             replies.len()
         );
         assert!(!replies.is_empty());
+    }
+
+    #[test]
+    fn answers_parameterless_xtversion_and_dsr_996() {
+        let dark = Arc::new(AtomicBool::new(true));
+        let mut scanner = QueryScanner::with_handles(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+            dark.clone(),
+        );
+        let mut replies = Vec::new();
+        scanner.feed(b"\x1b[>q", (8, 16), &mut replies);
+        assert_eq!(replies, XTVERSION_REPLY.as_bytes());
+
+        replies.clear();
+        scanner.feed(b"\x1b[?996n", (8, 16), &mut replies);
+        assert_eq!(replies, b"\x1b[?997;1n");
+
+        dark.store(false, Ordering::Release);
+        replies.clear();
+        scanner.feed(b"\x1b[?996n", (8, 16), &mut replies);
+        assert_eq!(replies, b"\x1b[?997;2n");
     }
 }

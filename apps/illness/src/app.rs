@@ -3341,8 +3341,9 @@ impl IllnessApp {
                     SessionEvent::Bell => bell = true,
                     SessionEvent::ClipboardStore(text) => ctx.copy_text(text),
                     SessionEvent::PtyWrite(bytes) => session.write(&bytes),
-                    SessionEvent::ColorRequest(index) => {
-                        session.write(color_response(index, theme).as_bytes());
+                    SessionEvent::ColorRequest(index, format) => {
+                        let dynamic = session.dynamic_color(index);
+                        session.write(color_response(index, theme, dynamic, Some(&format)).as_bytes());
                     }
                     SessionEvent::TextAreaSizeRequest(format) => {
                         // Alacritty builds the reply; `CSI 14 t` must report pixels, and the
@@ -3442,6 +3443,7 @@ impl IllnessApp {
                 tab.reported_scheme = None;
                 continue;
             };
+            session.set_color_scheme_flag(dark);
             if tab.recovery || session.is_exited() || !session.color_scheme_reporting() {
                 // Clearing also lets a restarted tab report again.
                 tab.reported_scheme = None;
@@ -6104,12 +6106,46 @@ fn wheel_zoom_direction(notches: f32) -> Option<f32> {
     }
 }
 
-fn color_response(index: usize, theme: &Theme) -> String {
-    let (prefix, color) = match index {
-        256 => ("10".to_string(), theme.fg),
-        257 => ("11".to_string(), theme.bg),
-        258 => ("12".to_string(), theme.cursor),
-        palette => (format!("4;{}", palette % 256), theme.ansi[palette % 16]),
+fn xterm_256_color(index: usize, theme: &Theme) -> Rgb {
+    match index {
+        0..=15 => theme.ansi[index],
+        16..=231 => {
+            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let offset = index - 16;
+            Rgb::new(
+                LEVELS[offset / 36],
+                LEVELS[(offset / 6) % 6],
+                LEVELS[offset % 6],
+            )
+        }
+        232..=255 => {
+            let level = (8 + (index - 232) * 10) as u8;
+            Rgb::new(level, level, level)
+        }
+        _ => theme.ansi[index % 16],
+    }
+}
+
+fn color_response(
+    index: usize,
+    theme: &Theme,
+    dynamic: Option<Rgb>,
+    format: Option<&illness_term::ColorFormatter>,
+) -> String {
+    let color = dynamic.unwrap_or_else(|| match index {
+        256 => theme.fg,
+        257 => theme.bg,
+        258 => theme.cursor,
+        palette => xterm_256_color(palette % 256, theme),
+    });
+    if let Some(format) = format {
+        return format(color);
+    }
+    let prefix = match index {
+        256 => "10".to_string(),
+        257 => "11".to_string(),
+        258 => "12".to_string(),
+        palette => format!("4;{}", palette % 256),
     };
     let red = u16::from(color.r) * 257;
     let green = u16::from(color.g) * 257;
@@ -9088,9 +9124,35 @@ mod tests {
     #[test]
     fn color_response_uses_sixteen_bit_channels() {
         let theme = Theme::by_name("Illness Dark");
-        assert_eq!(color_response(256, theme), "\x1b]10;rgb:d6d6/d6d6/dddd\x07");
-        assert_eq!(color_response(1, theme), "\x1b]4;1;rgb:f7f7/7676/8e8e\x07");
-        assert_eq!(color_response(257, theme), "\x1b]11;rgb:0c0c/0c0c/0f0f\x07");
+        assert_eq!(
+            color_response(256, theme, None, None),
+            "\x1b]10;rgb:d6d6/d6d6/dddd\x07"
+        );
+        assert_eq!(
+            color_response(1, theme, None, None),
+            "\x1b]4;1;rgb:f7f7/7676/8e8e\x07"
+        );
+        assert_eq!(
+            color_response(257, theme, None, None),
+            "\x1b]11;rgb:0c0c/0c0c/0f0f\x07"
+        );
+        // xterm-256 cube index 196 = (5, 0, 0) -> (255, 0, 0).
+        assert_eq!(
+            color_response(196, theme, None, None),
+            "\x1b]4;196;rgb:ffff/0000/0000\x07"
+        );
+        // Grayscale ramp index 232 -> 8/8/8.
+        assert_eq!(
+            color_response(232, theme, None, None),
+            "\x1b]4;232;rgb:0808/0808/0808\x07"
+        );
+        // Dynamic override and ST formatter are preserved.
+        let formatter: illness_term::ColorFormatter =
+            std::sync::Arc::new(|rgb| format!("\x1b]11;rgb:{:02x}/{:02x}/{:02x}\x1b\\", rgb.r, rgb.g, rgb.b));
+        assert_eq!(
+            color_response(257, theme, Some(Rgb::new(0x11, 0x22, 0x33)), Some(&formatter)),
+            "\x1b]11;rgb:11/22/33\x1b\\"
+        );
     }
 
     #[test]

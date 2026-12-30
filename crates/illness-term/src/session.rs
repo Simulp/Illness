@@ -121,6 +121,8 @@ pub struct TermModes {
     pub bracketed_paste: bool,
     pub mouse_reporting: bool,
     pub sgr_mouse: bool,
+    /// DECSET 1005: UTF-8 coordinate encoding for legacy mouse reports.
+    pub utf8_mouse: bool,
     /// DECSET 1002: report motion while a button is held.
     pub mouse_drag: bool,
     /// DECSET 1003: report every motion, including hover with no button held.
@@ -131,6 +133,9 @@ pub struct TermModes {
     pub kitty_keyboard: u8,
 }
 
+/// Formatter closure preserving the requester's OSC terminator (`BEL` or `ST`).
+pub type ColorFormatter = Arc<dyn Fn(illness_core::Rgb) -> String + Sync + Send + 'static>;
+
 /// Events emitted by the terminal and PTY event loop.
 #[derive(Clone)]
 pub enum SessionEvent {
@@ -139,8 +144,8 @@ pub enum SessionEvent {
     Bell,
     ClipboardStore(String),
     PtyWrite(Vec<u8>),
-    /// Palette index to answer with the active theme color.
-    ColorRequest(usize),
+    /// Palette index and requester formatter to answer with the active color.
+    ColorRequest(usize, ColorFormatter),
     /// The child asked for the text area size. The closure is alacritty's own formatter, so the
     /// UI only supplies the live [`WindowSize`] and writes back the returned reply.
     TextAreaSizeRequest(Arc<dyn Fn(WindowSize) -> String + Sync + Send + 'static>),
@@ -158,7 +163,7 @@ impl std::fmt::Debug for SessionEvent {
             Self::Bell => f.write_str("Bell"),
             Self::ClipboardStore(_) => f.write_str("ClipboardStore"),
             Self::PtyWrite(_) => f.write_str("PtyWrite"),
-            Self::ColorRequest(index) => f.debug_tuple("ColorRequest").field(index).finish(),
+            Self::ColorRequest(index, _) => f.debug_tuple("ColorRequest").field(index).finish(),
             Self::TextAreaSizeRequest(_) => f.write_str("TextAreaSizeRequest"),
             Self::ChildExit(status) => f.debug_tuple("ChildExit").field(status).finish(),
             Self::CursorBlinkingChange => f.write_str("CursorBlinkingChange"),
@@ -200,7 +205,16 @@ impl EventListener for EventProxy {
             Event::Bell => Some(SessionEvent::Bell),
             Event::ClipboardStore(_, text) => Some(SessionEvent::ClipboardStore(text)),
             Event::PtyWrite(text) => Some(SessionEvent::PtyWrite(text.into_bytes())),
-            Event::ColorRequest(index, _) => Some(SessionEvent::ColorRequest(index)),
+            Event::ColorRequest(index, format) => {
+                let formatter: ColorFormatter = Arc::new(move |rgb: illness_core::Rgb| {
+                    format(alacritty_terminal::vte::ansi::Rgb {
+                        r: rgb.r,
+                        g: rgb.g,
+                        b: rgb.b,
+                    })
+                });
+                Some(SessionEvent::ColorRequest(index, formatter))
+            }
             Event::TextAreaSizeRequest(format) => Some(SessionEvent::TextAreaSizeRequest(format)),
             Event::ChildExit(status) => {
                 let code = status.code().unwrap_or(-1);
@@ -283,6 +297,8 @@ pub struct Session {
     /// Every enable bumps it, so a new TUI that re-pushes the same mode still gets its
     /// first `CSI ? 997 n` report. A disable and re-enable inside one frame still gets a report.
     color_scheme_generation: Arc<AtomicU32>,
+    /// Current theme polarity (`true` = dark) for `CSI ? 996 n`.
+    scheme_dark: Arc<AtomicBool>,
     /// Scanner position and unanswered replies, shared with the PTY query reader so
     /// [`Session::reset_terminal`] can clear them. `None` only in sessions without a
     /// PTY.
@@ -385,6 +401,7 @@ impl Session {
         let color_scheme_reporting = pty.color_scheme_reporting_handle();
         let color_scheme_generation = pty.color_scheme_generation_handle();
         let focus_reporting = pty.focus_reporting_handle();
+        let scheme_dark = pty.scheme_dark_handle();
         let query_state = pty.query_state_handle();
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)
             .context("failed to start terminal event loop")?;
@@ -409,6 +426,7 @@ impl Session {
             pty_cell_px,
             color_scheme_reporting,
             color_scheme_generation,
+            scheme_dark,
             query_state: Some(query_state),
             child_pid,
             #[cfg(any(test, feature = "test-util"))]
@@ -496,6 +514,7 @@ impl Session {
                 cursor: render_cursor,
                 display_offset,
                 mode,
+                colors,
                 ..
             } = term.renderable_content();
 
@@ -523,8 +542,8 @@ impl Session {
                 }
                 cells.push(SnapshotCell {
                     ch: cell.c,
-                    fg: cell.fg,
-                    bg: cell.bg,
+                    fg: resolve_dynamic_color(cell.fg, colors),
+                    bg: resolve_dynamic_color(cell.bg, colors),
                     flags: cell.flags.into(),
                     hyperlink,
                     combining_start,
@@ -818,6 +837,18 @@ impl Session {
         self.color_scheme_generation.load(Ordering::Acquire)
     }
 
+    /// Read a dynamic OSC 4/10/11/12 palette override set by the child.
+    pub fn dynamic_color(&self, index: usize) -> Option<illness_core::Rgb> {
+        let term = self.term.lock();
+        let color = term.colors()[index]?;
+        Some(illness_core::Rgb::new(color.r, color.g, color.b))
+    }
+
+    /// Update the polarity reported for synchronous `CSI ? 996 n` queries.
+    pub fn set_color_scheme_flag(&self, dark: bool) {
+        self.scheme_dark.store(dark, Ordering::Release);
+    }
+
     /// Tell the child the current colour scheme: `CSI ? 997;1 n` for dark, `;2 n` for light.
     ///
     /// Writes through [`Session::write`], i.e. the event loop's `Msg::Input` path, so it shares
@@ -901,9 +932,12 @@ impl Session {
         let term = Term::new(config, &grid, proxy);
         let color_scheme_reporting = Arc::new(AtomicBool::new(false));
         let color_scheme_generation = Arc::new(AtomicU32::new(0));
-        let query_state = Arc::new(Mutex::new(QueryShared::new(
+        let scheme_dark = Arc::new(AtomicBool::new(true));
+        let query_state = Arc::new(Mutex::new(QueryShared::with_handles(
             color_scheme_reporting.clone(),
             color_scheme_generation.clone(),
+            Arc::new(AtomicBool::new(false)),
+            scheme_dark.clone(),
         )));
 
         Self {
@@ -924,6 +958,7 @@ impl Session {
             pty_cell_px: Arc::new(AtomicU32::new(pack_cell_px((8, 16)))),
             color_scheme_reporting,
             color_scheme_generation,
+            scheme_dark,
             query_state: Some(query_state),
             child_pid,
             #[cfg(any(test, feature = "test-util"))]
@@ -1054,12 +1089,26 @@ fn side_of(side: Side) -> Direction {
     }
 }
 
+fn resolve_dynamic_color(
+    color: alacritty_terminal::vte::ansi::Color,
+    colors: &alacritty_terminal::term::color::Colors,
+) -> alacritty_terminal::vte::ansi::Color {
+    use alacritty_terminal::vte::ansi::Color;
+
+    match color {
+        Color::Indexed(index) => colors[usize::from(index)].map_or(color, Color::Spec),
+        Color::Named(named) => colors[named].map_or(color, Color::Spec),
+        Color::Spec(_) => color,
+    }
+}
+
 fn modes_from(mode: TermMode) -> TermModes {
     TermModes {
         app_cursor: mode.contains(TermMode::APP_CURSOR),
         bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
         mouse_reporting: mode.intersects(TermMode::MOUSE_MODE),
         sgr_mouse: mode.contains(TermMode::SGR_MOUSE),
+        utf8_mouse: mode.contains(TermMode::UTF8_MOUSE),
         mouse_drag: mode.contains(TermMode::MOUSE_DRAG),
         mouse_motion: mode.contains(TermMode::MOUSE_MOTION),
         alternate_screen: mode.contains(TermMode::ALT_SCREEN),

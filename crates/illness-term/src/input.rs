@@ -189,14 +189,23 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
                 // because a plain shell prompt reads a leading ESC as RevertLine
                 // and clears the line. Ctrl+Shift+Enter always stays CR.
                 vec![ESC, 0x0d]
+            } else if mods.ctrl && !mods.shift {
+                single(0x0a, mods.alt)
             } else {
                 single(0x0d, mods.alt)
             }
         }
         Key::Tab if kitty && modified => csi_u(9, mods),
-        Key::Tab if mods.shift => vec![ESC, b'[', b'Z'],
+        Key::Tab if mods.shift => {
+            if mods.alt {
+                vec![ESC, ESC, b'[', b'Z']
+            } else {
+                vec![ESC, b'[', b'Z']
+            }
+        }
         Key::Tab => single(0x09, mods.alt),
         Key::Backspace if kitty && modified => csi_u(127, mods),
+        Key::Backspace if mods.ctrl => single(0x08, mods.alt),
         Key::Backspace => single(0x7f, mods.alt),
         Key::Escape if kitty => csi_u(27, mods),
         Key::Escape => single(ESC, mods.alt),
@@ -204,8 +213,8 @@ pub fn encode_key(input: KeyInput, modes: KeyModes) -> Vec<u8> {
         Key::Down => arrow(b'B', mods, modes.app_cursor),
         Key::Right => arrow(b'C', mods, modes.app_cursor),
         Key::Left => arrow(b'D', mods, modes.app_cursor),
-        Key::Home => csi_simple(b'H', mods),
-        Key::End => csi_simple(b'F', mods),
+        Key::Home => arrow(b'H', mods, modes.app_cursor),
+        Key::End => arrow(b'F', mods, modes.app_cursor),
         Key::Insert => tilde(2, mods),
         Key::Delete => tilde(3, mods),
         Key::PageUp => tilde(5, mods),
@@ -268,14 +277,15 @@ fn push_char(out: &mut Vec<u8>, ch: char) {
     out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
 }
 
-/// Encode a mouse report, either SGR or legacy X10.
-pub fn encode_mouse(
+/// Encode a mouse report in SGR, UTF-8 (`?1005h`), or legacy X10 encoding.
+pub fn encode_mouse_mode(
     phase: MousePhase,
     button: MouseButton,
     col: usize,
     row: usize,
     mods: Mods,
     sgr: bool,
+    utf8_mouse: bool,
 ) -> Vec<u8> {
     let bits = mouse_mod_bits(mods);
     let base = mouse_button_code(button);
@@ -298,9 +308,31 @@ pub fn encode_mouse(
             row.saturating_add(1)
         )
         .into_bytes()
+    } else if utf8_mouse {
+        // UTF-8 mouse mode (?1005h) encodes coords offset by 33 as UTF-8 chars up to 2015.
+        if col > 2015 || row > 2015 {
+            return Vec::new();
+        }
+        let code = if phase == MousePhase::Release {
+            3 + bits
+        } else {
+            base + bits + motion
+        };
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(&[ESC, b'[', b'M', 32 + code]);
+        if let Some(ch) = char::from_u32((col + 33) as u32) {
+            push_char(&mut out, ch);
+        }
+        if let Some(ch) = char::from_u32((row + 33) as u32) {
+            push_char(&mut out, ch);
+        }
+        out
     } else {
-        // X10 has no separate button-less motion code: a real release is button code 3,
-        // while motion reports carry the motion bit on top of the base button code.
+        // Pure X10 cannot represent coordinates past 222 without emitting invalid UTF-8
+        // bytes >= 0x80 or silently clamping. Drop out-of-range coordinates instead.
+        if col > 222 || row > 222 {
+            return Vec::new();
+        }
         let code = if phase == MousePhase::Release {
             3 + bits
         } else {
@@ -310,13 +342,25 @@ pub fn encode_mouse(
     }
 }
 
+/// Encode a mouse report, either SGR or legacy X10.
+pub fn encode_mouse(
+    phase: MousePhase,
+    button: MouseButton,
+    col: usize,
+    row: usize,
+    mods: Mods,
+    sgr: bool,
+) -> Vec<u8> {
+    encode_mouse_mode(phase, button, col, row, mods, sgr, false)
+}
+
 fn single(byte: u8, alt: bool) -> Vec<u8> {
     if alt { vec![ESC, byte] } else { vec![byte] }
 }
 
 fn encode_char(c: char, text: Option<&str>, mods: Mods, kitty_flags: u8) -> Vec<u8> {
     let kitty = kitty_flags & KITTY_DISAMBIGUATE != 0;
-    if kitty && (mods.shift || mods.ctrl || mods.alt) {
+    if kitty && (mods.ctrl || mods.alt) {
         return csi_u_with_alternate(
             kitty_char_codepoint(c, mods),
             kitty_alternate_keycode(
@@ -330,10 +374,11 @@ fn encode_char(c: char, text: Option<&str>, mods: Mods, kitty_flags: u8) -> Vec<
         );
     }
 
-    if mods.ctrl
-        && let Some(byte) = ctrl_byte(c)
-    {
-        return single(byte, mods.alt);
+    if mods.ctrl {
+        return match ctrl_byte(c) {
+            Some(byte) => single(byte, mods.alt),
+            None => Vec::new(),
+        };
     }
 
     let payload = match text.filter(|text| !text.is_empty()) {
@@ -358,15 +403,13 @@ fn ctrl_byte(c: char) -> Option<u8> {
         '@' | ' ' => Some(0x00),
         'a'..='z' => Some(c as u8 - b'a' + 1),
         'A'..='Z' => Some(c as u8 - b'A' + 1),
-        '[' => Some(0x1b),
-        '\\' => Some(0x1c),
-        ']' => Some(0x1d),
-        '^' => Some(0x1e),
-        '_' => Some(0x1f),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '-' | '/' | '7' => Some(0x1f),
         '2' => Some(0x00),
-        '6' => Some(0x1e),
-        '-' => Some(0x1f),
-        '?' => Some(0x7f),
+        '?' | '8' => Some(0x7f),
         _ => None,
     }
 }
@@ -492,13 +535,6 @@ fn shift(c: char) -> char {
         '/' => '?',
         '`' => '~',
         c => c,
-    }
-}
-
-fn csi_simple(final_byte: u8, mods: Mods) -> Vec<u8> {
-    match modifier_param(mods) {
-        Some(param) => csi_modified(final_byte, param),
-        None => vec![ESC, b'[', final_byte],
     }
 }
 
@@ -736,22 +772,24 @@ mod tests {
             kitty_keyboard: KITTY_DISAMBIGUATE | KITTY_REPORT_ALTERNATE_KEYS,
             ..KeyModes::default()
         };
-        assert_eq!(
-            encode_key(key(Key::Char(';'), SHIFT), kitty_alternate),
-            b"\x1b[59:58;2u"
-        );
-        assert_eq!(
-            encode_key(key(Key::Char('\''), SHIFT), kitty_alternate),
-            b"\x1b[39:34;2u"
-        );
+        // Flag 1 (+4) keeps Shift-only printables as plain text; Alt/Ctrl emit CSI-u.
+        assert_eq!(encode_key(key(Key::Char(';'), SHIFT), kitty_alternate), b";");
         assert_eq!(
             encode_key(typed(Key::Char(';'), ":", SHIFT), kitty_alternate),
-            b"\x1b[59:58;2u",
+            b":"
+        );
+        assert_eq!(
+            encode_key(key(Key::Char(';'), SHIFT_ALT), kitty_alternate),
+            b"\x1b[59:58;4u"
+        );
+        assert_eq!(
+            encode_key(typed(Key::Char(';'), ":", SHIFT_ALT), kitty_alternate),
+            b"\x1b[59:58;4u",
             "the committed text is the best source for the shifted alternate"
         );
         assert_eq!(
-            encode_key(key(Key::Char(';'), SHIFT), kitty()),
-            b"\x1b[59;2u",
+            encode_key(key(Key::Char(';'), SHIFT_ALT), kitty()),
+            b"\x1b[59;4u",
             "flag 1 keeps only the unshifted primary key and modifiers"
         );
     }
@@ -797,10 +835,17 @@ mod tests {
         ];
 
         for (shifted, unshifted) in cases {
+            // Under Kitty flag 1 (DISAMBIGUATE), Shift-only printables stay plain text;
+            // adding Alt/Ctrl disambiguates via CSI-u using the unshifted base codepoint.
             assert_eq!(
                 encode_key(key(Key::Char(shifted), SHIFT), kitty()),
-                format!("\x1b[{unshifted};2u").into_bytes(),
-                "Shift+{shifted}"
+                shifted.to_string().into_bytes(),
+                "Shift+{shifted} stays text under flag 1"
+            );
+            assert_eq!(
+                encode_key(key(Key::Char(shifted), SHIFT_ALT), kitty()),
+                format!("\x1b[{unshifted};4u").into_bytes(),
+                "Shift+Alt+{shifted}"
             );
         }
 
@@ -906,11 +951,17 @@ mod tests {
 
     #[test]
     fn test_ctrl_symbols() {
-        let cases: [(Key, u8); 11] = [
+        let cases: [(Key, u8); 17] = [
             (Key::Char('@'), 0x00),
             (Key::Space, 0x00),
             (Key::Char('2'), 0x00),
+            (Key::Char('3'), 0x1b),
+            (Key::Char('4'), 0x1c),
+            (Key::Char('5'), 0x1d),
             (Key::Char('6'), 0x1e),
+            (Key::Char('7'), 0x1f),
+            (Key::Char('8'), 0x7f),
+            (Key::Char('/'), 0x1f),
             (Key::Char('-'), 0x1f),
             (Key::Char('['), 0x1b),
             (Key::Char('\\'), 0x1c),
@@ -923,6 +974,7 @@ mod tests {
         for (k, byte) in cases {
             assert_eq!(encode_key(key(k, CTRL), plain()), vec![byte], "Ctrl+{k:?}");
         }
+        assert!(encode_key(key(Key::Char('9'), CTRL), plain()).is_empty());
     }
 
     #[test]
@@ -948,13 +1000,15 @@ mod tests {
 
     #[test]
     fn test_control_keys() {
-        let cases: [(KeyInput, &[u8]); 7] = [
+        let cases: [(KeyInput, &[u8]); 9] = [
             (key(Key::Enter, NONE), b"\r"),
             (key(Key::Tab, NONE), b"\t"),
             (key(Key::Backspace, NONE), b"\x7f"),
+            (key(Key::Backspace, CTRL), b"\x08"),
+            (key(Key::Backspace, CTRL_ALT), b"\x1b\x08"),
             (key(Key::Escape, NONE), b"\x1b"),
             (key(Key::Space, NONE), b" "),
-            (key(Key::Enter, CTRL), b"\r"),
+            (key(Key::Enter, CTRL), b"\n"),
             (key(Key::Enter, ALT), b"\x1b\r"),
         ];
 
@@ -969,6 +1023,10 @@ mod tests {
         assert_eq!(
             encode_key(typed(Key::Tab, "ignored", SHIFT), plain()),
             b"\x1b[Z"
+        );
+        assert_eq!(
+            encode_key(key(Key::Tab, SHIFT_ALT), plain()),
+            b"\x1b\x1b[Z"
         );
     }
 
@@ -995,7 +1053,7 @@ mod tests {
             (key(Key::Char('a'), CTRL_ALT), b"\x1b\x01"),
             (key(Key::Char('['), CTRL_ALT), b"\x1b\x1b"),
             (key(Key::Space, CTRL_ALT), b"\x1b\x00"),
-            (key(Key::Char('1'), CTRL_ALT), b"\x1b1"),
+            (key(Key::Char('1'), CTRL_ALT), b""),
         ];
 
         for (input, expected) in cases {
@@ -1045,6 +1103,12 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(encode_key(input, plain()), expected);
         }
+        let app_cursor = KeyModes {
+            app_cursor: true,
+            ..plain()
+        };
+        assert_eq!(encode_key(key(Key::Home, NONE), app_cursor), b"\x1bOH");
+        assert_eq!(encode_key(key(Key::End, NONE), app_cursor), b"\x1bOF");
     }
 
     #[test]
@@ -1150,6 +1214,19 @@ mod tests {
         for (phase, button, col, row, mods, expected) in cases {
             assert_eq!(encode_mouse(phase, button, col, row, mods, true), expected);
         }
+    }
+
+    #[test]
+    fn utf8_and_x10_mouse_bounds() {
+        // X10 drops coordinates > 222 instead of clamping.
+        assert!(encode_mouse_mode(MousePhase::Press, MouseButton::Left, 223, 0, NONE, false, false).is_empty());
+        assert!(encode_mouse_mode(MousePhase::Press, MouseButton::Left, 0, 223, NONE, false, false).is_empty());
+        assert!(!encode_mouse_mode(MousePhase::Press, MouseButton::Left, 222, 222, NONE, false, false).is_empty());
+
+        // UTF-8 mouse encodes column 100 (100 + 33 = 133 = U+0085 -> C2 85).
+        let encoded = encode_mouse_mode(MousePhase::Press, MouseButton::Left, 100, 0, NONE, false, true);
+        assert_eq!(encoded, b"\x1b[M \xc2\x85!");
+        assert!(encode_mouse_mode(MousePhase::Press, MouseButton::Left, 2016, 0, NONE, false, true).is_empty());
     }
 
     #[test]
@@ -1271,10 +1348,10 @@ mod tests {
 
     #[test]
     fn ctrl_enter_unchanged() {
-        assert_eq!(encode_key(key(Key::Enter, CTRL), plain()), vec![0x0d]);
+        assert_eq!(encode_key(key(Key::Enter, CTRL), plain()), vec![0x0a]);
         assert_eq!(
             encode_key(key(Key::Enter, CTRL_ALT), plain()),
-            vec![0x1b, 0x0d]
+            vec![0x1b, 0x0a]
         );
         assert_eq!(
             encode_key(key(Key::Enter, CTRL_SHIFT), plain()),

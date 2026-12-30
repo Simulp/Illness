@@ -12,7 +12,7 @@ use illness_term::snapshot::CellFlags;
 use illness_term::{
     CellSpan, Color, GridSize, Key, KeyInput, KeyModes, Mods, MouseButton, MousePhase, SearchHit,
     SearchSpec, SelectionSpan, SelectionType, Session, Side, Snapshot, SnapshotCell, TermModes,
-    encode_key, encode_mouse, encode_paste, find_visible_matches,
+    encode_key, encode_mouse, encode_mouse_mode, encode_paste, find_visible_matches,
 };
 
 use crate::design::{self, Tokens};
@@ -2668,14 +2668,18 @@ impl TerminalView {
                     .last_report
                     .map(|cell| clamp_cell(cell, grid))
                     .unwrap_or(fallback);
-                reports.push(encode_mouse(
+                let bytes = encode_mouse_mode(
                     MousePhase::Release,
                     button,
                     col,
                     row,
                     mods,
                     self.modes.sgr_mouse,
-                ));
+                    self.modes.utf8_mouse,
+                );
+                if !bytes.is_empty() {
+                    reports.push(bytes);
+                }
             }
         }
         if paid && self.reported.is_empty() {
@@ -2825,14 +2829,16 @@ impl TerminalView {
         }
         self.motion_cell = Some(key);
         self.last_report = Some((row, col));
-        Some(encode_mouse(
+        let bytes = encode_mouse_mode(
             MousePhase::Motion,
             button,
             col,
             row,
             mods,
             self.modes.sgr_mouse,
-        ))
+            self.modes.utf8_mouse,
+        );
+        (!bytes.is_empty()).then_some(bytes)
     }
 
     /// Motion report for a pointer position.
@@ -2929,15 +2935,12 @@ impl TerminalView {
                 return (false, false);
             };
             let sgr = self.modes.sgr_mouse;
+            let utf8 = self.modes.utf8_mouse;
             for button in mouse_presses(pointer) {
-                session.write(&encode_mouse(
-                    MousePhase::Press,
-                    button,
-                    col,
-                    row,
-                    mouse_mods,
-                    sgr,
-                ));
+                let bytes = encode_mouse_mode(MousePhase::Press, button, col, row, mouse_mods, sgr, utf8);
+                if !bytes.is_empty() {
+                    session.write(&bytes);
+                }
                 self.begin_press(Some(button), mods.shift);
                 self.last_report = Some((row, col));
                 input_sent = true;
@@ -2947,14 +2950,10 @@ impl TerminalView {
             // (scrollbar drag, another tab) must not reach the child. The
             // press survives while another reported button is still down.
             for button in tracked_releases(&mut self.reported, pointer) {
-                session.write(&encode_mouse(
-                    MousePhase::Release,
-                    button,
-                    col,
-                    row,
-                    mouse_mods,
-                    sgr,
-                ));
+                let bytes = encode_mouse_mode(MousePhase::Release, button, col, row, mouse_mods, sgr, utf8);
+                if !bytes.is_empty() {
+                    session.write(&bytes);
+                }
                 self.last_report = Some((row, col));
                 input_sent = true;
             }
@@ -6807,6 +6806,8 @@ mod tests {
 
     #[test]
     fn kitty_flag_one_ime_commit_is_not_treated_as_paired_text() {
+        // Flag 1 keeps Shift-only printables as plain text (not CSI-u); unpaired
+        // Shift+Semicolon emits ':' followed by the committed IME text.
         let events = [
             key_event(EguiKey::Semicolon, Modifiers::SHIFT),
             Event::Ime(ImeEvent::Commit("日".to_string())),
@@ -6820,7 +6821,7 @@ mod tests {
             },
             true,
         );
-        let expected = [b"\x1b[59;2u".as_slice(), "日".as_bytes()].concat();
+        let expected = [b";".as_slice(), "日".as_bytes()].concat();
         assert_eq!(actual, Some(expected));
     }
 
@@ -6859,19 +6860,21 @@ mod tests {
     #[test]
     fn kitty_alternate_keys_report_shifted_punctuation_without_text() {
         let view = TerminalView::default();
-        let shifted = Modifiers::SHIFT;
+        // Flag 1 (+2/+4) keeps Shift-only printables as plain text; Shift+Alt
+        // disambiguates via CSI-u and reports alternate shifted codepoints.
+        let shifted_alt = Modifiers::SHIFT | Modifiers::ALT;
         let cases = [
-            (3, EguiKey::Semicolon, b"\x1b[59;2u".as_slice()),
-            (5, EguiKey::Semicolon, b"\x1b[59:58;2u".as_slice()),
-            (7, EguiKey::Semicolon, b"\x1b[59:58;2u".as_slice()),
-            (3, EguiKey::Quote, b"\x1b[39;2u".as_slice()),
-            (5, EguiKey::Quote, b"\x1b[39:34;2u".as_slice()),
-            (7, EguiKey::Quote, b"\x1b[39:34;2u".as_slice()),
+            (3, EguiKey::Semicolon, b"\x1b[59;4u".as_slice()),
+            (5, EguiKey::Semicolon, b"\x1b[59:58;4u".as_slice()),
+            (7, EguiKey::Semicolon, b"\x1b[59:58;4u".as_slice()),
+            (3, EguiKey::Quote, b"\x1b[39;4u".as_slice()),
+            (5, EguiKey::Quote, b"\x1b[39:34;4u".as_slice()),
+            (7, EguiKey::Quote, b"\x1b[39:34;4u".as_slice()),
         ];
 
         for (kitty_keyboard, key, expected) in cases {
             let actual = view.encode_input(
-                &[key_event(key, shifted)],
+                &[key_event(key, shifted_alt)],
                 Modifiers::default(),
                 TermModes {
                     kitty_keyboard,
@@ -6882,7 +6885,7 @@ mod tests {
             assert_eq!(
                 actual.as_deref(),
                 Some(expected),
-                "Kitty flags {kitty_keyboard}, {key:?} with Shift"
+                "Kitty flags {kitty_keyboard}, {key:?} with Shift+Alt"
             );
         }
     }
