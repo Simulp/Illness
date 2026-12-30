@@ -2172,8 +2172,11 @@ impl TerminalView {
             } else {
                 None
             };
-            if self.link_hover_wanted(ctrl, mods.shift) && hover_link.is_some() {
+            if self.link_hover_wanted(ctrl, mods.shift)
+                && let Some(url) = hover_link.as_deref()
+            {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                paint_link_tooltip(ui, &painter, pos, url, tokens, ppp);
             }
 
             if !mouse_mode
@@ -4196,6 +4199,43 @@ fn frame_interval(ui: &Ui) -> f32 {
     ui.ctx()
         .input(|input| input.stable_dt)
         .clamp(1.0 / 240.0, 1.0 / 24.0)
+}
+
+/// Draw a crisp Fluent tooltip displaying the destination URL of a Ctrl-hovered link.
+fn paint_link_tooltip(
+    ui: &Ui,
+    painter: &egui::Painter,
+    pointer: Pos2,
+    url: &str,
+    tokens: &Tokens,
+    ppp: f32,
+) {
+    const MAX_CHARS: usize = 120;
+    let display: String = match url.char_indices().nth(MAX_CHARS) {
+        Some((end, _)) => format!("{}…", &url[..end]),
+        None => url.to_owned(),
+    };
+    let font = egui::FontId::proportional(design::snap_ui_size(12.0, ppp));
+    let galley = painter.layout_no_wrap(display, font, tokens.text);
+    let pad = vec2(8.0, 4.0);
+    let size = galley.size() + pad * 2.0;
+    let screen = ui.ctx().content_rect();
+    let mut min = pointer + vec2(12.0, 18.0);
+    if min.x + size.x > screen.right() - 4.0 {
+        min.x = (screen.right() - 4.0 - size.x).max(screen.left() + 4.0);
+    }
+    if min.y + size.y > screen.bottom() - 4.0 {
+        min.y = (pointer.y - size.y - 8.0).max(screen.top() + 4.0);
+    }
+    let rect = Rect::from_min_size(min, size);
+    painter.rect_filled(rect, tokens.radius_sm, tokens.bg_elev);
+    painter.rect_stroke(
+        rect,
+        tokens.radius_sm,
+        egui::Stroke::new(1.0, tokens.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + pad, galley, tokens.text);
 }
 
 fn link_at(

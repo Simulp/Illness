@@ -2268,8 +2268,20 @@ fn import_background_into(source: &Path, directory: &Path) -> Result<PathBuf, St
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_nanos())
         .unwrap_or(0);
+    const MAX_BACKGROUND_FILE_BYTES: u64 = 64 * 1024 * 1024;
     let mut source_file = std::fs::File::open(source)
         .map_err(|error| format!("Could not read background: {error}"))?;
+    let meta = source_file
+        .metadata()
+        .map_err(|error| format!("Could not read background: {error}"))?;
+    if meta.len() > MAX_BACKGROUND_FILE_BYTES {
+        return Err("Background image exceeds the 64 MiB limit".to_string());
+    }
+    let dims = image::image_dimensions(source)
+        .map_err(|error| format!("Background is not a valid image: {error}"))?;
+    if dims.0 == 0 || dims.1 == 0 {
+        return Err("Background image has invalid dimensions".to_string());
+    }
 
     for attempt in 0..1_000_u32 {
         let target = directory.join(format!("{stem}-{stamp}-{attempt}.{extension}"));
@@ -5430,9 +5442,18 @@ mod tests {
     #[test]
     fn imported_backgrounds_get_unique_names_and_replacements_are_cleaned_up() {
         let dir = temp_dir();
-        let source = dir.join("wall.png");
-        std::fs::write(&source, b"not a real png").expect("write source");
+        let invalid = dir.join("invalid.png");
+        std::fs::write(&invalid, b"not a real png").expect("write invalid source");
         let backgrounds = dir.join("backgrounds");
+        assert!(
+            import_background_into(&invalid, &backgrounds).is_err(),
+            "non-image bytes must be rejected"
+        );
+
+        let source = dir.join("wall.png");
+        image::RgbaImage::new(1, 1)
+            .save_with_format(&source, image::ImageFormat::Png)
+            .expect("write source png");
 
         let first = import_background_into(&source, &backgrounds).expect("first import");
         let second = import_background_into(&source, &backgrounds).expect("second import");

@@ -120,6 +120,12 @@ enum ConfigState {
 
 impl ConfigState {
     fn read(path: &Path) -> Self {
+        const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.len() > MAX_CONFIG_BYTES
+        {
+            return Self::Unreadable(std::io::ErrorKind::InvalidData);
+        }
         match std::fs::read(path) {
             Ok(contents) => Self::Contents(contents),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::Missing,

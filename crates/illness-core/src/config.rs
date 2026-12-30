@@ -124,6 +124,20 @@ impl Default for Config {
     }
 }
 
+/// Upper bound on configuration file size read into memory.
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_config_string(path: &Path) -> std::io::Result<String> {
+    let meta = std::fs::metadata(path)?;
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("configuration file exceeds {} bytes", MAX_CONFIG_BYTES),
+        ));
+    }
+    std::fs::read_to_string(path)
+}
+
 impl Config {
     /// Load configuration from `%APPDATA%\illness\config.toml`.
     ///
@@ -138,7 +152,7 @@ impl Config {
     /// The caller retains its live configuration when this returns an error.
     /// Unlike startup loading, this never creates a recovery backup.
     pub fn try_load_from(path: &Path) -> Result<Self> {
-        let contents = std::fs::read_to_string(path)
+        let contents = read_config_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         let config = toml::from_str::<Self>(&contents)
             .with_context(|| format!("failed to parse {}", path.display()))?;
@@ -147,7 +161,7 @@ impl Config {
 
     /// Load from an explicit path. Useful for tests and portable installs.
     pub fn load_from(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
+        match read_config_string(path) {
             Ok(contents) => match toml::from_str::<Self>(&contents) {
                 // Duplicate names are only collapsed when loading: doing it on
                 // every settings edit would delete a profile mid-rename.

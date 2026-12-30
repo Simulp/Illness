@@ -3008,7 +3008,7 @@ impl IllnessApp {
                 .set_toast("Cannot open link: only valid HTTP and HTTPS links are supported");
             return;
         };
-        if let Err(error) = open::that(url.as_str()) {
+        if let Err(error) = open::that_detached(url.as_str()) {
             self.overlays
                 .set_toast(format!("Could not open link: {error}"));
         }
@@ -3369,15 +3369,19 @@ impl IllnessApp {
     fn drain_events(&mut self) {
         let ctx = self.ctx.clone();
         let theme = self.theme;
+        let active_index = self.active;
+        let window_focused = self.window_focused;
         let mut bell = false;
+        let mut blocked_osc52 = false;
 
-        for entry in &mut self.tabs {
+        for (index, entry) in self.tabs.iter_mut().enumerate() {
             let TabEntry::Terminal(tab) = entry else {
                 continue;
             };
             let Some(session) = tab.session.as_mut() else {
                 continue;
             };
+            let is_active_focused = window_focused && index == active_index;
             // The session borrow lives for the whole drain, so the exit instant
             // and status are collected and applied to the tab afterwards.
             let mut exit_event: Option<(Instant, Option<i32>)> = None;
@@ -3389,7 +3393,16 @@ impl IllnessApp {
                     }
                     SessionEvent::ResetTitle => tab.title = tab.profile_name.clone(),
                     SessionEvent::Bell => bell = true,
-                    SessionEvent::ClipboardStore(text) => ctx.copy_text(text),
+                    SessionEvent::ClipboardStore(text) => {
+                        if !is_active_focused {
+                            return;
+                        }
+                        if text.len() > MAX_OSC52_BYTES {
+                            blocked_osc52 = true;
+                            return;
+                        }
+                        ctx.copy_text(text);
+                    }
                     SessionEvent::PtyWrite(bytes) => session.write(&bytes),
                     SessionEvent::ColorRequest(index, format) => {
                         let dynamic = session.dynamic_color(index);
@@ -3434,6 +3447,10 @@ impl IllnessApp {
 
         if bell {
             self.flash_bell();
+        }
+        if blocked_osc52 {
+            self.overlays
+                .set_toast("Blocked oversized clipboard write from terminal");
         }
     }
 
@@ -6017,18 +6034,27 @@ fn choose_paste(text: Option<String>, image: Option<ImagePixels>) -> Option<Past
     }
 }
 
+/// Maximum clipboard bytes accepted for a single text paste.
+const MAX_PASTE_TEXT_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum OSC 52 clipboard write payload accepted from the active focused tab.
+const MAX_OSC52_BYTES: usize = 1024 * 1024;
+
 /// Read the clipboard once and decide between text and image.
 ///
 /// A text read that fails only becomes an error when no image is available, so
 /// an image-only clipboard is not reported as a clipboard failure.
 fn read_clipboard_payload() -> Result<Option<PastePayload>, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
-    let text = clipboard.get_text();
-    if let Ok(text) = &text
-        && !text.is_empty()
-    {
-        return Ok(choose_paste(Some(text.clone()), None));
-    }
+    let text_err = match clipboard.get_text() {
+        Ok(text) if !text.is_empty() => {
+            if text.len() > MAX_PASTE_TEXT_BYTES {
+                return Err("Clipboard text exceeds the 8 MiB paste limit".to_owned());
+            }
+            return Ok(choose_paste(Some(text), None));
+        }
+        Ok(_) => None,
+        Err(error) => Some(error),
+    };
     match clipboard.get_image() {
         Ok(image) => {
             // Check the dimensions before `into_owned`: a 100 MP clipboard
@@ -6048,9 +6074,9 @@ fn read_clipboard_payload() -> Result<Option<PastePayload>, String> {
                 }),
             ))
         }
-        Err(_) => match text {
-            Err(error) => Err(error.to_string()),
-            Ok(_) => Ok(None),
+        Err(_) => match text_err {
+            Some(error) => Err(error.to_string()),
+            None => Ok(None),
         },
     }
 }
@@ -6740,8 +6766,11 @@ fn route_clipboard_to_text_fields(ctx: &egui::Context) {
     }
     if paste {
         match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-            Ok(text) if !text.is_empty() => {
+            Ok(text) if !text.is_empty() && text.len() <= MAX_PASTE_TEXT_BYTES => {
                 ctx.input_mut(|input| input.events.push(Event::Paste(text)));
+            }
+            Ok(text) if text.len() > MAX_PASTE_TEXT_BYTES => {
+                log::warn!("clipboard text exceeds 8 MiB paste limit");
             }
             Ok(_) => {}
             Err(error) => log::debug!("clipboard paste unavailable: {error}"),

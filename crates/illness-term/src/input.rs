@@ -253,7 +253,6 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
-            '\x1b' | '\x03' if bracketed => {}
             '\r' => {
                 // CRLF is one line break; a lone CR is one too.
                 if chars.peek() == Some(&'\n') {
@@ -262,6 +261,10 @@ pub fn encode_paste(text: &str, bracketed: bool) -> Vec<u8> {
                 out.push(if bracketed { b'\n' } else { b'\r' });
             }
             '\n' => out.push(if bracketed { b'\n' } else { b'\r' }),
+            // Strip C1 CSI, DEL, and non-whitespace C0 controls in bracketed paste
+            // so clipboard contents cannot terminate the block or inject sequences.
+            '\u{009b}' | '\x7f' | '\x00'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f'
+                if bracketed => {}
             ch => push_char(&mut out, ch),
         }
     }
@@ -1435,6 +1438,12 @@ mod tests {
             ),
             vec![0x1b, b'[', b'M', 35, 37, 35]
         );
+    }
+
+    #[test]
+    fn bracketed_paste_strips_c0_del_and_c1_csi() {
+        let input = "a\x1b[201~b\x03c\x00d\x18e\x1af\x7fg\u{009b}201~h\ti\nj";
+        assert_eq!(encode_paste(input, true), b"\x1b[200~a[201~bcdefg201~h\ti\nj\x1b[201~");
     }
 
     #[test]

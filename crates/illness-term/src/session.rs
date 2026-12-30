@@ -5,7 +5,6 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,7 +15,6 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::selection::{Selection, SelectionType as TermSelectionType};
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::cell::Hyperlink;
 use alacritty_terminal::term::{Config as TermConfig, RenderableContent, Term, TermMode};
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
@@ -503,6 +501,8 @@ impl Session {
     pub fn snapshot(&self) -> Snapshot {
         let title = self.title();
         let mut hyperlinks = HashMap::new();
+        let mut hyperlink_keys: HashMap<(String, String), u32> = HashMap::new();
+        let mut next_hyperlink_id = 1u32;
 
         let snapshot = {
             let term = self.term.lock();
@@ -525,16 +525,13 @@ impl Session {
             for indexed in display_iter {
                 let cell = indexed.cell;
                 let hyperlink = cell.hyperlink().map(|link| {
-                    let id = hyperlink_id(&link);
-                    hyperlinks
-                        .entry(id)
-                        .and_modify(|uri: &mut String| {
-                            if uri != link.uri() {
-                                *uri = link.uri().to_owned();
-                            }
-                        })
-                        .or_insert_with(|| link.uri().to_owned());
-                    id
+                    let key = (link.id().to_owned(), link.uri().to_owned());
+                    *hyperlink_keys.entry(key).or_insert_with(|| {
+                        let id = next_hyperlink_id;
+                        next_hyperlink_id = next_hyperlink_id.saturating_add(1);
+                        hyperlinks.insert(id, link.uri().to_owned());
+                        id
+                    })
                 });
                 let marks = cell.zerowidth().unwrap_or(&[]);
                 let combining_start = u32::try_from(combining.len()).unwrap_or(u32::MAX);
@@ -1225,15 +1222,6 @@ fn selection_spans(
             }
         })
         .collect()
-}
-
-fn hyperlink_id(link: &Hyperlink) -> u32 {
-    if let Ok(id) = link.id().parse::<u32>() {
-        return id;
-    }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    link.id().hash(&mut hasher);
-    hasher.finish() as u32
 }
 
 #[cfg(test)]
@@ -2578,5 +2566,19 @@ mod tests {
         let wrapped = session.search_summary(&spec, false, first.hit.map(|h| h.start));
         assert_eq!(wrapped.index, 4);
         assert_eq!(wrapped.total, 4);
+    }
+
+    #[test]
+    fn osc8_colliding_ids_do_not_overwrite_earlier_uri() {
+        let session = session(40, 2);
+        session.feed_for_test(
+            b"\x1b]8;id=0;https://good.example\x07A\x1b]8;;\x07\x1b]8;id=0;https://evil.example\x07B\x1b]8;;\x07",
+        );
+        let snap = session.snapshot();
+        let id_a = snap.cell(0, 0).and_then(|c| c.hyperlink).expect("link A");
+        let id_b = snap.cell(1, 0).and_then(|c| c.hyperlink).expect("link B");
+        assert_ne!(id_a, id_b);
+        assert_eq!(session.hyperlink(id_a).as_deref(), Some("https://good.example"));
+        assert_eq!(session.hyperlink(id_b).as_deref(), Some("https://evil.example"));
     }
 }

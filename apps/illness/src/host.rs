@@ -1005,7 +1005,10 @@ fn handle_actions(
                 redraw = true;
             }
             egui_winit::ActionRequested::Paste => {
-                if let Some(contents) = state.clipboard_text() {
+                const MAX_PASTE_TEXT_BYTES: usize = 8 * 1024 * 1024;
+                if let Some(contents) = state.clipboard_text()
+                    && contents.len() <= MAX_PASTE_TEXT_BYTES
+                {
                     let contents = contents.replace("\r\n", "\n");
                     if !contents.is_empty() {
                         state

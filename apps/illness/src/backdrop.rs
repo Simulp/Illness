@@ -679,26 +679,25 @@ fn load_blurred(path: &Path, token: &WarmToken) -> Result<LoadedImage, String> {
 }
 
 fn decode_image(path: &Path) -> Result<image::DynamicImage, String> {
-    let (width, height) = image_dimensions(path)?;
+    use image::ImageDecoder;
+
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("Could not open \"{}\": {error}", path.display()))?;
+    let mut reader = image::ImageReader::new(std::io::BufReader::new(file))
+        .with_guessed_format()
+        .map_err(|error| format!("Could not read \"{}\": {error}", path.display()))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let decoder = reader
+        .into_decoder()
+        .map_err(|error| format!("Could not read \"{}\": {error}", path.display()))?;
+    let (width, height) = decoder.dimensions();
     validate_dimensions(width, height)?;
-
-    // `image::open` refuses files without an extension (the Windows
-    // `TranscodedWallpaper` has none), so guess the format from the bytes.
-    image::ImageReader::open(path)
-        .map_err(|error| format!("Could not open \"{}\": {error}", path.display()))?
-        .with_guessed_format()
-        .map_err(|error| format!("Could not read \"{}\": {error}", path.display()))?
-        .decode()
+    image::DynamicImage::from_decoder(decoder)
         .map_err(|error| format!("Could not decode \"{}\": {error}", path.display()))
-}
-
-fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    image::ImageReader::open(path)
-        .map_err(|error| format!("Could not open \"{}\": {error}", path.display()))?
-        .with_guessed_format()
-        .map_err(|error| format!("Could not read \"{}\": {error}", path.display()))?
-        .into_dimensions()
-        .map_err(|error| format!("Could not read \"{}\": {error}", path.display()))
 }
 
 /// Reject wallpapers that would allocate an unreasonable amount of memory.
