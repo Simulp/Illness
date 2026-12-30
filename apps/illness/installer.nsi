@@ -389,7 +389,7 @@ FunctionEnd
 !macro RegisterExplorerVerb ROOT CLASS PLACEHOLDER
   WriteRegStr ${ROOT} "Software\Classes\${CLASS}\shell\Illness" "MUIVerb" "Open with Illness"
   WriteRegStr ${ROOT} "Software\Classes\${CLASS}\shell\Illness" "Icon" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\""
-  WriteRegStr ${ROOT} "Software\Classes\${CLASS}\shell\Illness" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"${PLACEHOLDER}$\""
+  WriteRegStr ${ROOT} "Software\Classes\${CLASS}\shell\Illness\command" "" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"${PLACEHOLDER}$\""
 !macroend
 
 !macro RegisterExplorerVerbs ROOT

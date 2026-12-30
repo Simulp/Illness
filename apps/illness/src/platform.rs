@@ -925,6 +925,11 @@ const CONTEXT_MENU_VERBS: &[(&str, &str)] = &[
     (r"Software\Classes\Drive\shell\Illness", "%1"),
 ];
 
+/// Subkey that holds the verb's executable command string.
+fn context_menu_command_key(path: &str) -> String {
+    format!("{path}\\command")
+}
+
 /// Build the Explorer command line for one verb.
 ///
 /// Both the executable and the placeholder are quoted, so an install path
@@ -1220,7 +1225,9 @@ fn machine_context_menu_complete() -> bool {
 
     let commands: Vec<Option<String>> = CONTEXT_MENU_VERBS
         .iter()
-        .map(|(path, _)| read_registry_string(HKEY_LOCAL_MACHINE, path, ""))
+        .map(|(path, _)| {
+            read_registry_string(HKEY_LOCAL_MACHINE, &context_menu_command_key(path), "")
+        })
         .collect();
     context_menu_verbs_complete(&commands)
 }
@@ -1312,8 +1319,10 @@ pub fn register_context_menu(force: bool) -> Result<()> {
                 .context("writing the context-menu label")?;
             set_registry_string(&key, "Icon", executable.as_os_str())
                 .context("writing the context-menu icon")?;
+            let cmd_key = create_registry_key(&context_menu_command_key(path))
+                .with_context(|| format!("registering HKCU\\{}", context_menu_command_key(path)))?;
             let command = context_menu_command(executable.as_os_str(), placeholder);
-            set_registry_string(&key, "", OsStr::new(&command))
+            set_registry_string(&cmd_key, "", OsStr::new(&command))
                 .context("writing the context-menu command")?;
         }
         log::info!(
@@ -3124,7 +3133,8 @@ mod tests {
         PathProbeCache, ProbeBatch, accent_state_for_move, acrylic_state, acrylic_tint,
         automatic_context_menu_allowed, conpty_pin_inbox, console_priority_delay,
         console_shell_pid, context_menu_action, context_menu_command,
-        context_menu_command_executable, context_menu_command_valid, context_menu_verbs_complete,
+        context_menu_command_executable, context_menu_command_key, context_menu_command_valid,
+        context_menu_verbs_complete,
         curdir_header_layout, decode_curdir_header, decode_curdir_text, entry_is_conpty_host,
         host_is_ours, is_executable_folder, is_network_path, is_recognized_interactive_shell,
         machine_is_wow64, needs_priority_boost, path_has_prefix, path_kind_with_deadline,
@@ -3658,6 +3668,13 @@ mod tests {
             context_menu_command(exe, "%1"),
             r#""C:\Program Files\Illness\illness.exe" "%1""#
         );
+    }
+
+    #[test]
+    fn context_menu_command_key_appends_command_subkey() {
+        for (path, _) in CONTEXT_MENU_VERBS {
+            assert_eq!(context_menu_command_key(path), format!("{path}\\command"));
+        }
     }
 
     #[test]
