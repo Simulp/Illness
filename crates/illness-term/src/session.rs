@@ -253,6 +253,10 @@ pub struct Session {
     captured_writes: Mutex<Vec<u8>>,
 }
 
+/// Maximum number of zero-width combining marks copied per cell into a snapshot.
+/// Prevents hostile combining-mark floods from exhausting CPU/GPU memory.
+const MAX_COMBINING_MARKS_PER_CELL: usize = 16;
+
 /// Quote a shell executable path on Windows so `CreateProcessW` cannot
 /// mis-parse spaced paths (e.g. `C:\Program Files\PowerShell\7\pwsh.exe`).
 /// Rejects empty strings, embedded NULs, and stray quotes.
@@ -455,8 +459,8 @@ impl Session {
                 });
                 let marks = cell.zerowidth().unwrap_or(&[]);
                 let combining_start = u32::try_from(combining.len()).unwrap_or(u32::MAX);
-                let combining_len = u8::try_from(marks.len()).unwrap_or(u8::MAX);
-                if !marks.is_empty() {
+                let combining_len = marks.len().min(MAX_COMBINING_MARKS_PER_CELL) as u8;
+                if combining_len > 0 {
                     combining.extend(marks.iter().take(usize::from(combining_len)));
                 }
                 cells.push(SnapshotCell {
@@ -1635,6 +1639,21 @@ mod tests {
                 .zero_width(snapshot.cell(1, 0).expect("empty cell"))
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn snapshot_caps_combining_marks_per_cell() {
+        let session = session(20, 3);
+        let mut payload = String::from("a");
+        for _ in 0..255 {
+            payload.push('\u{301}');
+        }
+        session.feed_for_test(payload.as_bytes());
+
+        let snapshot = session.snapshot();
+        let cell = snapshot.cell(0, 0).expect("cell");
+        assert_eq!(cell.ch, 'a');
+        assert_eq!(snapshot.zero_width(cell).len(), MAX_COMBINING_MARKS_PER_CELL);
     }
 
     #[test]

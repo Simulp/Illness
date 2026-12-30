@@ -947,6 +947,7 @@ fn build_caret_glyph(
 /// Shared GPU state and the CPU atlas that feeds it.
 pub struct GpuText {
     target_format: wgpu::TextureFormat,
+    max_buffer_size: u64,
     state: Mutex<State>,
     failed: AtomicBool,
 }
@@ -1020,6 +1021,7 @@ impl GpuText {
     pub fn new(render_state: &egui_wgpu::RenderState) -> Self {
         Self {
             target_format: render_state.target_format,
+            max_buffer_size: render_state.device.limits().max_buffer_size,
             state: Mutex::new(State {
                 cache: GlyphCache::new(),
                 stream: VertexStream::default(),
@@ -1118,14 +1120,27 @@ impl GpuText {
             return None;
         }
 
+        let glyph_bytes = state.stream.glyph.len() as u64;
+        let overlay_bytes = state.stream.overlay.len() as u64;
+        if !buffer_size_allowed(glyph_bytes, self.max_buffer_size)
+            || !buffer_size_allowed(overlay_bytes, self.max_buffer_size)
+        {
+            log::warn!(
+                "GPU vertex stream exceeds device max_buffer_size ({}); using CPU text for this frame",
+                self.max_buffer_size
+            );
+            state.stream.invalidate();
+            return None;
+        }
+
         Some(GpuFrame {
             shared: Arc::clone(self),
             glyph_slot: state.stream.glyph_slot,
             glyph_fingerprint,
-            glyph_bytes: state.stream.glyph.len() as u64,
+            glyph_bytes,
             overlay_slot: state.stream.overlay_slot,
             overlay_fingerprint,
-            overlay_bytes: state.stream.overlay.len() as u64,
+            overlay_bytes,
             generation,
             counts: state.stream.counts,
         })
@@ -1232,36 +1247,35 @@ impl CallbackTrait for GpuFrame {
         };
         // Each group uploads on its own: a deferred overlay must not block a
         // ready glyph upload, and each keeps its own `uploaded` slot.
-        {
+        let (glyph_uploaded, overlay_uploaded) = {
             let State {
                 stream, buffers, ..
             } = &mut *state;
-            if glyph_plan == UploadPlan::Upload {
-                upload_vertices(
+            let glyph_uploaded = glyph_plan == UploadPlan::Upload
+                && upload_vertices(
                     device,
                     queue,
                     &mut buffers.glyph,
                     self.glyph_slot,
                     &stream.glyph,
                 );
-            }
-            if overlay_plan == UploadPlan::Upload {
-                upload_vertices(
+            let overlay_uploaded = overlay_plan == UploadPlan::Upload
+                && upload_vertices(
                     device,
                     queue,
                     &mut buffers.overlay,
                     self.overlay_slot,
                     &stream.overlay,
                 );
-            }
-        }
-        if glyph_plan == UploadPlan::Upload {
+            (glyph_uploaded, overlay_uploaded)
+        };
+        if glyph_uploaded {
             state.uploaded.glyph = Some(GroupUpload {
                 slot: self.glyph_slot,
                 key: glyph_key,
             });
         }
-        if overlay_plan == UploadPlan::Upload {
+        if overlay_uploaded {
             state.uploaded.overlay = Some(GroupUpload {
                 slot: self.overlay_slot,
                 key: overlay_key,
@@ -1380,23 +1394,45 @@ impl CallbackTrait for GpuFrame {
     }
 }
 
+fn buffer_size_allowed(needed: u64, max_buffer_size: u64) -> bool {
+    needed <= max_buffer_size
+}
+
+fn allocated_vertex_buffer_size(needed: u64, max_buffer_size: u64) -> Option<u64> {
+    if !buffer_size_allowed(needed, max_buffer_size) {
+        return None;
+    }
+    Some(
+        needed
+            .max(MIN_VERTEX_BYTES)
+            .checked_next_power_of_two()
+            .unwrap_or(max_buffer_size)
+            .min(max_buffer_size),
+    )
+}
+
 /// Creates or grows one ring slot and uploads `data` into it.
+/// Returns `false` if `needed` exceeds the device's `max_buffer_size`.
 fn upload_vertices(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     buffers: &mut Vec<Option<VertexBuffer>>,
     slot: usize,
     data: &[u8],
-) {
+) -> bool {
+    let needed = data.len() as u64;
+    let max_buffer_size = device.limits().max_buffer_size;
+    let Some(size) = allocated_vertex_buffer_size(needed, max_buffer_size) else {
+        log::warn!("GPU vertex upload ({needed} B) exceeds max_buffer_size ({max_buffer_size} B)");
+        return false;
+    };
     if buffers.len() <= slot {
         buffers.resize_with(slot + 1, || None);
     }
-    let needed = data.len() as u64;
     let needs_buffer = buffers[slot]
         .as_ref()
         .is_none_or(|buffer| buffer.size < needed);
     if needs_buffer {
-        let size = needed.max(MIN_VERTEX_BYTES).next_power_of_two();
         buffers[slot] = Some(VertexBuffer {
             buffer: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("illness-gpu-text-vertices"),
@@ -1412,6 +1448,7 @@ fn upload_vertices(
     {
         queue.write_buffer(&buffer.buffer, 0, data);
     }
+    true
 }
 
 /// Mask blending: premultiplied `fg * coverage` over the destination.
@@ -1900,6 +1937,21 @@ mod tests {
         assert!(
             (read(6, 16) - 0xe5 as f32 / 255.0).abs() < 1e-6,
             "opaque cursor keeps full RGB"
+        );
+    }
+
+    #[test]
+    fn vertex_buffer_allocation_respects_max_buffer_size() {
+        let limit = 256 * 1024 * 1024;
+        assert_eq!(allocated_vertex_buffer_size(0, limit), Some(MIN_VERTEX_BYTES));
+        assert_eq!(allocated_vertex_buffer_size(limit, limit), Some(limit));
+        assert_eq!(allocated_vertex_buffer_size(limit - 1, limit), Some(limit));
+        assert_eq!(allocated_vertex_buffer_size(limit + 1, limit), None);
+        assert_eq!(allocated_vertex_buffer_size(u64::MAX, limit), None);
+        let non_pow2 = 100 * 1024 * 1024;
+        assert_eq!(
+            allocated_vertex_buffer_size(non_pow2 - 10, non_pow2),
+            Some(non_pow2)
         );
     }
 
