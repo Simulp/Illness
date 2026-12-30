@@ -483,7 +483,7 @@ pub fn installed_families() -> &'static [String] {
 ///
 /// Loading system fonts costs ~250 ms, so it must happen at most once per
 /// process even when Settings enumerates families and then loads a face.
-fn database() -> &'static fontdb::Database {
+pub(crate) fn database() -> &'static fontdb::Database {
     static DATABASE: OnceLock<fontdb::Database> = OnceLock::new();
     DATABASE.get_or_init(|| {
         let mut db = fontdb::Database::new();

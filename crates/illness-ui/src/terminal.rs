@@ -1499,8 +1499,8 @@ impl SearchCacheKey {
 #[derive(Debug, Default)]
 struct CachedGrid {
     source: Option<Arc<Snapshot>>,
-    row_texts: Arc<[Arc<str>]>,
     document: Arc<AccessDocument>,
+    has_document: bool,
     search_key: Option<SearchCacheKey>,
     matches: Arc<[CellSpan]>,
     error: Option<String>,
@@ -1508,7 +1508,6 @@ struct CachedGrid {
 
 #[derive(Debug, Default)]
 struct GridProjection {
-    row_texts: Arc<[Arc<str>]>,
     document: Arc<AccessDocument>,
 }
 
@@ -1792,19 +1791,36 @@ impl TerminalView {
 
         let origin = grid_rect.min;
         let selection = selection_ranges(&snapshot, cols, rows);
-        let projection = self.project_grid(&snapshot);
-        let mut accessibility = TerminalAccessSnapshot::from_terminal_parts(
-            &snapshot,
-            &projection.document,
-            &self.ime_preview.text,
-            response.has_focus(),
-        );
+        let accesskit_active = ui.ctx().accesskit_node_builder(response.id, |_| ()).is_some();
+        let projection = self.project_grid_with(&snapshot, accesskit_active);
+        let mut accessibility = if accesskit_active {
+            TerminalAccessSnapshot::from_terminal_parts(
+                &snapshot,
+                &projection.document,
+                &self.ime_preview.text,
+                response.has_focus(),
+            )
+        } else {
+            TerminalAccessSnapshot {
+                text: projection.document.text.clone(),
+                row: snapshot.cursor.row,
+                col: snapshot.cursor.col,
+                preedit: Arc::from(self.ime_preview.text.as_str()),
+                preedit_active_range: None,
+                focused: response.has_focus(),
+                document: projection.document,
+                selection: None,
+                display_offset: snapshot.display_offset,
+            }
+        };
         accessibility
             .preedit_active_range
             .clone_from(&self.ime_preview.active_range_chars);
-        let row_texts = projection.row_texts;
 
-        let blinking = config.cursor_blink && snapshot.cursor.blinking;
+        let (window_focused, occluded) = ui
+            .ctx()
+            .input(|i| (i.focused, i.viewport().occluded.unwrap_or(false)));
+        let blinking = config.cursor_blink && snapshot.cursor.blinking && window_focused && !occluded;
         let show_cursor =
             snapshot.cursor.visible && (!blinking || blink_phase(now - self.blink_epoch) < 0.53);
         // The block caret replaces its cell's normal ink; the transparent
@@ -2150,8 +2166,8 @@ impl TerminalView {
             let hover_cell = Self::cell_at(pos, grid_rect, &metrics, (cols, rows));
             let hover_link = if ctrl {
                 hover_cell.and_then(|(row, col)| {
-                    let text = row_texts.get(row)?;
-                    link_at(session, &snapshot, text, row, col)
+                    let text = row_text(&snapshot, row, cols);
+                    link_at(session, &snapshot, &text, row, col)
                 })
             } else {
                 None
@@ -2229,7 +2245,6 @@ impl TerminalView {
                     &response,
                     session,
                     &snapshot,
-                    &row_texts,
                     grid_rect,
                     &metrics,
                     (cols, rows),
@@ -2860,7 +2875,6 @@ impl TerminalView {
         response: &egui::Response,
         session: &Session,
         snapshot: &Snapshot,
-        row_texts: &[Arc<str>],
         grid_rect: Rect,
         metrics: &CellMetrics,
         grid: (usize, usize),
@@ -2982,10 +2996,14 @@ impl TerminalView {
         if primary_pressed {
             self.begin_press(None, mods.shift);
             let ctrl = mods.ctrl || mods.command;
-            let link = cell.and_then(|(row, col)| {
-                let text = row_texts.get(row)?;
-                link_at(session, snapshot, text, row, col)
-            });
+            let link = if ctrl {
+                cell.and_then(|(row, col)| {
+                    let text = row_text(snapshot, row, grid.0);
+                    link_at(session, snapshot, &text, row, col)
+                })
+            } else {
+                None
+            };
             if ctrl && link.is_some() {
                 self.selecting = false;
                 return (false, false);
@@ -3276,7 +3294,16 @@ impl TerminalView {
         if bytes.is_empty() { None } else { Some(bytes) }
     }
 
+    #[cfg(test)]
     fn project_grid(&mut self, snapshot: &Arc<Snapshot>) -> GridProjection {
+        self.project_grid_with(snapshot, true)
+    }
+
+    fn project_grid_with(
+        &mut self,
+        snapshot: &Arc<Snapshot>,
+        accesskit_active: bool,
+    ) -> GridProjection {
         let same_grid = self.grid_cache.source.as_ref().is_some_and(|source| {
             Arc::ptr_eq(source, snapshot) || same_text_grid(source, snapshot)
         });
@@ -3287,11 +3314,12 @@ impl TerminalView {
                 .as_ref()
                 .is_some_and(|source| source.cols != snapshot.cols);
         if !same_grid {
-            self.grid_cache.row_texts = (0..snapshot.rows)
-                .map(|row| Arc::<str>::from(row_text(snapshot, row, snapshot.cols)))
-                .collect();
-            self.grid_cache.document = Arc::new(AccessDocument::from_snapshot(snapshot));
             self.grid_cache.source = Some(snapshot.clone());
+            self.grid_cache.has_document = false;
+        }
+        if accesskit_active && !self.grid_cache.has_document {
+            self.grid_cache.document = Arc::new(AccessDocument::from_snapshot(snapshot));
+            self.grid_cache.has_document = true;
         }
 
         let query_changed = match (&self.grid_cache.search_key, self.search.as_ref()) {
@@ -3333,8 +3361,11 @@ impl TerminalView {
             });
         }
         GridProjection {
-            row_texts: self.grid_cache.row_texts.clone(),
-            document: self.grid_cache.document.clone(),
+            document: if accesskit_active {
+                self.grid_cache.document.clone()
+            } else {
+                Arc::new(AccessDocument::default())
+            },
         }
     }
 
@@ -5143,7 +5174,7 @@ mod tests {
             ..TerminalView::default()
         };
         let first = view.project_grid(&snapshot);
-        assert_eq!(first.row_texts[0].as_ref(), "a界 a  ");
+        assert_eq!(row_text(&snapshot, 0, snapshot.cols), "a界 a  ");
         let first_matches = view.search.as_ref().unwrap().matches.clone();
         assert_eq!(
             first_matches.as_ref(),
@@ -5158,7 +5189,7 @@ mod tests {
         repainted.cursor.col = 3;
         let repainted = Arc::new(repainted);
         let second = view.project_grid(&repainted);
-        assert!(Arc::ptr_eq(&first.row_texts, &second.row_texts));
+        assert!(Arc::ptr_eq(&first.document, &second.document));
         assert!(Arc::ptr_eq(
             &first_matches,
             &view.search.as_ref().unwrap().matches
@@ -5166,7 +5197,7 @@ mod tests {
 
         view.search.as_mut().unwrap().query = "界a".to_string();
         let third = view.project_grid(&repainted);
-        assert!(Arc::ptr_eq(&first.row_texts, &third.row_texts));
+        assert!(Arc::ptr_eq(&first.document, &third.document));
         assert!(!Arc::ptr_eq(
             &first_matches,
             &view.search.as_ref().unwrap().matches

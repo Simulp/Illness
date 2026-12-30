@@ -55,7 +55,7 @@ const FALLBACK_FAMILIES: [&str; 7] = [
     "Nirmala UI",
 ];
 /// Maximum number of fallback faces kept in memory.
-const MAX_FALLBACK_FACES: usize = 4;
+const MAX_FALLBACK_FACES: usize = FALLBACK_FAMILIES.len();
 /// Maximum number of entries cached in `soft_cache` before clearing.
 /// Prevents unbounded memory growth from hostile unique-codepoint output.
 const MAX_SOFT_CACHE_ENTRIES: usize = 4096;
@@ -192,8 +192,30 @@ impl FontFace {
 
 /// Font data and face index of a system fallback face.
 struct FallbackFace {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
     index: usize,
+}
+
+fn shared_fallback_bytes(db: &fontdb::Database, id: fontdb::ID) -> Option<(Arc<Vec<u8>>, usize)> {
+    use std::sync::{Mutex, OnceLock};
+
+    type FallbackCache = HashMap<fontdb::ID, (Arc<Vec<u8>>, usize)>;
+    static CACHE: OnceLock<Mutex<FallbackCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(entry) = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .cloned()
+    {
+        return Some(entry);
+    }
+    let loaded = db.with_face_data(id, |data, index| (Arc::new(data.to_vec()), index as usize))?;
+    cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(id, loaded.clone());
+    Some(loaded)
 }
 
 /// Which primary face serves a glyph request.
@@ -273,7 +295,6 @@ pub struct GlyphAtlas {
     /// Real bold-italic face, when the family installs one.
     bold_italic: Option<FontFace>,
     fallback_faces: Vec<FallbackFace>,
-    font_db: Option<fontdb::Database>,
     next_fallback_family: usize,
     physical_size: f32,
     ppp: f32,
@@ -312,7 +333,6 @@ impl GlyphAtlas {
             italic: None,
             bold_italic: None,
             fallback_faces: Vec::new(),
-            font_db: None,
             next_fallback_family: 0,
             physical_size,
             ppp,
@@ -786,24 +806,17 @@ impl GlyphAtlas {
         None
     }
 
-    /// Loads one face by family name and copies its bytes for caching.
+    /// Loads one face by family name from the shared system font database.
     fn load_family(&mut self, family: &str) -> Option<FallbackFace> {
-        if self.font_db.is_none() {
-            let mut db = fontdb::Database::new();
-            db.load_system_fonts();
-            self.font_db = Some(db);
-        }
-        let db = self.font_db.as_ref()?;
+        let db = crate::fonts::database();
         let families = [fontdb::Family::Name(family)];
         let query = fontdb::Query {
             families: &families,
             ..fontdb::Query::default()
         };
         let id = db.query(&query)?;
-        db.with_face_data(id, |data, index| FallbackFace {
-            data: data.to_vec(),
-            index: index as usize,
-        })
+        let (data, index) = shared_fallback_bytes(db, id)?;
+        Some(FallbackFace { data, index })
     }
 }
 
