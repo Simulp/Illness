@@ -21,7 +21,7 @@ use alacritty_terminal::term::{Config as TermConfig, RenderableContent, Term, Te
 use alacritty_terminal::tty;
 use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
 use anyhow::Context;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, Sender, bounded};
 use illness_core::CursorKind;
 
 use crate::query_replies::{
@@ -34,6 +34,19 @@ use crate::snapshot::{
 
 /// Default scrollback used by [`SpawnSpec`].
 const SCROLLBACK_LINES: usize = 10_000;
+/// Bounded capacity for non-wakeup session events.
+const SESSION_EVENT_CAPACITY: usize = 256;
+/// Maximum character count retained for OSC-derived terminal titles.
+const MAX_OSC_TITLE_CHARS: usize = 512;
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn truncate_title(title: &str) -> String {
+    match title.char_indices().nth(MAX_OSC_TITLE_CHARS) {
+        Some((end, _)) => title[..end].to_owned(),
+        None => title.to_owned(),
+    }
+}
 
 /// Modes a killed TUI leaves latched that reset clears: mouse reporting in every
 /// encoding alacritty tracks (`MOUSE_MODE` covers click/drag/motion, and the encoding
@@ -135,7 +148,6 @@ pub enum SessionEvent {
     CursorBlinkingChange,
     MouseCursorDirty,
     Exit,
-    Wakeup,
 }
 
 impl std::fmt::Debug for SessionEvent {
@@ -152,7 +164,6 @@ impl std::fmt::Debug for SessionEvent {
             Self::CursorBlinkingChange => f.write_str("CursorBlinkingChange"),
             Self::MouseCursorDirty => f.write_str("MouseCursorDirty"),
             Self::Exit => f.write_str("Exit"),
-            Self::Wakeup => f.write_str("Wakeup"),
         }
     }
 }
@@ -164,16 +175,21 @@ struct EventProxy {
     waker: Arc<dyn Fn() + Send + Sync>,
     title: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
+    exit_status: Arc<Mutex<Option<Option<i32>>>>,
+    content_generation: Arc<AtomicU64>,
+    active_tab: Arc<AtomicBool>,
 }
 
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         // Send the exact exit event before publishing `exited`, so a UI that
-        // observes `is_exited` can drain the status it belongs to. A missing
-        // status is still treated as recovery by `needs_recovery`.
+        // observes `is_exited` can drain the status it belongs to. Also store
+        // it directly so a full bounded channel cannot lose the exit status.
         let mut mark_exited = false;
+        let mut should_wake = true;
         let mapped = match event {
             Event::Title(title) => {
+                let title = truncate_title(&title);
                 set_title(&self.title, Some(title.clone()));
                 Some(SessionEvent::Title(title))
             }
@@ -187,29 +203,49 @@ impl EventListener for EventProxy {
             Event::ColorRequest(index, _) => Some(SessionEvent::ColorRequest(index)),
             Event::TextAreaSizeRequest(format) => Some(SessionEvent::TextAreaSizeRequest(format)),
             Event::ChildExit(status) => {
+                let code = status.code().unwrap_or(-1);
+                let mut guard = self
+                    .exit_status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.get_or_insert(Some(code));
                 mark_exited = true;
-                Some(SessionEvent::ChildExit(status.code().unwrap_or(-1)))
+                Some(SessionEvent::ChildExit(code))
             }
-            Event::CursorBlinkingChange => Some(SessionEvent::CursorBlinkingChange),
+            Event::CursorBlinkingChange => {
+                self.content_generation.fetch_add(1, Ordering::Release);
+                Some(SessionEvent::CursorBlinkingChange)
+            }
             Event::MouseCursorDirty => Some(SessionEvent::MouseCursorDirty),
             Event::Exit => {
+                let mut guard = self
+                    .exit_status
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.get_or_insert(None);
                 mark_exited = true;
                 Some(SessionEvent::Exit)
             }
-            Event::Wakeup => Some(SessionEvent::Wakeup),
+            Event::Wakeup => {
+                self.content_generation.fetch_add(1, Ordering::Release);
+                should_wake = self.active_tab.load(Ordering::Relaxed);
+                None
+            }
             // OSC 52 paste is disabled by the default `Osc52::OnlyCopy`; nothing to answer.
             Event::ClipboardLoad(..) => None,
         };
 
         if let Some(event) = mapped {
-            // A closed channel only means the UI dropped the session; the PTY must keep running
-            // until the session itself is dropped.
-            let _ = self.events.send(event);
+            // Bounded non-blocking send: drop excess events under flood rather
+            // than OOMing or stalling the PTY reader thread.
+            let _ = self.events.try_send(event);
         }
         if mark_exited {
             self.exited.store(true, Ordering::Release);
         }
-        (self.waker)();
+        if should_wake {
+            (self.waker)();
+        }
     }
 }
 
@@ -222,6 +258,7 @@ fn set_title(title: &Mutex<Option<String>>, value: Option<String>) {
 
 /// A live terminal session: PTY, child process, terminal state, and event channel.
 pub struct Session {
+    id: u64,
     term: Arc<FairMutex<Term<EventProxy>>>,
     sender: Option<EventLoopSender>,
     events_tx: Sender<SessionEvent>,
@@ -229,6 +266,10 @@ pub struct Session {
     waker: Arc<dyn Fn() + Send + Sync>,
     title: Arc<Mutex<Option<String>>>,
     exited: Arc<AtomicBool>,
+    exit_status: Arc<Mutex<Option<Option<i32>>>>,
+    content_generation: Arc<AtomicU64>,
+    active_tab: Arc<AtomicBool>,
+    focus_reporting: Option<Arc<AtomicBool>>,
     hyperlinks: Mutex<HashMap<u32, String>>,
     /// Monotonic grid layout generation used to invalidate search anchors after reflow.
     search_reflow: AtomicU64,
@@ -297,14 +338,21 @@ impl Session {
         waker: Arc<dyn Fn() + Send + Sync>,
     ) -> anyhow::Result<Self> {
         let grid = sanitized_grid(grid);
-        let (events_tx, events_rx) = unbounded();
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let (events_tx, events_rx) = bounded(SESSION_EVENT_CAPACITY);
         let title = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(false));
+        let exit_status = Arc::new(Mutex::new(None));
+        let content_generation = Arc::new(AtomicU64::new(1));
+        let active_tab = Arc::new(AtomicBool::new(true));
         let proxy = EventProxy {
             events: events_tx.clone(),
             waker: waker.clone(),
             title: title.clone(),
             exited: exited.clone(),
+            exit_status: exit_status.clone(),
+            content_generation: content_generation.clone(),
+            active_tab: active_tab.clone(),
         };
 
         let config = term_config(spec.scrollback, spec.cursor);
@@ -336,6 +384,7 @@ impl Session {
         let pty_cell_px = pty.cell_px_handle();
         let color_scheme_reporting = pty.color_scheme_reporting_handle();
         let color_scheme_generation = pty.color_scheme_generation_handle();
+        let focus_reporting = pty.focus_reporting_handle();
         let query_state = pty.query_state_handle();
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)
             .context("failed to start terminal event loop")?;
@@ -343,6 +392,7 @@ impl Session {
         event_loop.spawn();
 
         Ok(Self {
+            id,
             term,
             sender: Some(sender),
             events_tx,
@@ -350,6 +400,10 @@ impl Session {
             waker,
             title,
             exited,
+            exit_status,
+            content_generation,
+            active_tab,
+            focus_reporting: Some(focus_reporting),
             hyperlinks: Mutex::new(HashMap::new()),
             search_reflow: AtomicU64::new(0),
             pty_cell_px,
@@ -394,6 +448,7 @@ impl Session {
         }
         self.pty_cell_px
             .store(pack_cell_px(cell_px), Ordering::Relaxed);
+        self.content_generation.fetch_add(1, Ordering::Release);
         self.send(Msg::Resize(window_size(grid, cell_px)));
     }
 
@@ -414,11 +469,14 @@ impl Session {
     pub fn scroll(&self, delta: i32) {
         let mut term = self.term.lock();
         term.scroll_display(Scroll::Delta(delta));
+        drop(term);
+        self.content_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Return to the live bottom immediately, without writing to the child.
     pub fn scroll_to_live(&self) {
         self.term.lock().scroll_display(Scroll::Bottom);
+        self.content_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Copy the visible viewport into an owned snapshot.
@@ -569,6 +627,7 @@ impl Session {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state.reset();
         }
+        self.content_generation.fetch_add(1, Ordering::Release);
         (self.waker)();
         cleared
     }
@@ -582,6 +641,8 @@ impl Session {
             Column(clamp_column(term.columns(), col)),
         );
         term.selection = Some(Selection::new(selection_type(kind), point, side_of(side)));
+        drop(term);
+        self.content_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Move the active selection's endpoint to a viewport position.
@@ -595,6 +656,8 @@ impl Session {
         if let Some(selection) = term.selection.as_mut() {
             selection.update(point, side_of(side));
         }
+        drop(term);
+        self.content_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Replace the selection from coordinates in one captured viewport.
@@ -628,12 +691,16 @@ impl Session {
         let mut selection = Selection::new(selection_type(kind), start_point, start_side);
         selection.update(end_point, end_side);
         term.selection = Some(selection);
+        drop(term);
+        self.content_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Clear the local selection without writing to the child.
     pub fn clear_selection(&self) {
         let mut term = self.term.lock();
         term.selection = None;
+        drop(term);
+        self.content_generation.fetch_add(1, Ordering::Release);
     }
 
     // Kept for the existing UI caller; T5 owns that call site's migration.
@@ -698,13 +765,43 @@ impl Session {
         guard.get(&id).cloned()
     }
 
+    /// Stable monotonic identifier for this session instance.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Monotonic counter bumped whenever terminal content, scroll, selection,
+    /// or layout changes. Callers can reuse cached snapshots while unchanged.
+    pub fn content_generation(&self) -> u64 {
+        self.content_generation.load(Ordering::Acquire)
+    }
+
+    /// Whether this session belongs to the currently visible tab. Background
+    /// tabs skip UI wakeups on plain `Event::Wakeup` output.
+    pub fn set_active(&self, active: bool) {
+        self.active_tab.store(active, Ordering::Relaxed);
+    }
+
+    /// Last recorded child exit status, preserved even if the bounded event
+    /// channel dropped the corresponding event under heavy output.
+    pub fn exit_status(&self) -> Option<Option<i32>> {
+        *self
+            .exit_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub fn is_exited(&self) -> bool {
         self.exited.load(Ordering::Acquire)
     }
 
     /// Whether the child asked for focus in/out reports (DECSET 1004).
     pub fn focus_reporting(&self) -> bool {
-        self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT)
+        if let Some(flag) = &self.focus_reporting {
+            flag.load(Ordering::Acquire)
+        } else {
+            self.term.lock().mode().contains(TermMode::FOCUS_IN_OUT)
+        }
     }
 
     /// Whether the child asked for light/dark reports (DECSET 2031).
@@ -735,8 +832,9 @@ impl Session {
 
     /// Set the window title locally and notify the UI.
     pub fn write_title(&self, title: &str) {
-        set_title(&self.title, Some(title.to_owned()));
-        let _ = self.events_tx.send(SessionEvent::Title(title.to_owned()));
+        let title = truncate_title(title);
+        set_title(&self.title, Some(title.clone()));
+        let _ = self.events_tx.try_send(SessionEvent::Title(title));
         (self.waker)();
     }
 
@@ -783,14 +881,21 @@ impl Session {
         child_pid: Option<u32>,
     ) -> Self {
         let grid = sanitized_grid(GridSize::new(cols, rows));
-        let (events_tx, events_rx) = unbounded();
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
+        let (events_tx, events_rx) = bounded(SESSION_EVENT_CAPACITY);
         let title = Arc::new(Mutex::new(None));
         let exited = Arc::new(AtomicBool::new(false));
+        let exit_status = Arc::new(Mutex::new(None));
+        let content_generation = Arc::new(AtomicU64::new(1));
+        let active_tab = Arc::new(AtomicBool::new(true));
         let proxy = EventProxy {
             events: events_tx.clone(),
             waker: waker.clone(),
             title: title.clone(),
             exited: exited.clone(),
+            exit_status: exit_status.clone(),
+            content_generation: content_generation.clone(),
+            active_tab: active_tab.clone(),
         };
         let config = term_config(SCROLLBACK_LINES, CursorKind::Block);
         let term = Term::new(config, &grid, proxy);
@@ -802,6 +907,7 @@ impl Session {
         )));
 
         Self {
+            id,
             term: Arc::new(FairMutex::new(term)),
             sender: None,
             events_tx,
@@ -809,6 +915,10 @@ impl Session {
             waker,
             title,
             exited,
+            exit_status,
+            content_generation,
+            active_tab,
+            focus_reporting: None,
             hyperlinks: Mutex::new(HashMap::new()),
             search_reflow: AtomicU64::new(0),
             pty_cell_px: Arc::new(AtomicU32::new(pack_cell_px((8, 16)))),
@@ -856,6 +966,8 @@ impl Session {
         >::new();
         let mut term = self.term.lock();
         processor.advance(&mut *term, bytes);
+        drop(term);
+        self.content_generation.fetch_add(1, Ordering::Release);
     }
 
     /// Test hook: the scanner state shared with the PTY query reader.
@@ -2290,5 +2402,81 @@ mod tests {
         assert!(prepare_windows_program(r#"C:\bad"path\pwsh.exe"#).is_err());
         assert!(prepare_windows_program(r#""C:\bad"path\pwsh.exe""#).is_err());
         assert!(prepare_windows_program(r#""""#).is_err());
+    }
+
+    #[test]
+    fn title_is_truncated_to_max_chars_on_char_boundary() {
+        let long: String = std::iter::repeat_n('界', MAX_OSC_TITLE_CHARS + 50).collect();
+        let truncated = truncate_title(&long);
+        assert_eq!(truncated.chars().count(), MAX_OSC_TITLE_CHARS);
+    }
+
+    #[test]
+    fn content_generation_bumps_and_active_gates_wakeup() {
+        let wakes = Arc::new(AtomicU32::new(0));
+        let wakes_cb = wakes.clone();
+        let session = Session::from_term_for_test_with_waker(
+            20,
+            5,
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        let gen0 = session.content_generation();
+        session.feed_for_test(b"hello");
+        assert!(session.content_generation() > gen0);
+
+        let gen1 = session.content_generation();
+        session.scroll(1);
+        assert!(session.content_generation() > gen1);
+
+        let gen2 = session.content_generation();
+        session.clear_selection();
+        assert!(session.content_generation() > gen2);
+
+        let proxy = EventProxy {
+            events: session.events_tx.clone(),
+            waker: session.waker.clone(),
+            title: session.title.clone(),
+            exited: session.exited.clone(),
+            exit_status: session.exit_status.clone(),
+            content_generation: session.content_generation.clone(),
+            active_tab: session.active_tab.clone(),
+        };
+        while session.events().try_recv().is_ok() {}
+        session.set_active(false);
+        wakes.store(0, Ordering::Relaxed);
+        let gen3 = session.content_generation();
+        proxy.send_event(Event::Wakeup);
+        assert!(session.content_generation() > gen3);
+        assert_eq!(wakes.load(Ordering::Relaxed), 0, "inactive tab skips wakeup");
+        assert!(
+            session.events().is_empty(),
+            "Wakeup must not enqueue into the event channel"
+        );
+
+        session.set_active(true);
+        proxy.send_event(Event::Wakeup);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1, "active tab wakes UI");
+    }
+
+    #[test]
+    fn bounded_event_channel_preserves_exit_status_when_full() {
+        let session = Session::from_term_for_test(20, 5);
+        for _ in 0..(SESSION_EVENT_CAPACITY + 10) {
+            let _ = session.events_tx.try_send(SessionEvent::Bell);
+        }
+        let proxy = EventProxy {
+            events: session.events_tx.clone(),
+            waker: session.waker.clone(),
+            title: session.title.clone(),
+            exited: session.exited.clone(),
+            exit_status: session.exit_status.clone(),
+            content_generation: session.content_generation.clone(),
+            active_tab: session.active_tab.clone(),
+        };
+        proxy.send_event(Event::ChildExit(std::process::ExitStatus::default()));
+        assert!(session.is_exited());
+        assert_eq!(session.exit_status(), Some(Some(0)));
     }
 }

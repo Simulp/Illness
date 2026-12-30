@@ -1565,6 +1565,8 @@ pub struct TerminalView {
     grid_metrics: Option<CellMetrics>,
     grid_cells: Option<(usize, usize)>,
     grid_cache: CachedGrid,
+    /// Last session id + content generation whose snapshot is cached here.
+    cached_snapshot: Option<(u64, u64, Arc<Snapshot>)>,
     /// Mouse-reporting modes seen on the previous frame; a change drops the
     /// stale hover dedupe.
     observed_mouse: Option<MouseModes>,
@@ -1729,17 +1731,30 @@ impl TerminalView {
 
         // While a resize is debounced, paint the snapshot and grid that the
         // session actually has so cells, selection, and search stay aligned.
-        let snapshot_started = Instant::now();
-        let snapshot = Arc::new(session.snapshot());
-        let snapshot_time = snapshot_started.elapsed();
-        if snapshot_time.as_millis() > 4 && log::log_enabled!(log::Level::Debug) {
-            log::debug!(
-                "session snapshot {}x{} took {:?}",
-                snapshot.cols,
-                snapshot.rows,
-                snapshot_time
-            );
-        }
+        let session_key = (session.id(), session.content_generation());
+        let snapshot = match self.cached_snapshot.as_ref() {
+            Some((id, generation, cached))
+                if *id == session_key.0 && *generation == session_key.1 =>
+            {
+                Arc::clone(cached)
+            }
+            _ => {
+                let snapshot_started = Instant::now();
+                let snapshot = Arc::new(session.snapshot());
+                let snapshot_time = snapshot_started.elapsed();
+                if snapshot_time.as_millis() > 4 && log::log_enabled!(log::Level::Debug) {
+                    log::debug!(
+                        "session snapshot {}x{} took {:?}",
+                        snapshot.cols,
+                        snapshot.rows,
+                        snapshot_time
+                    );
+                }
+                self.cached_snapshot =
+                    Some((session_key.0, session_key.1, Arc::clone(&snapshot)));
+                snapshot
+            }
+        };
         self.modes = snapshot.modes;
         self.observe_mouse_modes(snapshot.modes);
         let (cols, rows) = (snapshot.cols, snapshot.rows);

@@ -32,6 +32,7 @@ const MIN_INNER_SIZE: [f32; 2] = [720.0, 480.0];
 #[derive(Debug)]
 enum UserEvent {
     Repaint { when: Instant },
+    PtyWakeup,
     ConfigChanged(PathBuf),
     AccessKit(egui_winit::accesskit_winit::Event),
 }
@@ -179,6 +180,8 @@ struct Host {
     requested_repaint: Arc<Mutex<Option<Instant>>>,
     /// Earliest wake-up delivered through [`UserEvent::Repaint`].
     repaint_at: Option<Instant>,
+    /// Coalesces bursts of PTY wakeups into one event-loop notification.
+    pty_wakeup_pending: Arc<AtomicBool>,
     close_requested: bool,
     /// Set once the close path has saved and asked the loop to exit. Buffered
     /// winit events such as `RedrawRequested` must not run after this point.
@@ -242,6 +245,7 @@ impl Host {
             start: Instant::now(),
             requested_repaint: Arc::new(Mutex::new(None)),
             repaint_at: None,
+            pty_wakeup_pending: Arc::new(AtomicBool::new(false)),
             close_requested: false,
             closing: false,
             last_surface_size: None,
@@ -353,6 +357,15 @@ impl Host {
             input.pixels_per_point = pixels_per_point;
         });
         let render_state = self.painter.render_state();
+        let pty_waker: Arc<dyn Fn() + Send + Sync> = {
+            let proxy = self.proxy.clone();
+            let pending = Arc::clone(&self.pty_wakeup_pending);
+            Arc::new(move || {
+                if !pending.swap(true, Ordering::AcqRel) {
+                    let _ = proxy.send_event(UserEvent::PtyWakeup);
+                }
+            })
+        };
         let app = app::IllnessApp::new(
             &self.ctx,
             render_state.as_ref(),
@@ -361,6 +374,7 @@ impl Host {
             self.startup_folder.clone(),
             self.config_file_path.take(),
             Arc::clone(&self.close_guarded),
+            Some(pty_waker),
         );
         let config_file_path = app.config_file_path().to_path_buf();
 
@@ -479,6 +493,7 @@ impl Host {
             return false;
         };
 
+        self.pty_wakeup_pending.store(false, Ordering::Release);
         egui_winit::update_viewport_info(&mut self.info, &self.ctx, &window, false);
         let mut input = state.take_egui_input(&window);
         input.time = Some(self.start.elapsed().as_secs_f64());
@@ -606,6 +621,11 @@ impl ApplicationHandler<UserEvent> for Host {
                 let when = self.repaint_at.map_or(when, |current| current.min(when));
                 self.repaint_at = Some(when);
                 event_loop.set_control_flow(ControlFlow::WaitUntil(when));
+            }
+            UserEvent::PtyWakeup => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
             }
             UserEvent::ConfigChanged(path) => {
                 if let Some(app) = self.app.as_mut() {

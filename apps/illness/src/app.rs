@@ -574,6 +574,7 @@ impl LastSearch {
 /// The winit/egui application shell and all cross-module state.
 pub struct IllnessApp {
     ctx: egui::Context,
+    pty_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     window: Arc<Window>,
     config: Config,
     profiles: Vec<Profile>,
@@ -731,6 +732,7 @@ pub struct IllnessApp {
 }
 
 impl IllnessApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         ctx: &egui::Context,
         render_state: Option<&egui_wgpu::RenderState>,
@@ -739,6 +741,7 @@ impl IllnessApp {
         startup_folder: Option<PathBuf>,
         config_file_path: Option<PathBuf>,
         close_guarded: Arc<AtomicBool>,
+        pty_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
         let config_file_path = config_file_path.unwrap_or_else(Config::path);
         let mut config = load_startup_config(&config_file_path);
@@ -807,6 +810,7 @@ impl IllnessApp {
         // only after proving their OS lock has been released.
         let mut app = Self {
             ctx,
+            pty_waker,
             window: Arc::clone(&window),
             config,
             profiles,
@@ -948,8 +952,18 @@ impl IllnessApp {
             .position(|entry| matches!(entry, TabEntry::Terminal(tab) if tab.id == id))
     }
 
-    /// Remember the active terminal for tabs opened while Settings is shown.
+    /// Remember the active terminal for tabs opened while Settings is shown,
+    /// and update per-session active flags so background tabs skip plain
+    /// output wakeups.
     fn note_active_terminal(&mut self) {
+        let active_index = self.active;
+        for (index, entry) in self.tabs.iter().enumerate() {
+            if let TabEntry::Terminal(tab) = entry
+                && let Some(session) = tab.session.as_ref()
+            {
+                session.set_active(index == active_index);
+            }
+        }
         if let Some(TabEntry::Terminal(tab)) = self.tabs.get(self.active) {
             self.last_terminal_id = Some(tab.id);
             return;
@@ -971,6 +985,7 @@ impl IllnessApp {
             self.active = self.tabs.len() - 1;
         }
         self.chrome.dropdown_open = false;
+        self.note_active_terminal();
     }
 
     fn toggle_settings(&mut self) {
@@ -1064,11 +1079,12 @@ impl IllnessApp {
     ) {
         let metrics = self.atlas.metrics();
         let cell_px = (cell_pixel(metrics.width_px), cell_pixel(metrics.height_px));
-        let ctx = self.ctx.clone();
-        let waker: Arc<dyn Fn() + Send + Sync> = Arc::new({
-            let ctx = ctx.clone();
-            move || ctx.request_repaint()
-        });
+        let waker: Arc<dyn Fn() + Send + Sync> = if let Some(waker) = &self.pty_waker {
+            Arc::clone(waker)
+        } else {
+            let ctx = self.ctx.clone();
+            Arc::new(move || ctx.request_repaint())
+        };
         let done = Arc::clone(&waker);
         let sender = self.spawn_tx.clone();
         let profile_name = profile.name.clone();
@@ -1139,6 +1155,8 @@ impl IllnessApp {
         let modifiers = self.ctx.input(|input| input.modifiers);
         let shift_enter_newline = self.config.shift_enter_newline;
         let mut cwd_updates = Vec::new();
+        let active_index = self.active;
+        let mut attached_ids = Vec::new();
         while let Ok(result) = self.spawn_rx.try_recv() {
             let Some(tab) = terminal_tab_mut(&mut self.tabs, result.tab_id) else {
                 continue;
@@ -1149,6 +1167,7 @@ impl IllnessApp {
             let Some(session) = tab.session.as_ref() else {
                 continue;
             };
+            attached_ids.push(tab.id);
             if let Some((source, live)) = &inherited
                 && tab.cwd.as_ref() == Some(live)
             {
@@ -1159,6 +1178,14 @@ impl IllnessApp {
                 continue;
             }
             write_encoded_input(tab, &pending, modifiers, shift_enter_newline);
+        }
+        for (index, entry) in self.tabs.iter().enumerate() {
+            if let TabEntry::Terminal(tab) = entry
+                && attached_ids.contains(&tab.id)
+                && let Some(session) = tab.session.as_ref()
+            {
+                session.set_active(index == active_index);
+            }
         }
         for (source, live) in cwd_updates {
             if let Some(index) = self.tab_index_by_id(source)
@@ -3337,9 +3364,7 @@ impl IllnessApp {
                     SessionEvent::Exit => {
                         exit_event.get_or_insert((Instant::now(), None));
                     }
-                    SessionEvent::CursorBlinkingChange
-                    | SessionEvent::MouseCursorDirty
-                    | SessionEvent::Wakeup => {}
+                    SessionEvent::CursorBlinkingChange | SessionEvent::MouseCursorDirty => {}
                 }
             });
             if has_more {
@@ -3347,6 +3372,12 @@ impl IllnessApp {
             }
             if let Some((at, status)) = exit_event {
                 note_child_exit(tab, status, at);
+            } else if tab.exit_status.is_none()
+                && session.is_exited()
+                && !has_more
+                && let Some(status) = session.exit_status()
+            {
+                note_child_exit(tab, status, Instant::now());
             }
         }
 
@@ -7790,7 +7821,7 @@ mod tests {
     fn exit_status_waits_behind_the_event_drain_budget() {
         let (sender, events) = crossbeam_channel::unbounded();
         for _ in 0..(SESSION_EVENT_DRAIN_BUDGET + 1) {
-            sender.send(SessionEvent::Wakeup).expect("queue wakeup");
+            sender.send(SessionEvent::Bell).expect("queue bell");
         }
         sender
             .send(SessionEvent::ChildExit(0))

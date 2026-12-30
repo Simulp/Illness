@@ -43,6 +43,9 @@ const CSI_PARAMS_CAPACITY: usize = 32;
 const PASTE_SEQ_CAPACITY: usize = CSI_PARAMS_CAPACITY + 4;
 /// Upper bound on replies retained for a child that is not draining stdin.
 const PENDING_REPLY_CAPACITY: usize = 64 * 1024;
+/// Upper bound on reply bytes emitted from a single `QueryScanner::feed` call.
+/// Stops amplification floods (e.g. repeated `CSI > 0 q`) from filling the pipe.
+const MAX_REPLIES_PER_FEED: usize = 4096;
 /// A reply that sat unwritten this long is stale. Delivering it when the user finally
 /// types would push an `ESC`-prefixed sequence into a TUI that never asked for it then.
 const PENDING_REPLY_STALE_AFTER: Duration = Duration::from_secs(2);
@@ -147,12 +150,28 @@ pub(crate) struct QueryScanner {
     /// `?2031h`, and a child can disable and re-enable inside one chunk; either way
     /// the new reporter still needs its first report.
     color_scheme_generation: Arc<AtomicU32>,
+    /// DEC mode 1004 (focus reporting), mirrored atomically so the UI never has
+    /// to lock `FairMutex<Term>` on background tabs every frame.
+    focus_reporting: Arc<AtomicBool>,
 }
 
 impl QueryScanner {
+    #[cfg(test)]
     pub(crate) fn new(
         color_scheme_reporting: Arc<AtomicBool>,
         color_scheme_generation: Arc<AtomicU32>,
+    ) -> Self {
+        Self::with_focus(
+            color_scheme_reporting,
+            color_scheme_generation,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(crate) fn with_focus(
+        color_scheme_reporting: Arc<AtomicBool>,
+        color_scheme_generation: Arc<AtomicU32>,
+        focus_reporting: Arc<AtomicBool>,
     ) -> Self {
         let mut csi = CsiParams {
             prefix: 0,
@@ -168,6 +187,7 @@ impl QueryScanner {
             paste_seq_len: 0,
             color_scheme_reporting,
             color_scheme_generation,
+            focus_reporting,
         }
     }
 
@@ -183,6 +203,7 @@ impl QueryScanner {
         self.csi.reset();
         self.paste_seq_len = 0;
         self.color_scheme_reporting.store(false, Ordering::Release);
+        self.focus_reporting.store(false, Ordering::Release);
     }
 
     /// Scan `data`, appending any reply bytes to `replies` and recording mode changes.
@@ -247,9 +268,10 @@ impl QueryScanner {
             }
             b']' => State::Osc,
             b'P' | b'_' | b'X' | b'^' => State::String,
-            // RIS resets every mode, including DEC mode 2031.
+            // RIS resets every mode, including DEC modes 1004 and 2031.
             b'c' => {
                 self.color_scheme_reporting.store(false, Ordering::Release);
+                self.focus_reporting.store(false, Ordering::Release);
                 State::Ground
             }
             0x20..=0x2f => State::EscapeIntermediate,
@@ -294,21 +316,34 @@ impl QueryScanner {
         let params = csi.as_slice();
 
         match (csi.prefix, final_byte) {
-            (b'>', b'q') if params == b"0" => push_xtversion_reply(replies),
-            (0, b't') if params == b"16" => push_cell_size_reply(replies, cell_px),
+            (b'>', b'q') if params == b"0" => {
+                if replies.len() < MAX_REPLIES_PER_FEED {
+                    push_xtversion_reply(replies);
+                }
+            }
+            (0, b't') if params == b"16" => {
+                if replies.len() < MAX_REPLIES_PER_FEED {
+                    push_cell_size_reply(replies, cell_px);
+                }
+            }
             (0, b'~') if params == b"200" => {
                 self.paste_seq_len = 0;
                 return State::Paste;
             }
-            (b'?', b'h' | b'l') if params_contain(params, 2031) => {
+            (b'?', b'h' | b'l') => {
                 let enabled = final_byte == b'h';
-                self.color_scheme_reporting
-                    .store(enabled, Ordering::Release);
-                if enabled {
-                    // Every enable bumps, even if reporting was already on: a new TUI
-                    // in the same tab re-pushes `?2031h`, and the generation must change
-                    // so it still receives its first report.
-                    self.color_scheme_generation.fetch_add(1, Ordering::AcqRel);
+                if params_contain(params, 1004) {
+                    self.focus_reporting.store(enabled, Ordering::Release);
+                }
+                if params_contain(params, 2031) {
+                    self.color_scheme_reporting
+                        .store(enabled, Ordering::Release);
+                    if enabled {
+                        // Every enable bumps, even if reporting was already on: a new TUI
+                        // in the same tab re-pushes `?2031h`, and the generation must change
+                        // so it still receives its first report.
+                        self.color_scheme_generation.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
             }
             _ => {}
@@ -424,8 +459,24 @@ impl QueryShared {
         color_scheme_reporting: Arc<AtomicBool>,
         color_scheme_generation: Arc<AtomicU32>,
     ) -> Self {
+        Self::with_focus(
+            color_scheme_reporting,
+            color_scheme_generation,
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    pub(crate) fn with_focus(
+        color_scheme_reporting: Arc<AtomicBool>,
+        color_scheme_generation: Arc<AtomicU32>,
+        focus_reporting: Arc<AtomicBool>,
+    ) -> Self {
         Self {
-            scanner: QueryScanner::new(color_scheme_reporting, color_scheme_generation),
+            scanner: QueryScanner::with_focus(
+                color_scheme_reporting,
+                color_scheme_generation,
+                focus_reporting,
+            ),
             pending: Vec::new(),
             pending_since: None,
             partial_written: false,
@@ -776,6 +827,7 @@ pub(crate) struct QueryAnsweringPty<P: EventedPty> {
     cell_px: Arc<AtomicU32>,
     color_scheme_reporting: Arc<AtomicBool>,
     color_scheme_generation: Arc<AtomicU32>,
+    focus_reporting: Arc<AtomicBool>,
     state: Arc<Mutex<QueryShared>>,
 }
 
@@ -785,9 +837,11 @@ impl<P: EventedPty> QueryAnsweringPty<P> {
         let cell_px = Arc::new(AtomicU32::new(pack_cell_px(cell_px)));
         let color_scheme_reporting = Arc::new(AtomicBool::new(false));
         let color_scheme_generation = Arc::new(AtomicU32::new(0));
-        let state = Arc::new(Mutex::new(QueryShared::new(
+        let focus_reporting = Arc::new(AtomicBool::new(false));
+        let state = Arc::new(Mutex::new(QueryShared::with_focus(
             color_scheme_reporting.clone(),
             color_scheme_generation.clone(),
+            focus_reporting.clone(),
         )));
 
         Self {
@@ -804,6 +858,7 @@ impl<P: EventedPty> QueryAnsweringPty<P> {
             cell_px,
             color_scheme_reporting,
             color_scheme_generation,
+            focus_reporting,
             state,
         }
     }
@@ -828,6 +883,12 @@ impl<P: EventedPty> QueryAnsweringPty<P> {
     /// every off→on transition of DEC mode 2031.
     pub(crate) fn color_scheme_generation_handle(&self) -> Arc<AtomicU32> {
         self.color_scheme_generation.clone()
+    }
+
+    /// Handle shared with [`crate::Session`] so focus reporting can be read
+    /// without locking `FairMutex<Term>`.
+    pub(crate) fn focus_reporting_handle(&self) -> Arc<AtomicBool> {
+        self.focus_reporting.clone()
     }
 }
 
@@ -1740,5 +1801,41 @@ mod tests {
             color_scheme_notification(true, false),
             Some(b"\x1b[?997;2n" as &[u8])
         );
+    }
+
+    #[test]
+    fn focus_reporting_tracks_dec_mode_1004_and_resets() {
+        let focus = Arc::new(AtomicBool::new(false));
+        let mut scanner = QueryScanner::with_focus(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+            focus.clone(),
+        );
+        let mut replies = Vec::new();
+        scanner.feed(b"\x1b[?1004h", (8, 16), &mut replies);
+        assert!(focus.load(Ordering::Acquire));
+        scanner.feed(b"\x1b[?1004l", (8, 16), &mut replies);
+        assert!(!focus.load(Ordering::Acquire));
+        scanner.feed(b"\x1b[?1000;1004h", (8, 16), &mut replies);
+        assert!(focus.load(Ordering::Acquire));
+        scanner.feed(b"\x1bc", (8, 16), &mut replies);
+        assert!(!focus.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn single_feed_caps_reply_amplification() {
+        let mut scanner = QueryScanner::new(
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU32::new(0)),
+        );
+        let flood = XTVERSION_QUERY.repeat(1000);
+        let mut replies = Vec::new();
+        scanner.feed(&flood, (8, 16), &mut replies);
+        assert!(
+            replies.len() < MAX_REPLIES_PER_FEED + XTVERSION_REPLY.len(),
+            "reply length {} exceeded cap",
+            replies.len()
+        );
+        assert!(!replies.is_empty());
     }
 }
