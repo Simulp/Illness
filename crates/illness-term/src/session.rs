@@ -253,6 +253,33 @@ pub struct Session {
     captured_writes: Mutex<Vec<u8>>,
 }
 
+/// Quote a shell executable path on Windows so `CreateProcessW` cannot
+/// mis-parse spaced paths (e.g. `C:\Program Files\PowerShell\7\pwsh.exe`).
+/// Rejects empty strings, embedded NULs, and stray quotes.
+fn prepare_windows_program(program: &str) -> anyhow::Result<String> {
+    if program.is_empty() {
+        anyhow::bail!("shell program path is empty");
+    }
+    if program.contains('\0') {
+        anyhow::bail!("shell program path contains a NUL byte");
+    }
+    if program.len() >= 2 && program.starts_with('"') && program.ends_with('"') {
+        let inner = &program[1..program.len() - 1];
+        if inner.is_empty() || inner.contains('"') {
+            anyhow::bail!("shell program path has invalid quotes");
+        }
+        return Ok(program.to_owned());
+    }
+    if program.contains('"') {
+        anyhow::bail!("shell program path has unmatched quotes");
+    }
+    if program.chars().any(char::is_whitespace) {
+        Ok(format!("\"{program}\""))
+    } else {
+        Ok(program.to_owned())
+    }
+}
+
 impl Session {
     /// Spawn a child process attached to a fresh ConPTY/PTY.
     ///
@@ -280,8 +307,13 @@ impl Session {
         let term = Term::new(config, &grid, proxy.clone());
         let term = Arc::new(FairMutex::new(term));
 
+        #[cfg(windows)]
+        let program = prepare_windows_program(&spec.program)?;
+        #[cfg(not(windows))]
+        let program = spec.program;
+
         let options = tty::Options {
-            shell: Some(tty::Shell::new(spec.program, spec.args)),
+            shell: Some(tty::Shell::new(program, spec.args)),
             working_directory: spec.cwd,
             drain_on_exit: true,
             env: spec.env.into_iter().collect(),
@@ -2221,5 +2253,23 @@ mod tests {
         assert_eq!(exit_code, Some(3));
         assert!(text.contains("illness"), "snapshot text was {text:?}");
         assert!(session.is_exited());
+    }
+
+    #[test]
+    fn prepare_windows_program_quotes_spaced_paths_and_rejects_invalid() {
+        assert_eq!(prepare_windows_program("cmd.exe").unwrap(), "cmd.exe");
+        assert_eq!(
+            prepare_windows_program(r"C:\Program Files\PowerShell\7\pwsh.exe").unwrap(),
+            r#""C:\Program Files\PowerShell\7\pwsh.exe""#
+        );
+        assert_eq!(
+            prepare_windows_program(r#""C:\Program Files\PowerShell\7\pwsh.exe""#).unwrap(),
+            r#""C:\Program Files\PowerShell\7\pwsh.exe""#
+        );
+        assert!(prepare_windows_program("").is_err());
+        assert!(prepare_windows_program("cmd.exe\0bad").is_err());
+        assert!(prepare_windows_program(r#"C:\bad"path\pwsh.exe"#).is_err());
+        assert!(prepare_windows_program(r#""C:\bad"path\pwsh.exe""#).is_err());
+        assert!(prepare_windows_program(r#""""#).is_err());
     }
 }
