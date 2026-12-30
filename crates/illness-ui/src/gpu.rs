@@ -45,52 +45,58 @@ use crate::terminal::{cell_colors, dim, glyph_style, selection_ranges};
 
 /// Side length of the GPU atlas in texels.
 const ATLAS_SIZE: u32 = 2048;
-/// Bytes per vertex: position (2), UV (2), color (4) as `f32`.
-const VERTEX_SIZE: usize = 8 * 4;
+/// Bytes per instanced quad: NDC rect (4×f32), atlas UV in texels (4×u16),
+/// premultiplied RGBA8 color (4×u8).
+const INSTANCE_SIZE: usize = 16 + 8 + 4;
 /// Smallest vertex buffer allocation, so short frames do not churn buffers.
 const MIN_VERTEX_BYTES: u64 = 4096;
 /// Number of vertex buffers; one is uploaded while earlier ones may still be
 /// read by submitted frames.
 const SLOT_COUNT: usize = 3;
-/// Grayscale mask glyphs. The glyph group owns the first two layers so its
-/// bytes stay at fixed offsets in the glyph vertex buffer.
-const LAYER_MASK: usize = 0;
-/// Color glyphs (emoji).
-const LAYER_COLOR: usize = 1;
+/// Padding strips and run-length-merged cell backgrounds. Glyph group, drawn first.
+const LAYER_BG: usize = 0;
+/// Grayscale mask glyphs. Glyph group.
+const LAYER_MASK: usize = 1;
+/// Color glyphs (emoji). Glyph group.
+const LAYER_COLOR: usize = 2;
+/// 1px underline and strikeout decorations. Glyph group.
+const LAYER_DECORATIONS: usize = 3;
 /// Selection and search quads. Overlay group, drawn under the glyphs.
-const LAYER_FILLS: usize = 2;
+const LAYER_FILLS: usize = 4;
 /// The block caret's fill. Overlay group, drawn over the glyph group so the
 /// caret cell's normal ink is covered before the inverted glyph lands.
-const LAYER_CARET_FILL: usize = 3;
+const LAYER_CARET_FILL: usize = 5;
 /// The inverted block-caret glyph, drawn over the caret fill but rebuilt with
 /// the cursor.
-const LAYER_CARET_MASK: usize = 4;
+const LAYER_CARET_MASK: usize = 6;
 /// Beam and underline cursor fills are drawn over glyphs. Overlay group.
-const LAYER_CURSOR: usize = 5;
-const LAYER_COUNT: usize = 6;
+const LAYER_CURSOR: usize = 7;
+const LAYER_COUNT: usize = 8;
 
-/// Vertex layers that only change with grid content.
-const GLYPH_LAYERS: std::ops::Range<usize> = LAYER_MASK..LAYER_COLOR + 1;
-/// Vertex layers that change with fills or the cursor.
+/// Instance layers that only change with grid content.
+const GLYPH_LAYERS: std::ops::Range<usize> = LAYER_BG..LAYER_DECORATIONS + 1;
+/// Instance layers that change with fills or the cursor.
 const OVERLAY_LAYERS: std::ops::Range<usize> = LAYER_FILLS..LAYER_COUNT;
 
-/// Layers in paint order, bottom to top. Selection and search stay under the
-/// glyphs; the block-caret fill comes next so the caret cell's normal ink is
-/// covered, then the inverted caret glyph, then beam/underline. Overlay layers
-/// appear in ascending index order, which is how `paint` finds their vertices.
+/// Layers in paint order, bottom to top. Base/cell backgrounds sit beneath
+/// everything; selection and search stay under the glyphs; decorations paint
+/// above glyphs and beneath the block caret; then the inverted caret glyph and
+/// beam/underline.
 const STACK_ORDER: [usize; LAYER_COUNT] = [
+    LAYER_BG,
     LAYER_FILLS,
     LAYER_MASK,
     LAYER_COLOR,
+    LAYER_DECORATIONS,
     LAYER_CARET_FILL,
     LAYER_CARET_MASK,
     LAYER_CURSOR,
 ];
 
 const SHADER: &str = r#"
-struct VertexInput {
-    @location(0) position: vec2<f32>,
-    @location(1) uv: vec2<f32>,
+struct InstanceInput {
+    @location(0) rect: vec4<f32>,
+    @location(1) uv_px: vec4<u32>,
     @location(2) color: vec4<f32>,
 };
 
@@ -104,10 +110,27 @@ struct VertexOutput {
 @group(0) @binding(1) var atlas_sampler: sampler;
 
 @vertex
-fn vs_main(in: VertexInput) -> VertexOutput {
+fn vs_main(@builtin(vertex_index) vid: u32, in: InstanceInput) -> VertexOutput {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0),
+    );
+    let corner = corners[vid];
+    let pos = vec2<f32>(
+        mix(in.rect.x, in.rect.z, corner.x),
+        mix(in.rect.y, in.rect.w, corner.y),
+    );
+    let uv_px = vec2<f32>(
+        mix(f32(in.uv_px.x), f32(in.uv_px.z), corner.x),
+        mix(f32(in.uv_px.y), f32(in.uv_px.w), corner.y),
+    );
     var out: VertexOutput;
-    out.clip_position = vec4<f32>(in.position, 0.0, 1.0);
-    out.uv = in.uv;
+    out.clip_position = vec4<f32>(pos, 0.0, 1.0);
+    out.uv = uv_px / 2048.0;
     out.color = in.color;
     return out;
 }
@@ -129,13 +152,13 @@ fn fs_color(in: VertexOutput) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_solid(in: VertexOutput) -> @location(0) vec4<f32> {
-    // Vertex colors are premultiplied by material and fill alpha.
+    // Instance colors are premultiplied by material and fill alpha.
     return in.color;
 }
 "#;
 
 /// Cell metrics and DPI that a packed glyph's pixels were rasterized for.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MetricsKey {
     width_px: u32,
     height_px: u32,
@@ -239,6 +262,14 @@ impl GlyphCache {
         self.overflowed = false;
         self.metrics = None;
         self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Drops packed glyphs while keeping current metrics so the caller can
+    /// repack the active frame once after shelf exhaustion.
+    fn reset_for_repack(&mut self) {
+        let metrics = self.metrics;
+        self.reset();
+        self.metrics = metrics;
     }
 
     /// Drops cached glyphs only when the rasterization geometry changes.
@@ -451,9 +482,9 @@ impl VertexStream {
 /// Builds the layered vertex stream for one terminal frame.
 struct VertexBuilder {
     surface_size: [u32; 2],
-    /// Material alpha for solid fills and selection tints. Glyph quads stay
-    /// opaque so text over a translucent backdrop keeps full contrast.
-    alpha: f32,
+    /// Material alpha (`0..=255`) for solid fills and selection tints. Glyph
+    /// quads stay opaque so text over a translucent backdrop keeps full contrast.
+    alpha: u8,
     layers: [Vec<u8>; LAYER_COUNT],
 }
 
@@ -492,19 +523,19 @@ impl VertexBuilder {
         }
         Self {
             surface_size,
-            alpha: f32::from(material_alpha) / 255.0,
+            alpha: material_alpha,
             layers,
         }
     }
 
-    /// Emits two triangles for one glyph bitmap at physical pixel `x`,`y`.
+    /// Emits one instanced quad for a glyph bitmap at physical pixel `x`,`y`.
     fn push_quad(&mut self, slot: GlyphSlot, x: i32, y: i32, fg: Color32) {
         let layer = if slot.color { LAYER_COLOR } else { LAYER_MASK };
         self.push_quad_to(slot, x, y, fg, layer);
     }
 
-    /// Emits one glyph bitmap into an explicit layer. Callers must pick a
-    /// mask layer for mask glyphs; color glyphs keep white vertex colour.
+    /// Emits one glyph bitmap instance into an explicit layer. Callers must pick
+    /// a mask layer for mask glyphs; color glyphs keep white instance colour.
     fn push_quad_to(&mut self, slot: GlyphSlot, x: i32, y: i32, fg: Color32, layer: usize) {
         let width = self.surface_size[0] as i32;
         let height = self.surface_size[1] as i32;
@@ -517,44 +548,34 @@ impl VertexBuilder {
             return;
         }
 
-        let u0 = slot.x as f32 / ATLAS_SIZE as f32;
-        let v0 = slot.y as f32 / ATLAS_SIZE as f32;
-        let u1 = (slot.x + slot.width) as f32 / ATLAS_SIZE as f32;
-        let v1 = (slot.y + slot.height) as f32 / ATLAS_SIZE as f32;
-
         let ndc_x0 = x as f32 / width as f32 * 2.0 - 1.0;
         let ndc_x1 = x1 as f32 / width as f32 * 2.0 - 1.0;
         let ndc_y0 = 1.0 - y as f32 / height as f32 * 2.0;
         let ndc_y1 = 1.0 - y1 as f32 / height as f32 * 2.0;
 
-        let color = if slot.color {
-            [1.0, 1.0, 1.0, 1.0]
-        } else {
-            [
-                f32::from(fg.r()) / 255.0,
-                f32::from(fg.g()) / 255.0,
-                f32::from(fg.b()) / 255.0,
-                1.0,
-            ]
-        };
-        let target = &mut self.layers[layer];
-        let corners = [
-            ([ndc_x0, ndc_y0], [u0, v0]),
-            ([ndc_x1, ndc_y0], [u1, v0]),
-            ([ndc_x1, ndc_y1], [u1, v1]),
-            ([ndc_x0, ndc_y0], [u0, v0]),
-            ([ndc_x1, ndc_y1], [u1, v1]),
-            ([ndc_x0, ndc_y1], [u0, v1]),
+        let uv_px = [
+            slot.x as u16,
+            slot.y as u16,
+            (slot.x + slot.width) as u16,
+            (slot.y + slot.height) as u16,
         ];
-        for (position, uv) in corners {
-            push_vertex(target, position, uv, color);
-        }
+        let color = if slot.color {
+            [255, 255, 255, 255]
+        } else {
+            [fg.r(), fg.g(), fg.b(), 255]
+        };
+        push_instance(
+            &mut self.layers[layer],
+            [ndc_x0, ndc_y0, ndc_x1, ndc_y1],
+            uv_px,
+            color,
+        );
     }
 
-    /// Emits an axis-aligned solid rectangle in physical pixels. `opaque`
-    /// quads (text cursor) keep their RGB and fill alpha but ignore the
-    /// material; other fills are premultiplied by the material and fill alpha
-    /// so Mica/Acrylic stays translucent.
+    /// Emits an axis-aligned solid rectangle instance in physical pixels.
+    /// `opaque` quads (text cursor, decorations) keep their RGB and fill alpha
+    /// but ignore the material; other fills are premultiplied by the material
+    /// and fill alpha so Mica/Acrylic stays translucent.
     #[allow(clippy::too_many_arguments)]
     fn push_rect(
         &mut self,
@@ -584,41 +605,20 @@ impl VertexBuilder {
         // `Color32` stores premultiplied channels, so read straight sRGB back
         // before applying fill/material alpha; otherwise translucent fills are
         // premultiplied twice and their tint squares.
-        let [red, green, blue, alpha] = color.to_srgba_unmultiplied();
-        let fill_alpha = f32::from(alpha) / 255.0;
-        let color = if opaque {
-            // Premultiplied like every other fill: the pipeline blends with
-            // `One`/`OneMinusSrcAlpha`, so straight RGB would add
-            // `(1 - fill_alpha) * dst` on top of the fill instead of replacing
-            // it. The caret still ignores the material alpha, so only the fill
-            // coverage is folded in.
-            [
-                f32::from(red) / 255.0 * fill_alpha,
-                f32::from(green) / 255.0 * fill_alpha,
-                f32::from(blue) / 255.0 * fill_alpha,
-                fill_alpha,
-            ]
+        let [red, green, blue, fill_alpha] = color.to_srgba_unmultiplied();
+        let eff_alpha = if opaque {
+            u32::from(fill_alpha)
         } else {
-            let alpha = fill_alpha * self.alpha;
-            [
-                f32::from(red) / 255.0 * alpha,
-                f32::from(green) / 255.0 * alpha,
-                f32::from(blue) / 255.0 * alpha,
-                alpha,
-            ]
+            (u32::from(fill_alpha) * u32::from(self.alpha) + 127) / 255
         };
-        let target = &mut self.layers[layer];
-        let corners = [
-            ([ndc_x0, ndc_y0], [0.0, 0.0]),
-            ([ndc_x1, ndc_y0], [0.0, 0.0]),
-            ([ndc_x1, ndc_y1], [0.0, 0.0]),
-            ([ndc_x0, ndc_y0], [0.0, 0.0]),
-            ([ndc_x1, ndc_y1], [0.0, 0.0]),
-            ([ndc_x0, ndc_y1], [0.0, 0.0]),
-        ];
-        for (position, uv) in corners {
-            push_vertex(target, position, uv, color);
-        }
+        let premul = |c: u8| ((u32::from(c) * eff_alpha + 127) / 255).min(255) as u8;
+        let rgba = [premul(red), premul(green), premul(blue), eff_alpha as u8];
+        push_instance(
+            &mut self.layers[layer],
+            [ndc_x0, ndc_y0, ndc_x1, ndc_y1],
+            [0, 0, 0, 0],
+            rgba,
+        );
     }
 
     /// Emits a caret rectangle whose corners are rounded by the shared
@@ -654,15 +654,19 @@ impl VertexBuilder {
     }
 
     fn finish(self) -> ([u32; LAYER_COUNT], [Vec<u8>; LAYER_COUNT]) {
-        let counts = std::array::from_fn(|index| (self.layers[index].len() / VERTEX_SIZE) as u32);
+        let counts = std::array::from_fn(|index| (self.layers[index].len() / INSTANCE_SIZE) as u32);
         (counts, self.layers)
     }
 }
 
-fn push_vertex(target: &mut Vec<u8>, position: [f32; 2], uv: [f32; 2], color: [f32; 4]) {
-    for value in position.into_iter().chain(uv).chain(color) {
+fn push_instance(target: &mut Vec<u8>, rect: [f32; 4], uv_px: [u16; 4], color: [u8; 4]) {
+    for value in rect {
         target.extend_from_slice(&value.to_le_bytes());
     }
+    for value in uv_px {
+        target.extend_from_slice(&value.to_le_bytes());
+    }
+    target.extend_from_slice(&color);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -819,8 +823,111 @@ fn build_fills(
     }
 }
 
-/// Builds every glyph quad for the visible grid. Cursor-independent: the
-/// block caret's inverted glyph lives in the overlay group.
+/// Emits non-overlapping background quads covering the entire surface exactly
+/// once so Mica/Acrylic material alpha is never double-applied.
+fn build_backgrounds(
+    builder: &mut VertexBuilder,
+    snapshot: &Snapshot,
+    spec: &SurfaceSpec<'_>,
+    metrics: CellMetrics,
+) {
+    let sw = builder.surface_size[0] as i32;
+    let sh = builder.surface_size[1] as i32;
+    let base = design::color(spec.theme.bg);
+    let cell_width = metrics.width_px as i32;
+    let cell_height = metrics.height_px as i32;
+    if cell_width <= 0 || cell_height <= 0 || spec.cols == 0 || spec.rows == 0 {
+        builder.push_rect(0, 0, sw, sh, base, LAYER_BG, false);
+        return;
+    }
+
+    let origin = (spec.padding.max(0.0) * spec.ppp).round() as i32;
+    let grid_x0 = origin.clamp(0, sw);
+    let grid_y0 = origin.clamp(0, sh);
+    let grid_x1 = (origin + spec.cols as i32 * cell_width).clamp(grid_x0, sw);
+    let grid_y1 = (origin + spec.rows as i32 * cell_height).clamp(grid_y0, sh);
+
+    // 4 non-overlapping padding border strips around the grid.
+    builder.push_rect(0, 0, sw, grid_y0, base, LAYER_BG, false);
+    builder.push_rect(0, grid_y1, sw, sh, base, LAYER_BG, false);
+    builder.push_rect(0, grid_y0, grid_x0, grid_y1, base, LAYER_BG, false);
+    builder.push_rect(grid_x1, grid_y0, sw, grid_y1, base, LAYER_BG, false);
+
+    // Run-length-merged horizontal spans per row; consecutive all-base rows merge.
+    let mut base_run_start: Option<usize> = None;
+    for row in 0..spec.rows {
+        let mut all_base = true;
+        let y0 = origin + row as i32 * cell_height;
+        let y1 = y0 + cell_height;
+        let mut col = 0;
+        let mut row_spans: Vec<(usize, usize, Color32)> = Vec::new();
+        while col < spec.cols {
+            let bg = snapshot
+                .cell(col, row)
+                .map(|cell| cell_colors(cell, spec.theme).1)
+                .unwrap_or(base);
+            if bg != base {
+                all_base = false;
+            }
+            let start = col;
+            col += 1;
+            while col < spec.cols {
+                let next_bg = snapshot
+                    .cell(col, row)
+                    .map(|cell| cell_colors(cell, spec.theme).1)
+                    .unwrap_or(base);
+                if next_bg == bg {
+                    col += 1;
+                } else {
+                    break;
+                }
+            }
+            row_spans.push((start, col, bg));
+        }
+
+        if all_base {
+            base_run_start.get_or_insert(row);
+        } else {
+            if let Some(start_row) = base_run_start.take() {
+                builder.push_rect(
+                    origin,
+                    origin + start_row as i32 * cell_height,
+                    origin + spec.cols as i32 * cell_width,
+                    y0,
+                    base,
+                    LAYER_BG,
+                    false,
+                );
+            }
+            for (start, end, bg) in row_spans {
+                builder.push_rect(
+                    origin + start as i32 * cell_width,
+                    y0,
+                    origin + end as i32 * cell_width,
+                    y1,
+                    bg,
+                    LAYER_BG,
+                    false,
+                );
+            }
+        }
+    }
+    if let Some(start_row) = base_run_start {
+        builder.push_rect(
+            origin,
+            origin + start_row as i32 * cell_height,
+            origin + spec.cols as i32 * cell_width,
+            origin + spec.rows as i32 * cell_height,
+            base,
+            LAYER_BG,
+            false,
+        );
+    }
+}
+
+/// Builds backgrounds, glyph quads, and underline/strikeout decorations for
+/// the visible grid. Cursor-independent: the block caret's inverted glyph
+/// lives in the overlay group.
 fn build_vertices(
     builder: &mut VertexBuilder,
     cache: &mut GlyphCache,
@@ -829,6 +936,7 @@ fn build_vertices(
     spec: &SurfaceSpec<'_>,
 ) {
     let metrics = atlas.metrics();
+    build_backgrounds(builder, snapshot, spec, metrics);
     let cell_width = metrics.width_px as i32;
     let cell_height = metrics.height_px as i32;
     if cell_width <= 0 || cell_height <= 0 {
@@ -873,6 +981,21 @@ fn build_vertices(
                 push_glyph(
                     builder, cache, atlas, mark, style, cell_x, cell_y, baseline, fg,
                 );
+            }
+            if has_decoration {
+                let x1 = if flags.contains(CellFlags::WIDE_CHAR) {
+                    cell_x + cell_width * 2
+                } else {
+                    cell_x + cell_width
+                };
+                let y1 = cell_y + cell_height;
+                if flags.intersects(CellFlags::ALL_UNDERLINES) {
+                    builder.push_rect(cell_x, y1 - 1, x1, y1, fg, LAYER_DECORATIONS, true);
+                }
+                if flags.contains(CellFlags::STRIKEOUT) {
+                    let y = cell_y + cell_height / 2;
+                    builder.push_rect(cell_x, y, x1, y + 1, fg, LAYER_DECORATIONS, true);
+                }
             }
         }
     }
@@ -1068,56 +1191,76 @@ impl GpuText {
         };
 
         state.cache.begin_frame(metrics, spec.ppp);
-        // Debug-only fault injection used by the launch checks to prove the
-        // whole-frame CPU fallback and one-time overflow log.
-        #[cfg(debug_assertions)]
-        if std::env::var_os("ILLNESS_FORCE_GPU_ATLAS_OVERFLOW").is_some() {
+        let forced_overflow = {
+            #[cfg(debug_assertions)]
+            {
+                std::env::var_os("ILLNESS_FORCE_GPU_ATLAS_OVERFLOW").is_some()
+            }
+            #[cfg(not(debug_assertions))]
+            {
+                false
+            }
+        };
+        if forced_overflow {
             state.cache.shelf.y = ATLAS_SIZE;
         }
-        if state.cache.overflowed {
-            return None;
+        // Clear any overflow from a previous frame unless fault injection is on
+        // so future frames can recover once content fits again.
+        if state.cache.overflowed && !forced_overflow {
+            state.cache.reset_for_repack();
+            state.stream.invalidate();
         }
 
         let (glyph_fingerprint, overlay_fingerprint) = soft::group_fingerprints(snapshot, spec);
-        let generation = state.cache.generation;
         let material_alpha = design::material_alpha(spec.material);
-
         let started = Instant::now();
-        let rebuilt = {
-            let State { cache, stream, .. } = &mut *state;
-            stream.update(
-                glyph_fingerprint,
-                overlay_fingerprint,
-                generation,
-                surface_size,
-                material_alpha,
-                |builder, rebuild| {
-                    if rebuild.glyph {
-                        build_vertices(builder, cache, atlas, snapshot, spec);
-                    }
-                    if rebuild.overlay {
-                        build_fills(builder, cache, atlas, snapshot, spec, metrics);
-                        build_caret_glyph(builder, cache, atlas, snapshot, spec);
-                    }
-                },
-            )
-        };
-        if rebuilt.any() && log::log_enabled!(log::Level::Debug) {
-            log::debug!(
-                "gpu frame rebuild glyphs={} ({}) overlay={} ({}) in {:?}",
-                rebuilt.glyph,
-                state.stream.glyph.len(),
-                rebuilt.overlay,
-                state.stream.overlay.len(),
-                started.elapsed()
-            );
-        }
+        let mut generation = state.cache.generation;
+        let mut repacked = false;
 
-        // The atlas filled up while packing. Discard the partial stream and
-        // let the caller draw this whole frame with CPU glyphs.
-        if state.cache.overflowed {
-            state.stream.invalidate();
-            return None;
+        loop {
+            let rebuilt = {
+                let State { cache, stream, .. } = &mut *state;
+                stream.update(
+                    glyph_fingerprint,
+                    overlay_fingerprint,
+                    generation,
+                    surface_size,
+                    material_alpha,
+                    |builder, rebuild| {
+                        if rebuild.glyph {
+                            build_vertices(builder, cache, atlas, snapshot, spec);
+                        }
+                        if rebuild.overlay {
+                            build_fills(builder, cache, atlas, snapshot, spec, metrics);
+                            build_caret_glyph(builder, cache, atlas, snapshot, spec);
+                        }
+                    },
+                )
+            };
+            if rebuilt.any() && log::log_enabled!(log::Level::Debug) {
+                log::debug!(
+                    "gpu frame rebuild glyphs={} ({}) overlay={} ({}) in {:?}",
+                    rebuilt.glyph,
+                    state.stream.glyph.len(),
+                    rebuilt.overlay,
+                    state.stream.overlay.len(),
+                    started.elapsed()
+                );
+            }
+
+            if state.cache.overflowed {
+                if !repacked && !forced_overflow {
+                    repacked = true;
+                    state.cache.reset_for_repack();
+                    state.stream.invalidate();
+                    generation = state.cache.generation;
+                    log::info!("GPU glyph atlas full; repacking active frame");
+                    continue;
+                }
+                state.stream.invalidate();
+                return None;
+            }
+            break;
         }
 
         let glyph_bytes = state.stream.glyph.len() as u64;
@@ -1389,7 +1532,7 @@ impl CallbackTrait for GpuFrame {
                     render_pass.set_pipeline(&resources.solid_pipeline);
                 }
             }
-            render_pass.draw(start..start + count, 0..1);
+            render_pass.draw(0..6, start..start + count);
         }
     }
 }
@@ -1499,22 +1642,22 @@ impl Resources {
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
         let vertex_buffers = [Some(wgpu::VertexBufferLayout {
-            array_stride: VERTEX_SIZE as u64,
-            step_mode: wgpu::VertexStepMode::Vertex,
+            array_stride: INSTANCE_SIZE as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
             attributes: &[
                 wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x2,
+                    format: wgpu::VertexFormat::Float32x4,
                     offset: 0,
                     shader_location: 0,
                 },
                 wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x2,
-                    offset: 8,
+                    format: wgpu::VertexFormat::Uint16x4,
+                    offset: 16,
                     shader_location: 1,
                 },
                 wgpu::VertexAttribute {
-                    format: wgpu::VertexFormat::Float32x4,
-                    offset: 16,
+                    format: wgpu::VertexFormat::Unorm8x4,
+                    offset: 24,
                     shader_location: 2,
                 },
             ],
@@ -1704,15 +1847,24 @@ fn create_pipeline(
     })
 }
 
-/// Rasterized quads for a small snapshot, without a wgpu device. Used by the
-/// vertex/atlas tests.
+/// Rasterized glyph quads for a small snapshot, without a wgpu device. Used by
+/// the vertex/atlas tests.
 #[cfg(test)]
 pub(crate) fn test_vertices(
     atlas: &mut GlyphAtlas,
     snapshot: &Snapshot,
     spec: &SurfaceSpec<'_>,
 ) -> (Vec<u8>, u32, u32) {
-    let (vertices, counts) = test_layers(atlas, snapshot, spec, false);
+    let surface_size = soft::surface_size(spec.rect, spec.ppp).expect("surface size");
+    let surface_size = [surface_size[0] as u32, surface_size[1] as u32];
+    let mut cache = GlyphCache::new();
+    cache.begin_frame(atlas.metrics(), spec.ppp);
+    let mut builder = VertexBuilder::new(surface_size, 255, std::array::from_fn(|_| Vec::new()));
+    build_vertices(&mut builder, &mut cache, atlas, snapshot, spec);
+    let (counts, layers) = builder.finish();
+    let mut vertices = Vec::new();
+    vertices.extend_from_slice(&layers[LAYER_MASK]);
+    vertices.extend_from_slice(&layers[LAYER_COLOR]);
     (vertices, counts[LAYER_MASK], counts[LAYER_COLOR])
 }
 
@@ -1773,17 +1925,28 @@ mod tests {
         }
     }
 
+    fn read_f32(instance: &[u8], offset: usize) -> f32 {
+        f32::from_le_bytes(instance[offset..offset + 4].try_into().expect("float"))
+    }
+
+    fn read_u16(instance: &[u8], offset: usize) -> u16 {
+        u16::from_le_bytes(instance[offset..offset + 2].try_into().expect("u16"))
+    }
+
+    fn read_rgba(instance: &[u8]) -> [u8; 4] {
+        [instance[24], instance[25], instance[26], instance[27]]
+    }
+
+    fn read_color_f32(instance: &[u8]) -> [f32; 4] {
+        read_rgba(instance).map(|c| f32::from(c) / 255.0)
+    }
+
     fn quad_positions(vertices: &[u8]) -> Vec<[f32; 2]> {
         vertices
-            .as_chunks::<VERTEX_SIZE>()
+            .as_chunks::<INSTANCE_SIZE>()
             .0
             .iter()
-            .map(|vertex| {
-                [
-                    f32::from_le_bytes(vertex[0..4].try_into().expect("x")),
-                    f32::from_le_bytes(vertex[4..8].try_into().expect("y")),
-                ]
-            })
+            .map(|inst| [read_f32(inst, 0), read_f32(inst, 4)])
             .collect()
     }
 
@@ -1791,6 +1954,25 @@ mod tests {
     struct FillQuad {
         bounds: [i32; 4],
         color: [f32; 4],
+    }
+
+    fn decode_layer_quads(layer: &[u8], size: [usize; 2]) -> Vec<FillQuad> {
+        let x = |ndc: f32| ((ndc + 1.0) * size[0] as f32 / 2.0).round() as i32;
+        let y = |ndc: f32| ((1.0 - ndc) * size[1] as f32 / 2.0).round() as i32;
+        layer
+            .as_chunks::<INSTANCE_SIZE>()
+            .0
+            .iter()
+            .map(|inst| FillQuad {
+                bounds: [
+                    x(read_f32(inst, 0)),
+                    y(read_f32(inst, 4)),
+                    x(read_f32(inst, 8)),
+                    y(read_f32(inst, 12)),
+                ],
+                color: read_color_f32(inst),
+            })
+            .collect()
     }
 
     fn fill_quads(
@@ -1809,32 +1991,7 @@ mod tests {
         );
         build_fills(&mut builder, &mut cache, atlas, snapshot, spec, metrics);
         let (_, layers) = builder.finish();
-        let float = |vertex: &[u8], offset| {
-            f32::from_le_bytes(vertex[offset..offset + 4].try_into().expect("vertex float"))
-        };
-        layers[LAYER_FILLS]
-            .as_chunks::<VERTEX_SIZE>()
-            .0
-            .as_chunks::<6>()
-            .0
-            .iter()
-            .map(|quad| {
-                let first = &quad[0];
-                let right = &quad[1];
-                let bottom = &quad[2];
-                let x = |ndc: f32| ((ndc + 1.0) * size[0] as f32 / 2.0).round() as i32;
-                let y = |ndc: f32| ((1.0 - ndc) * size[1] as f32 / 2.0).round() as i32;
-                FillQuad {
-                    bounds: [
-                        x(float(first, 0)),
-                        y(float(first, 4)),
-                        x(float(right, 0)),
-                        y(float(bottom, 4)),
-                    ],
-                    color: std::array::from_fn(|channel| float(first, 16 + channel * 4)),
-                }
-            })
-            .collect()
+        decode_layer_quads(&layers[LAYER_FILLS], size)
     }
 
     #[test]
@@ -1851,16 +2008,9 @@ mod tests {
         };
         builder.push_quad(slot, 8, 8, Color32::from_rgb(0x7e, 0xe7, 0x87));
         let (counts, layers) = builder.finish();
-        assert_eq!(counts[LAYER_MASK], 6, "one glyph is two triangles");
-        let vertex = &layers[LAYER_MASK][..VERTEX_SIZE];
-        let read = |offset: usize| {
-            f32::from_le_bytes(vertex[offset..offset + 4].try_into().expect("float"))
-        };
-        assert!(
-            (read(16) - 0x7e as f32 / 255.0).abs() < 1e-6,
-            "red is not dimmed"
-        );
-        assert_eq!(read(28), 1.0, "glyph alpha must stay opaque");
+        assert_eq!(counts[LAYER_MASK], 1, "one glyph is one instance");
+        let inst = &layers[LAYER_MASK][..INSTANCE_SIZE];
+        assert_eq!(read_rgba(inst), [0x7e, 0xe7, 0x87, 255]);
     }
 
     #[test]
@@ -1871,33 +2021,28 @@ mod tests {
         builder.push_rect(0, 0, 8, 8, selection, LAYER_FILLS, false);
         builder.push_rect(8, 0, 16, 8, cursor, LAYER_FILLS, true);
         let (counts, layers) = builder.finish();
-        assert_eq!(counts[LAYER_FILLS], 12);
+        assert_eq!(counts[LAYER_FILLS], 2);
 
-        let read = |layer: &[u8], quad: usize, offset: usize| {
-            let vertex = &layer[quad * VERTEX_SIZE..];
-            f32::from_le_bytes(vertex[offset..offset + 4].try_into().expect("float"))
-        };
+        let sel = &layers[LAYER_FILLS][..INSTANCE_SIZE];
+        let cur = &layers[LAYER_FILLS][INSTANCE_SIZE..INSTANCE_SIZE * 2];
 
         let material = 185.0 / 255.0;
         assert!(
-            (read(&layers[LAYER_FILLS], 0, 28) - material).abs() < 1e-6,
+            (read_color_f32(sel)[3] - material).abs() < 1e-6,
             "selection fill alpha must follow the material alpha"
         );
         assert!(
-            (read(&layers[LAYER_FILLS], 0, 16) - 0x88 as f32 / 255.0 * material).abs() < 1e-6,
+            (read_color_f32(sel)[0] - 0x88 as f32 / 255.0 * material).abs() < 0.01,
             "selection fill RGB must be premultiplied by the material alpha"
         );
 
+        let cov = f32::from(soft::CURSOR_COVERAGE) / 255.0;
         assert!(
-            (read(&layers[LAYER_FILLS], 6, 28) - f32::from(soft::CURSOR_COVERAGE) / 255.0).abs()
-                < 1e-6,
+            (read_color_f32(cur)[3] - cov).abs() < 1e-6,
             "cursor fill alpha must keep caret coverage"
         );
         assert!(
-            (read(&layers[LAYER_FILLS], 6, 16)
-                - 0xe5 as f32 / 255.0 * f32::from(soft::CURSOR_COVERAGE) / 255.0)
-                .abs()
-                < 1e-6,
+            (read_color_f32(cur)[0] - 0xe5 as f32 / 255.0 * cov).abs() < 0.01,
             "cursor fill RGB must be premultiplied by the caret coverage"
         );
     }
@@ -1911,33 +2056,25 @@ mod tests {
         builder.push_rect(8, 0, 16, 8, cursor, LAYER_FILLS, true);
         let (_, layers) = builder.finish();
 
-        let read = |quad: usize, offset: usize| {
-            let vertex = &layers[LAYER_FILLS][quad * VERTEX_SIZE..];
-            f32::from_le_bytes(vertex[offset..offset + 4].try_into().expect("float"))
-        };
+        let sel = &layers[LAYER_FILLS][..INSTANCE_SIZE];
+        let cur = &layers[LAYER_FILLS][INSTANCE_SIZE..INSTANCE_SIZE * 2];
 
         let material = 185.0 / 255.0;
         let fill = 96.0 / 255.0;
         let expected_alpha = fill * material;
         assert!(
-            (read(0, 28) - expected_alpha).abs() < 1e-6,
+            (read_color_f32(sel)[3] - expected_alpha).abs() < 0.01,
             "translucent fill alpha must be fill * material once"
         );
-        // `Color32` round-trips through premultiplied storage, so allow a
-        // couple of 8-bit steps while proving the tint is not squared.
         assert!(
-            (read(0, 16) - 0x88 as f32 / 255.0 * expected_alpha).abs() < 0.01,
+            (read_color_f32(sel)[0] - 0x88 as f32 / 255.0 * expected_alpha).abs() < 0.01,
             "translucent fill RGB must not be premultiplied twice"
         );
         assert!(
-            (read(0, 20) - 0xc0 as f32 / 255.0 * expected_alpha).abs() < 0.01,
+            (read_color_f32(sel)[1] - 0xc0 as f32 / 255.0 * expected_alpha).abs() < 0.01,
             "translucent fill green must not be premultiplied twice"
         );
-        assert_eq!(read(6, 28), 1.0, "opaque cursor alpha stays opaque");
-        assert!(
-            (read(6, 16) - 0xe5 as f32 / 255.0).abs() < 1e-6,
-            "opaque cursor keeps full RGB"
-        );
+        assert_eq!(read_rgba(cur), [0xe5, 0x53, 0x4b, 255]);
     }
 
     #[test]
@@ -2240,7 +2377,7 @@ mod tests {
 
         harness.step(&mut atlas, &snapshot, &spec);
         let glyph_count = harness.stream.glyph_rebuilds();
-        assert_eq!(harness.stream.counts[LAYER_CURSOR], 6);
+        assert_eq!(harness.stream.counts[LAYER_CURSOR], 1);
         assert_eq!(harness.stream.counts[LAYER_CARET_MASK], 0);
 
         snapshot.cursor.kind = CursorKind::Underline;
@@ -2351,6 +2488,70 @@ mod tests {
     }
 
     #[test]
+    fn reset_for_repack_preserves_metrics_and_clears_overflow() {
+        let ctx = egui::Context::default();
+        let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let mut cache = GlyphCache::new();
+        let metrics = atlas.metrics();
+        cache.begin_frame(metrics, 1.0);
+        let gen_before = cache.generation;
+        cache.shelf.y = ATLAS_SIZE;
+        assert!(cache.slot(&mut atlas, 'A', GlyphStyle::Regular).is_none());
+        assert!(cache.overflowed);
+
+        cache.reset_for_repack();
+        assert!(!cache.overflowed);
+        assert_eq!(cache.metrics, Some(MetricsKey::new(metrics, 1.0)));
+        assert_eq!(cache.generation, gen_before.wrapping_add(1));
+        assert!(cache.slot(&mut atlas, 'A', GlyphStyle::Regular).is_some());
+    }
+
+    #[test]
+    fn background_quads_cover_acrylic_surface_once_without_overlap() {
+        let ctx = egui::Context::default();
+        let atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
+        let theme = Theme::by_name("Illness Dark");
+        let tokens = Tokens::from_theme(theme);
+        let metrics = atlas.metrics();
+        let pad = 4.0;
+        let rect = Rect::from_min_size(
+            pos2(0.0, 0.0),
+            vec2(
+                (metrics.width_px * 4) as f32 + pad * 2.0,
+                (metrics.height_px * 2) as f32 + pad * 2.0,
+            ),
+        );
+        let mut s = spec(rect, theme, &tokens);
+        s.padding = pad;
+        s.material = illness_core::Material::Acrylic;
+        let mut snapshot = Snapshot::empty(4, 2);
+        snapshot.cells[1].bg = illness_term::Color::Indexed(3);
+        let size = soft::surface_size(s.rect, s.ppp).expect("surface size");
+        let mut builder = VertexBuilder::new(
+            [size[0] as u32, size[1] as u32],
+            design::material_alpha(illness_core::Material::Acrylic),
+            std::array::from_fn(|_| Vec::new()),
+        );
+        build_backgrounds(&mut builder, &snapshot, &s, metrics);
+        let (_, layers) = builder.finish();
+        let quads = decode_layer_quads(&layers[LAYER_BG], size);
+        let expected_area = (size[0] * size[1]) as i64;
+        let total_area: i64 = quads
+            .iter()
+            .map(|q| i64::from(q.bounds[2] - q.bounds[0]) * i64::from(q.bounds[3] - q.bounds[1]))
+            .sum();
+        assert_eq!(total_area, expected_area, "background must cover surface once");
+        for i in 0..quads.len() {
+            for j in (i + 1)..quads.len() {
+                let a = quads[i].bounds;
+                let b = quads[j].bounds;
+                let overlap = a[0] < b[2] && a[2] > b[0] && a[1] < b[3] && a[3] > b[1];
+                assert!(!overlap, "background quads {a:?} and {b:?} overlap");
+            }
+        }
+    }
+
+    #[test]
     fn text_produces_one_quad_per_glyph_with_pixel_uvs() {
         let ctx = egui::Context::default();
         let mut atlas = GlyphAtlas::new(&ctx, CASCADIA_MONO, 14.0, 1.0);
@@ -2371,9 +2572,9 @@ mod tests {
         snapshot.cells[1].ch = 'A';
 
         let (vertices, mask, color) = test_vertices(&mut atlas, &snapshot, &spec);
-        assert_eq!(mask, 12, "two glyphs should produce two quads");
+        assert_eq!(mask, 2, "two glyphs should produce two instances");
         assert_eq!(color, 0);
-        assert_eq!(vertices.len(), 12 * VERTEX_SIZE);
+        assert_eq!(vertices.len(), 2 * INSTANCE_SIZE);
 
         let positions = quad_positions(&vertices);
         for position in &positions {
@@ -2384,24 +2585,13 @@ mod tests {
         // The second glyph starts exactly one cell to the right of the first.
         let cell_px = 2.0 * metrics.width_px as f32 / surface_width(&spec);
         let first = positions[0];
-        let second = positions[6];
+        let second = positions[1];
         assert!((second[0] - first[0] - cell_px).abs() < 0.01);
 
-        let uvs: Vec<[f32; 2]> = vertices
-            .as_chunks::<VERTEX_SIZE>()
-            .0
-            .iter()
-            .map(|vertex| {
-                [
-                    f32::from_le_bytes(vertex[8..12].try_into().expect("u")),
-                    f32::from_le_bytes(vertex[12..16].try_into().expect("v")),
-                ]
-            })
-            .collect();
-        let u0 = uvs[0][0];
-        let u1 = uvs[1][0];
+        let first_inst = &vertices[..INSTANCE_SIZE];
+        let u0 = read_u16(first_inst, 16);
+        let u1 = read_u16(first_inst, 20);
         assert!(u1 > u0, "glyph UVs must advance left to right");
-        assert!((u1 - u0) * ATLAS_SIZE as f32 >= 1.0);
     }
 
     fn surface_width(spec: &SurfaceSpec<'_>) -> f32 {
@@ -2500,10 +2690,18 @@ mod tests {
         }
         let left = [0, 0, 2 * width, height];
         let right = [2 * width, 0, 4 * width, height];
-        assert!((quad(&first, left).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 1e-6);
-        assert!((quad(&first, right).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 1e-6);
-        assert!((quad(&second, left).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 1e-6);
-        assert!((quad(&second, right).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 1e-6);
+        assert!(
+            (quad(&first, left).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 0.01
+        );
+        assert!(
+            (quad(&first, right).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 0.01
+        );
+        assert!(
+            (quad(&second, left).color[3] - f32::from(SEARCH_ALPHA) / 255.0).abs() < 0.01
+        );
+        assert!(
+            (quad(&second, right).color[3] - f32::from(ACTIVE_ALPHA) / 255.0).abs() < 0.01
+        );
     }
 
     #[test]
@@ -2586,7 +2784,7 @@ mod tests {
                 .iter()
                 .find(|quad| quad.bounds == bounds)
                 .expect("matching soft quad");
-            assert!((quad.color[3] - f32::from(alpha) / 255.0).abs() < 1e-6);
+            assert!((quad.color[3] - f32::from(alpha) / 255.0).abs() < 0.01);
             for col in span.start_col..span.end_col {
                 let pixel = image.pixels[(height / 2) * image.size[0] + col * width + width / 2];
                 for channel in 0..3 {
@@ -2594,7 +2792,7 @@ mod tests {
                         + f32::from(base[channel]) * (1.0 - quad.color[3]);
                     let actual = [pixel.r(), pixel.g(), pixel.b()][channel];
                     assert!(
-                        (f32::from(actual) - expected).abs() <= 1.0,
+                        (f32::from(actual) - expected).abs() <= 2.0,
                         "soft and GPU span {span:?} disagree at column {col}, channel {channel}"
                     );
                 }
@@ -2642,25 +2840,25 @@ mod tests {
 
         let (vertices, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
         assert_eq!(
-            counts[LAYER_FILLS], 12,
+            counts[LAYER_FILLS], 2,
             "selection and search fills stay under the glyphs"
         );
         assert_eq!(
-            counts[LAYER_CARET_FILL], 18,
+            counts[LAYER_CARET_FILL], 3,
             "the rounded block caret fill is its own overlay layer"
         );
         assert_eq!(
-            counts[LAYER_MASK], 12,
+            counts[LAYER_MASK], 2,
             "both grid glyphs stay in the cursor-independent glyph group"
         );
         assert_eq!(
-            counts[LAYER_CARET_MASK], 6,
-            "the inverted caret glyph is its own overlay quad"
+            counts[LAYER_CARET_MASK], 1,
+            "the inverted caret glyph is its own overlay instance"
         );
         assert_eq!(counts[LAYER_CURSOR], 0);
         assert_eq!(
             vertices.len(),
-            counts.iter().sum::<u32>() as usize * VERTEX_SIZE
+            counts.iter().sum::<u32>() as usize * INSTANCE_SIZE
         );
     }
 
@@ -2688,8 +2886,8 @@ mod tests {
 
         let (vertices, mask, color) = test_vertices(&mut atlas, &snapshot, &spec);
         assert_eq!(mask, 0, "emoji must not enter the mask pipeline");
-        assert_eq!(color, 6, "emoji must be one quad in the color pipeline");
-        assert_eq!(vertices.len(), 6 * VERTEX_SIZE);
+        assert_eq!(color, 1, "emoji must be one instance in the color pipeline");
+        assert_eq!(vertices.len(), INSTANCE_SIZE);
     }
 
     #[test]
@@ -2717,29 +2915,17 @@ mod tests {
 
         let (vertices, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
         assert_eq!(
-            counts[LAYER_MASK], 6,
+            counts[LAYER_MASK], 1,
             "the cell glyph stays in the glyph group"
         );
         assert_eq!(
-            counts[LAYER_CARET_MASK], 6,
-            "the inverted caret glyph is one overlay quad"
+            counts[LAYER_CARET_MASK], 1,
+            "the inverted caret glyph is one overlay instance"
         );
         let bg = design::color(theme.bg);
-        let color = [
-            f32::from(bg.r()) / 255.0,
-            f32::from(bg.g()) / 255.0,
-            f32::from(bg.b()) / 255.0,
-            1.0,
-        ];
-        // Grid glyphs come first; the block cursor's inverted glyph is last.
-        let last = vertices.len() - 6 * VERTEX_SIZE;
-        let first_color = [
-            f32::from_le_bytes(vertices[last + 16..last + 20].try_into().expect("r")),
-            f32::from_le_bytes(vertices[last + 20..last + 24].try_into().expect("g")),
-            f32::from_le_bytes(vertices[last + 24..last + 28].try_into().expect("b")),
-            f32::from_le_bytes(vertices[last + 28..last + 32].try_into().expect("a")),
-        ];
-        assert_eq!(first_color, color);
+        let expected = [bg.r(), bg.g(), bg.b(), 255];
+        let last = vertices.len() - INSTANCE_SIZE;
+        assert_eq!(read_rgba(&vertices[last..]), expected);
     }
 
     /// The solid pipeline blends with `One`/`OneMinusSrcAlpha`, so an opaque
@@ -2750,19 +2936,16 @@ mod tests {
         let caret = Color32::from_rgba_unmultiplied(0xe5, 0x53, 0x4b, soft::CURSOR_COVERAGE);
         builder.push_rect(0, 0, 8, 8, caret, LAYER_FILLS, true);
         let (_, layers) = builder.finish();
-
-        let read = |offset: usize| {
-            let vertex = &layers[LAYER_FILLS][..VERTEX_SIZE];
-            f32::from_le_bytes(vertex[offset..offset + 4].try_into().expect("float"))
-        };
+        let inst = &layers[LAYER_FILLS][..INSTANCE_SIZE];
+        let color = read_color_f32(inst);
         let fill = f32::from(soft::CURSOR_COVERAGE) / 255.0;
-        assert!((read(28) - fill).abs() < 1e-6, "caret alpha changed");
+        assert!((color[3] - fill).abs() < 1e-6, "caret alpha changed");
         assert!(
-            (read(16) - 0xe5 as f32 / 255.0 * fill).abs() < 0.01,
+            (color[0] - 0xe5 as f32 / 255.0 * fill).abs() < 0.01,
             "caret red must be premultiplied by the fill alpha"
         );
         assert!(
-            (read(20) - 0x53 as f32 / 255.0 * fill).abs() < 0.01,
+            (color[1] - 0x53 as f32 / 255.0 * fill).abs() < 0.01,
             "caret green must be premultiplied by the fill alpha"
         );
     }
@@ -2782,30 +2965,11 @@ mod tests {
                 builder.push_caret_rect(0, 0, width_px, height, caret, LAYER_FILLS, true);
                 let (_, layers) = builder.finish();
 
-                let emitted: Vec<(i32, i32, i32, i32)> = layers[LAYER_FILLS]
-                    .as_chunks::<VERTEX_SIZE>()
-                    .0
-                    .chunks(6)
-                    .map(|quad| {
-                        let coordinate = |vertex: &[u8], offset: usize, axis: usize| {
-                            let value = f32::from_le_bytes(
-                                vertex[offset..offset + 4].try_into().expect("f"),
-                            );
-                            let fraction = if axis == 0 {
-                                (value + 1.0) / 2.0
-                            } else {
-                                (1.0 - value) / 2.0
-                            };
-                            (fraction * surface[axis] as f32).round() as i32
-                        };
-                        (
-                            coordinate(&quad[0], 0, 0),
-                            coordinate(&quad[0], 4, 1),
-                            coordinate(&quad[2], 0, 0),
-                            coordinate(&quad[2], 4, 1),
-                        )
-                    })
-                    .collect();
+                let emitted: Vec<(i32, i32, i32, i32)> =
+                    decode_layer_quads(&layers[LAYER_FILLS], [64, 64])
+                        .into_iter()
+                        .map(|q| (q.bounds[0], q.bounds[1], q.bounds[2], q.bounds[3]))
+                        .collect();
 
                 let expected: Vec<(i32, i32, i32, i32)> = soft::caret_bands(0, 0, width_px, height)
                     .into_iter()
@@ -2838,8 +3002,11 @@ mod tests {
                 .expect("every layer is in the stack order")
         };
         assert_eq!(STACK_ORDER.len(), LAYER_COUNT);
+        assert!(position(LAYER_BG) < position(LAYER_FILLS));
         assert!(position(LAYER_FILLS) < position(LAYER_MASK));
         assert!(position(LAYER_FILLS) < position(LAYER_COLOR));
+        assert!(position(LAYER_COLOR) < position(LAYER_DECORATIONS));
+        assert!(position(LAYER_DECORATIONS) < position(LAYER_CARET_FILL));
         assert!(position(LAYER_MASK) < position(LAYER_CARET_FILL));
         assert!(position(LAYER_COLOR) < position(LAYER_CARET_FILL));
         assert!(position(LAYER_CARET_FILL) < position(LAYER_CARET_MASK));
@@ -2870,22 +3037,22 @@ mod tests {
         }];
 
         let (_, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
-        assert_eq!(counts[LAYER_MASK], 12, "the caret cell keeps its glyph");
+        assert_eq!(counts[LAYER_MASK], 2, "the caret cell keeps its glyph");
         assert_eq!(
-            counts[LAYER_FILLS], 6,
+            counts[LAYER_FILLS], 1,
             "the selection must stay under the glyphs"
         );
         assert_eq!(
-            counts[LAYER_CARET_FILL], 18,
+            counts[LAYER_CARET_FILL], 3,
             "the block caret fill is emitted above the glyphs"
         );
-        assert_eq!(counts[LAYER_CARET_MASK], 6);
+        assert_eq!(counts[LAYER_CARET_MASK], 1);
 
         // A wide character widens the fill but never moves it out of its layer.
         snapshot.cells[0].flags = snapshot.cells[0].flags | CellFlags::WIDE_CHAR;
         let (_, wide) = test_layers(&mut atlas, &snapshot, &spec, true);
-        assert_eq!(wide[LAYER_CARET_FILL], 18);
-        assert_eq!(wide[LAYER_CARET_MASK], 6);
+        assert_eq!(wide[LAYER_CARET_FILL], 3);
+        assert_eq!(wide[LAYER_CARET_MASK], 1);
     }
 
     /// A colour glyph must stay above the block caret. The caret fill therefore
@@ -2907,7 +3074,7 @@ mod tests {
 
         let (_, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
         assert_eq!(
-            counts[LAYER_COLOR], 6,
+            counts[LAYER_COLOR], 1,
             "the emoji stays in the colour layer"
         );
         assert_eq!(
@@ -2915,7 +3082,7 @@ mod tests {
             "the caret fill must not cover a colour glyph"
         );
         assert_eq!(
-            counts[LAYER_FILLS], 18,
+            counts[LAYER_FILLS], 3,
             "the caret fill moves under the glyph group"
         );
         assert_eq!(
@@ -2936,13 +3103,13 @@ mod tests {
         for kind in [CursorKind::Beam, CursorKind::Underline] {
             snapshot.cursor.kind = kind;
             let (_, counts) = test_layers(&mut atlas, &snapshot, &spec, true);
-            assert_eq!(counts[LAYER_MASK], 12, "{kind:?} hid the glyphs");
+            assert_eq!(counts[LAYER_MASK], 2, "{kind:?} hid the glyphs");
             assert_eq!(counts[LAYER_CARET_FILL], 0, "{kind:?} drew a block fill");
             assert_eq!(
                 counts[LAYER_CARET_MASK], 0,
                 "{kind:?} drew an inverted glyph"
             );
-            assert_eq!(counts[LAYER_CURSOR], 6, "{kind:?} cursor quad missing");
+            assert_eq!(counts[LAYER_CURSOR], 1, "{kind:?} cursor quad missing");
         }
     }
 

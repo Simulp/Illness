@@ -1824,35 +1824,38 @@ impl TerminalView {
             .and_then(|gpu| gpu.build_frame(atlas, &snapshot, &spec));
         // Decide from the capability, not this frame's vertex count: a blank
         // grid yields an empty GPU frame while the compositor still owns
-        // fills, and flipping ownership per blink would re-composite twice.
+        // backgrounds, decorations, text and fills.
         spec.text = gpu_frame.is_none();
         spec.fills = gpu_frame.is_none();
-        let soft_painted = self.paint_soft(ui, &painter, atlas, &snapshot, &spec);
-        if !soft_painted {
-            painter.rect_filled(rect, 0.0, design::color(theme.bg));
-            paint_backgrounds(&painter, &snapshot, theme, origin, &metrics, cols, rows);
-            paint_selection(&painter, &selection, origin, &metrics, tokens);
-            paint_search(
-                &painter,
-                search.as_ref(),
-                origin,
-                &metrics,
-                tokens,
-                cols,
-                rows,
-            );
-            paint_cells(
-                &painter, atlas, &snapshot, theme, origin, &metrics, cols, rows, ppp, caret_cell,
-            );
-            if show_cursor {
-                paint_cursor(
-                    &painter, atlas, &snapshot, theme, origin, &metrics, cols, rows, ppp,
-                );
+        if let Some(frame) = gpu_frame {
+            if !frame.is_empty() {
+                painter.add(frame.into_shape(content_rect));
             }
-        } else if let Some(frame) = gpu_frame
-            && !frame.is_empty()
-        {
-            painter.add(frame.into_shape(content_rect));
+        } else {
+            let soft_painted = self.paint_soft(ui, &painter, atlas, &snapshot, &spec);
+            if !soft_painted {
+                painter.rect_filled(rect, 0.0, design::color(theme.bg));
+                paint_backgrounds(&painter, &snapshot, theme, origin, &metrics, cols, rows);
+                paint_selection(&painter, &selection, origin, &metrics, tokens);
+                paint_search(
+                    &painter,
+                    search.as_ref(),
+                    origin,
+                    &metrics,
+                    tokens,
+                    cols,
+                    rows,
+                );
+                paint_cells(
+                    &painter, atlas, &snapshot, theme, origin, &metrics, cols, rows, ppp,
+                    caret_cell,
+                );
+                if show_cursor {
+                    paint_cursor(
+                        &painter, atlas, &snapshot, theme, origin, &metrics, cols, rows, ppp,
+                    );
+                }
+            }
         }
         paint_ime_preview(
             &painter,

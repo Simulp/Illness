@@ -56,6 +56,9 @@ const FALLBACK_FAMILIES: [&str; 7] = [
 ];
 /// Maximum number of fallback faces kept in memory.
 const MAX_FALLBACK_FACES: usize = 4;
+/// Maximum number of entries cached in `soft_cache` before clearing.
+/// Prevents unbounded memory growth from hostile unique-codepoint output.
+const MAX_SOFT_CACHE_ENTRIES: usize = 4096;
 /// Normal line height, matching the font's natural metrics.
 const DEFAULT_LINE_HEIGHT: f32 = 1.2;
 /// Cascadia's variable default (400) reads slightly light after the fixed-pixel
@@ -644,6 +647,9 @@ impl GlyphAtlas {
             .map(soft_from_image)
             .unwrap_or_else(SoftGlyph::empty);
         let glyph = Arc::new(glyph);
+        if self.soft_cache.len() >= MAX_SOFT_CACHE_ENTRIES {
+            self.soft_cache.clear();
+        }
         self.soft_cache.insert(key, Arc::clone(&glyph));
         Some(glyph)
     }

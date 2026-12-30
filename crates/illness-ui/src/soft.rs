@@ -411,7 +411,8 @@ pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) ->
         for ch in snapshot.zero_width(cell) {
             ch.hash(&mut glyph);
         }
-        let (fg, _) = cell_colors(cell, spec.theme);
+        let (fg, bg) = cell_colors(cell, spec.theme);
+        hash_color32(&mut glyph, bg);
         let fg = if cell.flags.contains(CellFlags::DIM) {
             dim(fg)
         } else {
@@ -420,6 +421,11 @@ pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) ->
         hash_color32(&mut glyph, fg);
         let flags = CellFlags::from_bits_truncate(cell.flags.bits() & glyph_flags.bits());
         flags.bits().hash(&mut glyph);
+        let decorated = flags.intersects(CellFlags::ALL_UNDERLINES | CellFlags::STRIKEOUT)
+            && !flags.contains(CellFlags::HIDDEN);
+        if decorated {
+            cell.flags.contains(CellFlags::WIDE_CHAR).hash(&mut glyph);
+        }
 
         let overlay_bits = CellFlags::from_bits_truncate(cell.flags.bits() & overlay_flags.bits());
         overlay_bits.bits().hash(&mut overlay);
