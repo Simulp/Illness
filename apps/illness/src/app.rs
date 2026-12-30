@@ -14,7 +14,6 @@ use illness_core::config::BackgroundMode;
 use illness_core::{Config, Material, Profile, Rgb, Theme, detect_profiles};
 use illness_term::{
     GridSize, MouseButton, SearchHit, SearchSpec, Session, SessionEvent, SpawnSpec, encode_paste,
-    find_visible_matches,
 };
 use illness_ui::chrome::{self, Action, ChromeState, TabInfo};
 use illness_ui::overlays::{self, OverlayKind, OverlayState, SearchRequest};
@@ -571,6 +570,22 @@ impl LastSearch {
     }
 }
 
+struct LiveSearchCache {
+    tab_id: u64,
+    session_id: u64,
+    generation: u64,
+    query: String,
+    case_sensitive: bool,
+    regex: bool,
+    compiled: Result<SearchSpec, String>,
+}
+
+impl LiveSearchCache {
+    fn same_query(&self, query: &str, case_sensitive: bool, regex: bool) -> bool {
+        self.query == query && self.case_sensitive == case_sensitive && self.regex == regex
+    }
+}
+
 /// The winit/egui application shell and all cross-module state.
 pub struct IllnessApp {
     ctx: egui::Context,
@@ -658,6 +673,7 @@ pub struct IllnessApp {
     /// toasts, so a hover does not reset the toast deadline every frame.
     hovered_files_seen: usize,
     last_search: Option<LastSearch>,
+    live_search_cache: Option<LiveSearchCache>,
     bell_flash_until: f64,
     pending_material: bool,
     save_debounce: SaveDebounce,
@@ -856,6 +872,7 @@ impl IllnessApp {
             window_focused: false,
             hovered_files_seen: 0,
             last_search: None,
+            live_search_cache: None,
             bell_flash_until: 0.0,
             pending_material: false,
             save_debounce: SaveDebounce::default(),
@@ -3057,21 +3074,9 @@ impl IllnessApp {
             return;
         };
         let snapshot = session.snapshot();
-        let count = count_visible_matches(&snapshot, &search);
         let repeated = self.last_search.as_ref().is_some_and(|last| {
             !last.invalid && last.matches(&query, request.case_sensitive, request.regex)
         });
-        let current = if count == 0 {
-            0
-        } else {
-            match self.overlays.search_index {
-                Some((current, total)) if repeated && total == count && current >= 1 => {
-                    cycle_search(current, count, request.forward)
-                }
-                _ => 1,
-            }
-        };
-
         let after = if repeated {
             self.last_search.as_ref().and_then(|last| {
                 search_origin(last.active.map(|hit| (hit.start, hit.end)), request.forward)
@@ -3079,8 +3084,8 @@ impl IllnessApp {
         } else {
             None
         };
-        let found = session.search(&search, request.forward, after);
-        if found.is_none() {
+        let summary = session.search_summary(&search, request.forward, after);
+        if summary.hit.is_none() {
             self.overlays
                 .set_toast(format!("No matches for \"{query}\""));
         }
@@ -3089,36 +3094,39 @@ impl IllnessApp {
             query.clone(),
             request.case_sensitive,
             request.regex,
-            found,
+            summary.hit,
         ));
-        self.overlays.search_index = Some((current, count));
+        self.overlays.search_index = Some((summary.index, summary.total));
         self.last_search = Some(LastSearch {
             query: query.clone(),
             case_sensitive: request.case_sensitive,
             regex: request.regex,
-            active: found,
+            active: summary.hit,
             invalid: false,
         });
+        self.live_search_cache = Some(LiveSearchCache {
+            tab_id: tab.id,
+            session_id: session.id(),
+            generation: session.content_generation(),
+            query,
+            case_sensitive: request.case_sensitive,
+            regex: request.regex,
+            compiled: Ok(search),
+        });
 
-        if let Some(hit) = found
-            && let Some(after) = tab.view.reveal_search_hit(session, &snapshot, hit)
-        {
-            let total = count_visible_matches(&after, &search);
-            let current = if total == 0 {
-                0
-            } else {
-                current.min(total).max(1)
-            };
-            self.overlays.search_index = Some((current, total));
+        if let Some(hit) = summary.hit {
+            let _ = tab.view.reveal_search_hit(session, &snapshot, hit);
         }
     }
 
     /// Mirrors the search bar's live query into the active terminal view so
-    /// highlights and the match count update while typing.
+    /// highlights and the match count update while typing without recompiling
+    /// regexes or locking `Term` on unchanged frames.
     fn sync_live_search(&mut self) {
         if self.overlays.kind != OverlayKind::Search {
             self.overlays.search_index = None;
             self.last_search = None;
+            self.live_search_cache = None;
             if let Some(TabEntry::Terminal(tab)) = self.tabs.get_mut(self.active)
                 && tab.view.search.is_some()
             {
@@ -3133,6 +3141,7 @@ impl IllnessApp {
         if query.is_empty() {
             self.overlays.search_index = None;
             self.last_search = None;
+            self.live_search_cache = None;
             if let Some(TabEntry::Terminal(tab)) = self.tabs.get_mut(self.active) {
                 tab.view.search = None;
             }
@@ -3149,13 +3158,6 @@ impl IllnessApp {
             self.last_search = None;
         }
 
-        let search = match SearchSpec::new(&query, case_sensitive, regex) {
-            Ok(search) => search,
-            Err(error) => {
-                self.reject_search(query, case_sensitive, regex, error);
-                return;
-            }
-        };
         let Some(TabEntry::Terminal(tab)) = self.tabs.get_mut(self.active) else {
             self.overlays.search_index = Some((0, 0));
             return;
@@ -3164,7 +3166,55 @@ impl IllnessApp {
             self.overlays.search_index = Some((0, 0));
             return;
         };
-        let count = count_visible_matches(&session.snapshot(), &search);
+        let tab_id = tab.id;
+        let session_id = session.id();
+        let generation = session.content_generation();
+
+        let cache_hit = self.live_search_cache.as_ref().is_some_and(|cache| {
+            cache.tab_id == tab_id
+                && cache.session_id == session_id
+                && cache.generation == generation
+                && cache.same_query(&query, case_sensitive, regex)
+        });
+        if cache_hit {
+            return;
+        }
+
+        let compiled = match self
+            .live_search_cache
+            .as_ref()
+            .filter(|cache| cache.same_query(&query, case_sensitive, regex))
+        {
+            Some(cache) => cache.compiled.clone(),
+            None => SearchSpec::new(&query, case_sensitive, regex),
+        };
+        let search = match &compiled {
+            Ok(search) => search,
+            Err(error) => {
+                let error = error.clone();
+                self.live_search_cache = Some(LiveSearchCache {
+                    tab_id,
+                    session_id,
+                    generation,
+                    query: query.clone(),
+                    case_sensitive,
+                    regex,
+                    compiled,
+                });
+                self.reject_search(query, case_sensitive, regex, error);
+                return;
+            }
+        };
+        let count = session.count_matches(search);
+        self.live_search_cache = Some(LiveSearchCache {
+            tab_id,
+            session_id,
+            generation,
+            query: query.clone(),
+            case_sensitive,
+            regex,
+            compiled,
+        });
         let same_search = self
             .last_search
             .as_ref()
@@ -6036,6 +6086,7 @@ fn display_title(raw: &str, profile: &str) -> String {
 }
 
 /// Advance the search match counter, wrapping in either direction.
+#[cfg(test)]
 fn cycle_search(current: usize, total: usize, forward: bool) -> usize {
     if total == 0 {
         return 0;
@@ -6086,8 +6137,9 @@ fn invalid_search_state(
     }
 }
 
+#[cfg(test)]
 fn count_visible_matches(snapshot: &illness_term::Snapshot, search: &SearchSpec) -> usize {
-    find_visible_matches(snapshot, search).len()
+    illness_term::find_visible_matches(snapshot, search).len()
 }
 
 fn zoom_size(size: f32, delta: f32) -> f32 {

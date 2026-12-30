@@ -277,7 +277,7 @@ pub fn fingerprint(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) -> u64 {
             Some(search) => {
                 true.hash(&mut hasher);
                 search.matches.hash(&mut hasher);
-                search.active_span.hash(&mut hasher);
+                search.active_spans.hash(&mut hasher);
             }
             None => false.hash(&mut hasher),
         }
@@ -385,7 +385,7 @@ pub(crate) fn group_fingerprints(snapshot: &Snapshot, spec: &SurfaceSpec<'_>) ->
         Some(search) => {
             true.hash(&mut overlay);
             search.matches.hash(&mut overlay);
-            search.active_span.hash(&mut overlay);
+            search.active_spans.hash(&mut overlay);
         }
         None => false.hash(&mut overlay),
     }
@@ -611,11 +611,11 @@ fn paint_search(
         .matches
         .iter()
         .copied()
-        .filter(|span| Some(*span) != search.active_span)
+        .filter(|span| !search.active_spans.contains(span))
     {
         paint_span(span, SEARCH_ALPHA);
     }
-    if let Some(active) = search.active_span {
+    for active in search.active_spans.iter().copied() {
         paint_span(active, ACTIVE_SEARCH_ALPHA);
     }
 }
@@ -1340,7 +1340,7 @@ mod tests {
             query: "AAAA".to_string(),
             case_sensitive: true,
             matches: std::sync::Arc::from(spans),
-            active_span: Some(spans[0]),
+            active_spans: std::sync::Arc::from([spans[0]]),
             ..SearchState::default()
         };
         spec.search = Some(&search);
@@ -1353,7 +1353,7 @@ mod tests {
         let first_key = fingerprint(&snapshot, &spec);
         let (first_glyph, first_overlay) = group_fingerprints(&snapshot, &spec);
         let second_search = SearchState {
-            active_span: Some(spans[1]),
+            active_spans: std::sync::Arc::from([spans[1]]),
             ..search.clone()
         };
         spec.search = Some(&second_search);

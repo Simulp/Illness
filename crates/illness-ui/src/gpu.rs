@@ -774,11 +774,11 @@ fn build_fills(
             .matches
             .iter()
             .copied()
-            .filter(|span| Some(*span) != search.active_span)
+            .filter(|span| !search.active_spans.contains(span))
         {
             push_span(span, soft::SEARCH_ALPHA);
         }
-        if let Some(active) = search.active_span {
+        for active in search.active_spans.iter().copied() {
             push_span(active, soft::ACTIVE_SEARCH_ALPHA);
         }
     }
@@ -2656,7 +2656,7 @@ mod tests {
             query: "AAAA".to_string(),
             case_sensitive: true,
             matches: Arc::from(spans),
-            active_span: Some(spans[0]),
+            active_spans: Arc::from([spans[0]]),
             ..crate::terminal::SearchState::default()
         };
         let mut snapshot = Snapshot::empty(4, 2);
@@ -2666,7 +2666,7 @@ mod tests {
         spec.search = Some(&search);
         let first = fill_quads(&mut atlas, &snapshot, &spec);
         let second_search = crate::terminal::SearchState {
-            active_span: Some(spans[1]),
+            active_spans: Arc::from([spans[1]]),
             ..search.clone()
         };
         spec.search = Some(&second_search);
@@ -2753,7 +2753,7 @@ mod tests {
                     end_col: 6,
                 },
             ]),
-            active_span: Some(narrow),
+            active_spans: Arc::from([narrow]),
             ..crate::terminal::SearchState::default()
         };
         spec.search = Some(&search);

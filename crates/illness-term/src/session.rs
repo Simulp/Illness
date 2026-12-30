@@ -27,7 +27,9 @@ use illness_core::CursorKind;
 use crate::query_replies::{
     QueryAnsweringPty, QueryShared, color_scheme_notification, pack_cell_px, unpack_cell_px,
 };
-use crate::search::{SearchAnchor, SearchHit, SearchSpec, find_term_matches};
+use crate::search::{
+    SearchAnchor, SearchHit, SearchSpec, SearchSummary, count_term_matches, find_term_matches,
+};
 use crate::snapshot::{
     Cursor, GridSize, SelectionSpan, SelectionType, Side, Snapshot, SnapshotCell,
 };
@@ -742,33 +744,65 @@ impl Session {
         forward: bool,
         after: Option<SearchAnchor>,
     ) -> Option<SearchHit> {
+        self.search_summary(search, forward, after).hit
+    }
+
+    /// Find the next match plus its 1-based position and total full-grid count.
+    pub fn search_summary(
+        &self,
+        search: &SearchSpec,
+        forward: bool,
+        after: Option<SearchAnchor>,
+    ) -> SearchSummary {
         let term = self.term.lock();
         let reflow = self.search_reflow.load(Ordering::Relaxed);
         let matches = find_term_matches(&term, search, reflow);
+        let total = matches.len();
+        if total == 0 {
+            return SearchSummary::default();
+        }
         let after = after.filter(|anchor| anchor.reflow == reflow);
-        if forward {
-            let next = matches.iter().copied().find(|hit| {
+        let found = if forward {
+            let next = matches.iter().position(|hit| {
                 after.is_none_or(|anchor| {
                     (hit.start.line, hit.start.column) >= (anchor.line, anchor.column)
                 })
             });
             if after.is_some() {
-                next.or_else(|| matches.first().copied())
+                next.or(Some(0))
             } else {
                 next
             }
         } else {
-            let previous = matches.iter().rev().copied().find(|hit| {
+            let previous = matches.iter().rposition(|hit| {
                 after.is_none_or(|anchor| {
                     (hit.end.line, hit.end.column) <= (anchor.line, anchor.column)
                 })
             });
             if after.is_some() {
-                previous.or_else(|| matches.last().copied())
+                previous.or(Some(total - 1))
             } else {
                 previous
             }
+        };
+        match found {
+            Some(pos) => SearchSummary {
+                hit: Some(matches[pos]),
+                index: pos + 1,
+                total,
+            },
+            None => SearchSummary {
+                hit: None,
+                index: 0,
+                total,
+            },
         }
+    }
+
+    /// Count total matches across the entire scrollback and viewport.
+    pub fn count_matches(&self, search: &SearchSpec) -> usize {
+        let term = self.term.lock();
+        count_term_matches(&term, search)
     }
 
     pub fn events(&self) -> &Receiver<SessionEvent> {
@@ -2527,5 +2561,22 @@ mod tests {
         proxy.send_event(Event::ChildExit(std::process::ExitStatus::default()));
         assert!(session.is_exited());
         assert_eq!(session.exit_status(), Some(Some(0)));
+    }
+
+    #[test]
+    fn search_summary_reports_full_scrollback_index_and_total() {
+        let session = session(20, 3);
+        session.feed_for_test(b"hit one\r\nhit two\r\nhit three\r\nend\r\nlast hit");
+        let spec = SearchSpec::new("hit", true, false).unwrap();
+        assert_eq!(session.count_matches(&spec), 4);
+        let first = session.search_summary(&spec, true, None);
+        assert_eq!(first.index, 1);
+        assert_eq!(first.total, 4);
+        let second = session.search_summary(&spec, true, first.hit.map(|h| h.end));
+        assert_eq!(second.index, 2);
+        assert_eq!(second.total, 4);
+        let wrapped = session.search_summary(&spec, false, first.hit.map(|h| h.start));
+        assert_eq!(wrapped.index, 4);
+        assert_eq!(wrapped.total, 4);
     }
 }

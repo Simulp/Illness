@@ -219,6 +219,16 @@ pub fn find_visible_matches(snapshot: &Snapshot, search: &SearchSpec) -> Vec<Cel
     spans
 }
 
+/// Result of a full-grid search navigation, including 1-based position and total count.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SearchSummary {
+    pub hit: Option<SearchHit>,
+    /// 1-based match index when `hit` is `Some`, or `0` when there are no matches.
+    pub index: usize,
+    /// Total non-overlapping matches across the entire scrollback and viewport.
+    pub total: usize,
+}
+
 /// Find full-grid matches in document order, joining only Alacritty-wrapped rows.
 pub(crate) fn find_term_matches<T>(
     term: &Term<T>,
@@ -265,6 +275,48 @@ pub(crate) fn find_term_matches<T>(
     }
     document.for_each_hit(search, |hit| matches.push(hit));
     matches
+}
+
+/// Count full-grid matches without allocating a `Vec<SearchHit>`.
+pub(crate) fn count_term_matches<T>(term: &Term<T>, search: &SearchSpec) -> usize {
+    let cols = term.columns();
+    if cols == 0 {
+        return 0;
+    }
+
+    let grid = term.grid();
+    let mut count = 0usize;
+    let mut document = Document::default();
+    for line in term.topmost_line().0..=term.bottommost_line().0 {
+        for col in 0..cols {
+            let point = Point::new(Line(line), Column(col));
+            let cell = &grid[point];
+            if cell
+                .flags
+                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            {
+                continue;
+            }
+            let width = if cell.flags.contains(Flags::WIDE_CHAR) {
+                2
+            } else {
+                1
+            };
+            document.push(
+                cell.c,
+                cell.zerowidth().unwrap_or(&[]),
+                SearchAnchor::new(0, col, 0),
+                SearchAnchor::new(0, (col + width).min(cols), 0),
+            );
+        }
+        let last = Point::new(Line(line), Column(cols - 1));
+        if !grid[last].flags.contains(Flags::WRAPLINE) {
+            document.for_each_hit(search, |_| count += 1);
+            document.clear();
+        }
+    }
+    document.for_each_hit(search, |_| count += 1);
+    count
 }
 
 #[cfg(test)]

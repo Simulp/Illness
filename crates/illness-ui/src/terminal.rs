@@ -1473,9 +1473,9 @@ pub struct SearchState {
     pub active: Option<SearchHit>,
     /// The same canonical visible matches used by paint and the result count.
     pub matches: std::sync::Arc<[CellSpan]>,
-    /// Viewport-local projection of `active`, withheld while its origin is
-    /// off-screen. Kept separate so navigation retains its absolute anchor.
-    pub active_span: Option<CellSpan>,
+    /// Viewport-local projection of `active`, covering every visible row of a
+    /// wrapped match. Withheld while off-screen so navigation keeps its anchor.
+    pub active_spans: std::sync::Arc<[CellSpan]>,
     /// Invalid regex, if compilation failed. Invalid patterns never fall back
     /// to literal highlighting or retain a previous valid pattern's matches.
     pub error: Option<String>,
@@ -3350,14 +3350,18 @@ impl TerminalView {
             }
             search.matches = self.grid_cache.matches.clone();
             search.error.clone_from(&self.grid_cache.error);
-            search.active_span = search.active.as_ref().and_then(|hit| {
-                visible_active_span(
-                    (hit.start.line, hit.start.column),
-                    (hit.end.line, hit.end.column),
-                    snapshot,
-                    &search.matches,
-                )
-            });
+            search.active_spans = search
+                .active
+                .as_ref()
+                .map(|hit| {
+                    Arc::from(visible_active_spans(
+                        (hit.start.line, hit.start.column),
+                        (hit.end.line, hit.end.column),
+                        snapshot,
+                        &search.matches,
+                    ))
+                })
+                .unwrap_or_else(|| Arc::from(Vec::new()));
         }
         GridProjection {
             document: if accesskit_active {
@@ -3460,36 +3464,61 @@ impl TerminalView {
     }
 }
 
-/// Project an absolute search hit without performing another text search.
-/// The candidate must already be present in this frame's canonical visible
-/// matches, which also rejects stale hits after terminal content changes.
+/// Project every visible row of an absolute search hit without performing
+/// another text search. Every candidate row must already be present in this
+/// frame's canonical visible matches.
+fn visible_active_spans(
+    start: (i32, usize),
+    end: (i32, usize),
+    snapshot: &Snapshot,
+    visible_matches: &[CellSpan],
+) -> Vec<CellSpan> {
+    if snapshot.rows == 0 || snapshot.cols == 0 || end < start {
+        return Vec::new();
+    }
+    let history = i32::try_from(snapshot.history_size).unwrap_or(i32::MAX);
+    let current = i32::try_from(snapshot.display_offset).unwrap_or(i32::MAX);
+    let Some(base) = history.checked_sub(current) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in start.0..=end.0 {
+        let Some(row_i32) = line.checked_sub(base) else {
+            continue;
+        };
+        let Ok(row) = usize::try_from(row_i32) else {
+            continue;
+        };
+        if row >= snapshot.rows {
+            break;
+        }
+        let start_col = if line == start.0 { start.1 } else { 0 };
+        let end_col = if line == end.0 { end.1 } else { snapshot.cols };
+        if start_col >= end_col {
+            continue;
+        }
+        let candidate = CellSpan {
+            row,
+            start_col,
+            end_col: end_col.min(snapshot.cols),
+        };
+        if visible_matches.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 fn visible_active_span(
     start: (i32, usize),
     end: (i32, usize),
     snapshot: &Snapshot,
     visible_matches: &[CellSpan],
 ) -> Option<CellSpan> {
-    if snapshot.rows == 0 || snapshot.cols == 0 {
-        return None;
-    }
-    let history = i32::try_from(snapshot.history_size).unwrap_or(i32::MAX);
-    let current = i32::try_from(snapshot.display_offset).unwrap_or(i32::MAX);
-    let row = start.0.checked_sub(history.checked_sub(current)?)?;
-    let row = usize::try_from(row).ok()?;
-    if row >= snapshot.rows {
-        return None;
-    }
-    let end_col = if start.0 == end.0 {
-        end.1
-    } else {
-        snapshot.cols
-    };
-    let candidate = CellSpan {
-        row,
-        start_col: start.1,
-        end_col: end_col.min(snapshot.cols),
-    };
-    visible_matches.contains(&candidate).then_some(candidate)
+    visible_active_spans(start, end, snapshot, visible_matches)
+        .into_iter()
+        .next()
 }
 
 fn search_reveal_target(line: i32, history: i32, current: i32, rows: usize) -> Option<i32> {
@@ -3706,11 +3735,11 @@ fn paint_search(
         .matches
         .iter()
         .copied()
-        .filter(|span| Some(*span) != search.active_span)
+        .filter(|span| !search.active_spans.contains(span))
     {
         paint_span(span, soft::SEARCH_ALPHA);
     }
-    if let Some(active) = search.active_span {
+    for active in search.active_spans.iter().copied() {
         paint_span(active, soft::ACTIVE_SEARCH_ALPHA);
     }
 }
@@ -5260,15 +5289,26 @@ mod tests {
     }
 
     #[test]
-    fn active_search_span_covers_the_first_wrapped_row_without_crossing_rows() {
+    fn active_search_spans_cover_all_wrapped_visible_rows() {
         let mut snapshot = Snapshot::empty(6, 24);
         snapshot.history_size = 100;
         snapshot.display_offset = 20;
-        let visible = [CellSpan {
-            row: 10,
-            start_col: 2,
-            end_col: 6,
-        }];
+        let visible = [
+            CellSpan {
+                row: 10,
+                start_col: 2,
+                end_col: 6,
+            },
+            CellSpan {
+                row: 11,
+                start_col: 0,
+                end_col: 1,
+            },
+        ];
+        assert_eq!(
+            visible_active_spans((90, 2), (91, 1), &snapshot, &visible),
+            visible.to_vec()
+        );
         assert_eq!(
             visible_active_span((90, 2), (91, 1), &snapshot, &visible),
             Some(visible[0])
