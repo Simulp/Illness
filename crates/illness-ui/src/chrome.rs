@@ -113,11 +113,29 @@ pub struct TabDrag {
     pub tab_count: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropdownShortcuts {
+    pub settings: String,
+    pub palette: String,
+    pub search: String,
+}
+
+impl Default for DropdownShortcuts {
+    fn default() -> Self {
+        Self {
+            settings: "Ctrl+,".to_string(),
+            palette: "Ctrl+Shift+P".to_string(),
+            search: "Ctrl+Shift+F".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ChromeState {
     pub tab_scroll: f32,
     pub drag: Option<TabDrag>,
     pub dropdown_open: bool,
+    pub dropdown_shortcuts: DropdownShortcuts,
     pub last_click: Option<(f64, u64)>,
     pub hover_close: Option<usize>,
     active_scroll_key: Option<(u64, usize, u32, u32)>,
@@ -810,25 +828,29 @@ pub fn show(
                             );
                         }
 
-                        if menu_item(ui, tokens, "Settings", Icon::Settings, Some("Ctrl+,"))
+                        let settings_hint = (!state.dropdown_shortcuts.settings.is_empty())
+                            .then_some(state.dropdown_shortcuts.settings.as_str());
+                        if menu_item(ui, tokens, "Settings", Icon::Settings, settings_hint)
                             .clicked()
                         {
                             chosen = Some(Action::OpenSettings);
                         }
+                        let palette_hint = (!state.dropdown_shortcuts.palette.is_empty())
+                            .then_some(state.dropdown_shortcuts.palette.as_str());
                         if menu_item(
                             ui,
                             tokens,
                             "Command Palette",
                             Icon::Palette,
-                            Some("Ctrl+Shift+P"),
+                            palette_hint,
                         )
                         .clicked()
                         {
                             chosen = Some(Action::OpenPalette);
                         }
-                        if menu_item(ui, tokens, "Find", Icon::Search, Some("Ctrl+Shift+F"))
-                            .clicked()
-                        {
+                        let search_hint = (!state.dropdown_shortcuts.search.is_empty())
+                            .then_some(state.dropdown_shortcuts.search.as_str());
+                        if menu_item(ui, tokens, "Find", Icon::Search, search_hint).clicked() {
                             chosen = Some(Action::OpenSearch);
                         }
                         chosen

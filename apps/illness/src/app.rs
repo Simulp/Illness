@@ -3858,6 +3858,26 @@ impl IllnessApp {
         // Runs before the overlay pass so the card paints this same frame and
         // `overlay_open` already sees it.
         self.handle_close_request(&ctx);
+        self.chrome.dropdown_shortcuts = chrome::DropdownShortcuts {
+            settings: self
+                .config
+                .keybindings
+                .get("settings")
+                .map(|c| format_display_chord(c))
+                .unwrap_or_default(),
+            palette: self
+                .config
+                .keybindings
+                .get("palette")
+                .map(|c| format_display_chord(c))
+                .unwrap_or_default(),
+            search: self
+                .config
+                .keybindings
+                .get("search")
+                .map(|c| format_display_chord(c))
+                .unwrap_or_default(),
+        };
         let mut actions = chrome::show(
             &ctx,
             &mut self.chrome,
@@ -5087,7 +5107,14 @@ const POWERSHELL_CWD_HOOK: &str = concat!(
     "$ExecutionContext.SessionState.Path.CurrentLocation.ProviderPath } catch {} }; ",
     "$global:__illness_invoke = $ExecutionContext.SessionState.InvokeCommand; ",
     "if ($global:__illness_invoke.PSObject.Properties['LocationChangedAction']) { ",
-    "$global:__illness_invoke.LocationChangedAction = $global:__illness_sync ",
+    "if (-not $global:__illness_loc_installed) { ",
+    "$global:__illness_prev_loc = $global:__illness_invoke.LocationChangedAction; ",
+    "$global:__illness_loc_installed = $true; ",
+    "$global:__illness_invoke.LocationChangedAction = { param($sender, $e) ",
+    "& $global:__illness_sync; ",
+    "if ($global:__illness_prev_loc -is [scriptblock]) { & $global:__illness_prev_loc $sender $e } ",
+    "elseif ($global:__illness_prev_loc) { $global:__illness_prev_loc.Invoke($sender, $e) } } ",
+    "} ",
     "} elseif ($function:prompt -and ($function:prompt.ToString() -like ",
     "'*PS $($executionContext.SessionState.Path.CurrentLocation)*$nestedPromptLevel*')) { ",
     "$global:__illness_prompt = $function:prompt; ",
@@ -7036,6 +7063,21 @@ fn shortcut_key_name(key: Key) -> Option<&'static str> {
     }
 }
 
+fn format_display_chord(chord: &str) -> String {
+    chord
+        .split('+')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
 /// Resolve a chord through Config's stable action ids. Modifier sets are exact.
 /// Legacy console aliases and Ctrl+Shift+Plus remain separate from custom maps.
 fn shortcut_for(
@@ -7050,7 +7092,7 @@ fn shortcut_for(
     if key == Key::Insert && ctrl && !modifiers.alt && !modifiers.shift {
         return Some(Shortcut::Copy);
     }
-    if key == Key::Plus && ctrl && !modifiers.alt && modifiers.shift {
+    if key == Key::Plus && ctrl && !modifiers.alt {
         return Some(Shortcut::ZoomIn);
     }
 
@@ -10705,6 +10747,21 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_plus_zooms_in_with_or_without_shift_and_formats_display_chords() {
+        let bindings = &Config::default().keybindings;
+        assert_eq!(
+            shortcut_for(Key::Plus, ctrl(), bindings),
+            Some(Shortcut::ZoomIn)
+        );
+        assert_eq!(
+            shortcut_for(Key::Plus, ctrl_shift(), bindings),
+            Some(Shortcut::ZoomIn)
+        );
+        assert_eq!(format_display_chord("ctrl+shift+p"), "Ctrl+Shift+P");
+        assert_eq!(format_display_chord("ctrl+,"), "Ctrl+,");
+    }
+
+    #[test]
     fn prompt_hook_targets_location_changes_and_default_prompts_only() {
         assert!(POWERSHELL_CWD_HOOK.contains("LocationChangedAction"));
         assert!(POWERSHELL_CWD_HOOK.contains("$nestedPromptLevel"));
@@ -10757,6 +10814,28 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn prompt_hook_chains_existing_location_changed_action() {
+        for shell in test_powershells() {
+            let script = format!(
+                "$inv = $ExecutionContext.SessionState.InvokeCommand; \
+                 if (-not $inv.PSObject.Properties['LocationChangedAction']) {{ 'SKIP'; exit 0 }}; \
+                 $global:seen = $false; \
+                 $inv.LocationChangedAction = {{ $global:seen = $true }}; \
+                 {POWERSHELL_CWD_HOOK}; \
+                 Set-Location $env:TEMP; \
+                 if ($global:seen -and ([Environment]::CurrentDirectory -ieq [IO.Path]::GetFullPath($env:TEMP))) {{ 'CHAINED' }} else {{ \"FAIL seen=$global:seen cwd=$([Environment]::CurrentDirectory)\" }}"
+            );
+            let output = run_powershell(&shell, &script);
+            assert!(
+                output.contains("CHAINED") || output.contains("SKIP"),
+                "hook must chain pre-existing LocationChangedAction in {}, got {output:?}",
+                shell.display()
+            );
+        }
     }
 
     #[cfg(target_os = "windows")]

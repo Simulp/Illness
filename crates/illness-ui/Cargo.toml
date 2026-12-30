@@ -15,7 +15,6 @@ egui-wgpu.workspace = true
 image.workspace = true
 swash.workspace = true
 fontdb.workspace = true
-open.workspace = true
 rfd.workspace = true
 
 [lints]

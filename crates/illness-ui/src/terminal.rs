@@ -2165,10 +2165,7 @@ impl TerminalView {
         {
             let hover_cell = Self::cell_at(pos, grid_rect, &metrics, (cols, rows));
             let hover_link = if ctrl {
-                hover_cell.and_then(|(row, col)| {
-                    let text = row_text(&snapshot, row, cols);
-                    link_at(session, &snapshot, &text, row, col)
-                })
+                hover_cell.and_then(|(row, col)| link_at(session, &snapshot, row, col))
             } else {
                 None
             };
@@ -2999,10 +2996,7 @@ impl TerminalView {
             self.begin_press(None, mods.shift);
             let ctrl = mods.ctrl || mods.command;
             let link = if ctrl {
-                cell.and_then(|(row, col)| {
-                    let text = row_text(snapshot, row, grid.0);
-                    link_at(session, snapshot, &text, row, col)
-                })
+                cell.and_then(|(row, col)| link_at(session, snapshot, row, col))
             } else {
                 None
             };
@@ -4238,13 +4232,35 @@ fn paint_link_tooltip(
     painter.galley(rect.min + pad, galley, tokens.text);
 }
 
-fn link_at(
-    session: &Session,
-    snapshot: &Snapshot,
-    row_text: &str,
-    row: usize,
-    col: usize,
-) -> Option<String> {
+fn logical_line_for_row(snapshot: &Snapshot, row: usize, cols: usize) -> (String, usize) {
+    if cols == 0 || snapshot.rows == 0 || row >= snapshot.rows {
+        return (String::new(), 0);
+    }
+    let last_col = cols - 1;
+    let mut start = row;
+    while start > 0
+        && snapshot
+            .cell(last_col, start - 1)
+            .is_some_and(|cell| cell.flags.contains(CellFlags::WRAPLINE))
+    {
+        start -= 1;
+    }
+    let mut end = row;
+    while end + 1 < snapshot.rows
+        && snapshot
+            .cell(last_col, end)
+            .is_some_and(|cell| cell.flags.contains(CellFlags::WRAPLINE))
+    {
+        end += 1;
+    }
+    let mut text = String::with_capacity((end - start + 1) * cols);
+    for r in start..=end {
+        text.push_str(&row_text(snapshot, r, cols));
+    }
+    (text, (row - start) * cols)
+}
+
+fn link_at(session: &Session, snapshot: &Snapshot, row: usize, col: usize) -> Option<String> {
     let cell_col = if col > 0
         && snapshot
             .cell(col, row)
@@ -4260,7 +4276,8 @@ fn link_at(
     {
         return Some(url);
     }
-    url_at(row_text, col)
+    let (logical, row_offset) = logical_line_for_row(snapshot, row, snapshot.cols);
+    url_at(&logical, row_offset + col)
 }
 
 fn url_at(text: &str, col: usize) -> Option<String> {
@@ -4288,8 +4305,24 @@ fn url_ranges(chars: &[char]) -> Vec<(usize, usize)> {
         };
         let host_start = i + prefix_len;
         let mut end = host_start;
-        while end < chars.len() && !is_url_terminator(chars[end]) {
-            end += 1;
+        let mut paren_depth = 0usize;
+        while end < chars.len() {
+            let ch = chars[end];
+            if ch == '(' {
+                paren_depth += 1;
+                end += 1;
+            } else if ch == ')' {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    end += 1;
+                } else {
+                    break;
+                }
+            } else if is_url_terminator(ch) {
+                break;
+            } else {
+                end += 1;
+            }
         }
         while end > host_start && matches!(chars[end - 1], '.' | ',' | ';' | ':' | '!' | '?') {
             end -= 1;
@@ -4312,11 +4345,7 @@ fn starts_with_chars(chars: &[char], start: usize, needle: &str) -> bool {
 }
 
 fn is_url_terminator(ch: char) -> bool {
-    ch.is_whitespace()
-        || matches!(
-            ch,
-            '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}'
-        )
+    ch.is_whitespace() || matches!(ch, '"' | '\'' | '<' | '>' | '[' | ']' | '{' | '}')
 }
 
 fn trim_selection(text: &str) -> String {
@@ -4496,16 +4525,42 @@ fn paint_ime_preview(
         snapshot.cursor.col.min(snapshot.cols - 1),
     );
     let font = egui::FontId::proportional((font_size.max(1.0) * ppp).round() / ppp.max(0.01));
-    let painted = painter.text(
-        rect.min,
-        egui::Align2::LEFT_TOP,
-        preview.text.as_str(),
-        font,
-        design::color(theme.fg),
-    );
+    let fg = design::color(theme.fg);
+    let bg = design::color(theme.bg);
+    let galley = painter.layout_no_wrap(preview.text.clone(), font.clone(), fg);
+    let text_rect = Rect::from_min_size(rect.min, galley.size());
+    painter.rect_filled(text_rect, 0.0, bg);
+    painter.galley(rect.min, galley, fg);
+    let base_stroke = (ppp.max(1.0) / ppp).max(0.5);
     painter.line_segment(
-        [painted.left_bottom(), painted.right_bottom()],
-        egui::Stroke::new((ppp.max(1.0) / ppp).max(0.5), design::color(theme.fg)),
+        [text_rect.left_bottom(), text_rect.right_bottom()],
+        egui::Stroke::new(base_stroke, fg),
+    );
+    let (active_left, active_right) = if let Some(range) = preview.active_range_chars.as_ref() {
+        let chars: Vec<char> = preview.text.chars().collect();
+        let start = range.start.min(chars.len());
+        let end = range.end.clamp(start, chars.len());
+        if start < end {
+            let prefix: String = chars[..start].iter().collect();
+            let active: String = chars[..end].iter().collect();
+            let start_w = painter
+                .layout_no_wrap(prefix, font.clone(), fg)
+                .size()
+                .x;
+            let end_w = painter.layout_no_wrap(active, font, fg).size().x;
+            (text_rect.left() + start_w, text_rect.left() + end_w)
+        } else {
+            (text_rect.left(), text_rect.right())
+        }
+    } else {
+        (text_rect.left(), text_rect.right())
+    };
+    painter.line_segment(
+        [
+            Pos2::new(active_left, text_rect.bottom()),
+            Pos2::new(active_right, text_rect.bottom()),
+        ],
+        egui::Stroke::new((base_stroke * 2.0).max(1.5), spec.tokens.accent),
     );
 }
 
@@ -5648,6 +5703,25 @@ mod tests {
         let text = "界  https://x.y now";
         assert_eq!(find_url(text), Some("https://x.y"));
         assert_eq!(url_at(text, 3), Some("https://x.y".to_string()));
+    }
+
+    #[test]
+    fn url_at_handles_balanced_and_unbalanced_parentheses() {
+        let wiki = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+        assert_eq!(url_at(wiki, 10), Some(wiki.to_string()));
+
+        let wrapped = "(see https://example.com)";
+        assert_eq!(url_at(wrapped, 8), Some("https://example.com".to_string()));
+    }
+
+    #[test]
+    fn link_at_joins_soft_wrapped_url_across_rows() {
+        let session = Session::without_pty(12, 3, None);
+        session.feed_for_test(b"https://example.com/path");
+        let snapshot = session.snapshot();
+        let expected = Some("https://example.com/path".to_string());
+        assert_eq!(link_at(&session, &snapshot, 0, 2), expected);
+        assert_eq!(link_at(&session, &snapshot, 1, 2), expected);
     }
 
     #[test]

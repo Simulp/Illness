@@ -13,7 +13,6 @@ illness-core = { path = "crates/illness-core" }
 illness-term = { path = "crates/illness-term" }
 illness-ui = { path = "crates/illness-ui" }
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.9"
 directories = "6"
