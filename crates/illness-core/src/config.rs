@@ -93,6 +93,10 @@ pub struct Config {
     /// Missing in older configs means enabled.
     #[serde(default = "enabled_by_default")]
     pub confirm_close_with_tabs: bool,
+    /// Ask before pasting text containing newlines or control characters when
+    /// bracketed paste is off. Missing in older configs means enabled.
+    #[serde(default = "enabled_by_default")]
+    pub warn_multiline_paste: bool,
 }
 
 impl Default for Config {
@@ -119,6 +123,7 @@ impl Default for Config {
             hidden_profiles: Vec::new(),
             gpu_text: true,
             confirm_close_with_tabs: true,
+            warn_multiline_paste: true,
         }
         .sanitized()
     }
@@ -530,6 +535,19 @@ mod tests {
         let disabled: Config =
             toml::from_str("confirm_close_with_tabs = false\n").expect("parse explicit value");
         assert!(!disabled.confirm_close_with_tabs);
+    }
+
+    #[test]
+    fn missing_warn_multiline_paste_defaults_to_enabled() {
+        let parsed: Config = toml::from_str("theme = \"Nord\"\n").expect("parse config");
+        assert!(
+            parsed.warn_multiline_paste,
+            "older configs warn before pasting multi-line/control text"
+        );
+
+        let disabled: Config =
+            toml::from_str("warn_multiline_paste = false\n").expect("parse explicit value");
+        assert!(!disabled.warn_multiline_paste);
     }
 
     #[test]

@@ -40,6 +40,13 @@ const ENTRY_SECS: f32 = 0.16;
 const HOVER_SECS: f32 = 0.12;
 const TOGGLE_SECS: f32 = 0.14;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingPaste {
+    pub tab_id: u64,
+    pub text: String,
+    pub line_count: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum OverlayKind {
     #[default]
@@ -50,6 +57,9 @@ pub enum OverlayKind {
     ConfirmClose,
     /// Ask before closing the live terminal tab with this stable id.
     ConfirmCloseTab(u64),
+    /// Ask before pasting multi-line or control-character text without
+    /// bracketed paste.
+    ConfirmPaste,
 }
 
 #[derive(Debug, Clone)]
@@ -80,6 +90,8 @@ pub struct OverlayState {
     /// Bumped every time an overlay closes. Used as a scroll-id salt so the
     /// palette reopens at the top instead of restoring the old scroll offset.
     pub palette_generation: u64,
+    /// Clipboard text awaiting user confirmation for [`OverlayKind::ConfirmPaste`].
+    pub pending_paste: Option<PendingPaste>,
 }
 
 impl Default for OverlayState {
@@ -101,6 +113,7 @@ impl Default for OverlayState {
             profile_name_edit: None,
             binding_edit: None,
             palette_generation: 0,
+            pending_paste: None,
         }
     }
 }
@@ -112,7 +125,20 @@ impl OverlayState {
         self.selected = 0;
         self.search_keyboard_focused = false;
         self.search_focus_requested = false;
+        self.pending_paste = None;
         self.palette_generation = self.palette_generation.wrapping_add(1);
+    }
+
+    /// Open the Windows Terminal-style paste confirmation card for `tab_id`.
+    pub fn open_paste_confirmation(&mut self, tab_id: u64, text: String) {
+        let line_count = text.lines().count().max(1);
+        self.close();
+        self.pending_paste = Some(PendingPaste {
+            tab_id,
+            text,
+            line_count,
+        });
+        self.kind = OverlayKind::ConfirmPaste;
     }
 
     /// Open or refocus the search bar, including when it is already visible.
@@ -207,6 +233,22 @@ pub fn show(
             }
             return vec![close_confirmation_action_for(kind, confirm)];
         }
+    } else if matches!(state.kind, OverlayKind::ConfirmPaste) {
+        let card_focused = ctx.memory(|memory| memory.has_focus(confirm_paste_primary_id()));
+        if card_focused {
+            ctx.input_mut(consume_space_activation);
+        }
+        let enter = card_focused && ctx.input_mut(consume_plain_enter);
+        if card_focused {
+            ctx.input_mut(consume_modified_enter_activation);
+        }
+        if escape {
+            state.close();
+            return actions;
+        }
+        if enter {
+            return vec![Action::ConfirmPaste];
+        }
     } else if handle_escape(state, escape) {
         return actions;
     }
@@ -222,6 +264,7 @@ pub fn show(
         OverlayKind::ConfirmClose | OverlayKind::ConfirmCloseTab(_) => {
             show_confirm_close(ctx, state, tokens, terminal_tabs, just_opened)
         }
+        OverlayKind::ConfirmPaste => show_confirm_paste(ctx, state, tokens, just_opened),
     };
     actions
 }
@@ -2506,6 +2549,21 @@ fn terminal_section(ui: &mut Ui, tokens: &Tokens, config: &mut Config) -> bool {
         },
     );
 
+    changed |= setting_card(
+        ui,
+        tokens,
+        "Warn on Multi-line Paste",
+        Some("Ask before pasting text with newlines or control characters when bracketed paste is off"),
+        |ui| {
+            toggle(
+                ui,
+                tokens,
+                "Warn on Multi-line Paste",
+                &mut config.warn_multiline_paste,
+            )
+        },
+    );
+
     changed
 }
 
@@ -3115,6 +3173,317 @@ fn close_confirmation_action_for(kind: OverlayKind, confirm: bool) -> Action {
 /// that the card owns the keyboard, which is the only time Enter confirms.
 fn confirm_close_primary_id() -> Id {
     Id::unique("illness_confirm_close_primary")
+}
+
+/// Stable id of the paste-confirmation card's primary button.
+fn confirm_paste_primary_id() -> Id {
+    Id::unique("illness_confirm_paste_primary")
+}
+
+const PASTE_PREVIEW_MAX_LINES: usize = 5;
+const PASTE_PREVIEW_MAX_CHARS: usize = 120;
+
+fn sanitize_paste_preview_line(line: &str) -> String {
+    let mut out = String::new();
+    for (count, ch) in line.chars().enumerate() {
+        if count >= PASTE_PREVIEW_MAX_CHARS {
+            out.push('…');
+            break;
+        }
+        match ch {
+            '\x1b' => out.push_str("^["),
+            '\u{009b}' => out.push_str("CSI"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {
+                let code = c as u32;
+                if (1..=26).contains(&code) {
+                    out.push('^');
+                    out.push((b'@' + code as u8) as char);
+                } else {
+                    out.push_str(&format!("\\x{code:02x}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn paste_preview_lines(text: &str) -> (Vec<String>, usize) {
+    let raw_lines: Vec<&str> = text.split('\n').collect();
+    let total = if raw_lines.len() > 1 && raw_lines.last() == Some(&"") {
+        raw_lines.len() - 1
+    } else {
+        raw_lines.len()
+    };
+    let preview = raw_lines
+        .iter()
+        .take(total.min(PASTE_PREVIEW_MAX_LINES))
+        .map(|line| sanitize_paste_preview_line(line.trim_end_matches('\r')))
+        .collect();
+    let hidden = total.saturating_sub(PASTE_PREVIEW_MAX_LINES);
+    (preview, hidden)
+}
+
+fn show_confirm_paste(
+    ctx: &Context,
+    state: &mut OverlayState,
+    tokens: &Tokens,
+    just_opened: bool,
+) -> Vec<Action> {
+    let Some(pending) = state.pending_paste.clone() else {
+        state.close();
+        return Vec::new();
+    };
+
+    let screen = ctx.content_rect();
+    let (entry, slide) = entry_progress(ctx, state);
+    let width = CONFIRM_CARD_WIDTH.min((screen.width() - 32.0).max(300.0));
+    let content_width = width - CONFIRM_MARGIN * 2.0;
+    let has_newline = pending.text.contains('\n') || pending.text.contains('\r');
+    let title = if has_newline {
+        "Paste multiple lines?"
+    } else {
+        "Paste control characters?"
+    };
+    let message = if has_newline && pending.line_count > 1 {
+        format!(
+            "The clipboard contains {} lines. Pasting it may run commands immediately.",
+            pending.line_count
+        )
+    } else if has_newline {
+        "The clipboard contains a newline. Pasting it may run a command immediately.".to_string()
+    } else {
+        "The clipboard contains control characters that may affect the running terminal."
+            .to_string()
+    };
+
+    let (preview_lines, hidden_lines) = paste_preview_lines(&pending.text);
+    let preview_text = preview_lines.join("\n");
+    let more_text = (hidden_lines > 0).then(|| {
+        if hidden_lines == 1 {
+            "… and 1 more line".to_string()
+        } else {
+            format!("… and {hidden_lines} more lines")
+        }
+    });
+
+    let ppp = ctx.pixels_per_point();
+    let title_height = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout(
+                title.to_owned(),
+                design::ui_font(tokens.font_title + 2.0, ppp),
+                tokens.text,
+                content_width,
+            )
+            .size()
+            .y
+    });
+    let message_height = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout(
+                message.clone(),
+                design::ui_font(tokens.font_body, ppp),
+                tokens.text_dim,
+                content_width,
+            )
+            .size()
+            .y
+    });
+    let preview_padding = 10.0;
+    let preview_inner_width = (content_width - preview_padding * 2.0).max(60.0);
+    let preview_text_height = ctx.fonts_mut(|fonts| {
+        fonts
+            .layout(
+                if preview_text.is_empty() {
+                    " ".to_string()
+                } else {
+                    preview_text.clone()
+                },
+                design::ui_mono_font(11.5, ppp),
+                tokens.text,
+                preview_inner_width,
+            )
+            .size()
+            .y
+    });
+    let more_height = more_text.as_ref().map_or(0.0, |text| {
+        6.0 + ctx.fonts_mut(|fonts| {
+            fonts
+                .layout(
+                    text.clone(),
+                    design::ui_font(11.5, ppp),
+                    tokens.text_dim,
+                    preview_inner_width,
+                )
+                .size()
+                .y
+        })
+    });
+    let preview_box_height = (preview_padding * 2.0 + preview_text_height + more_height).ceil();
+    let height = (CONFIRM_MARGIN * 2.0
+        + title_height
+        + 10.0
+        + message_height
+        + 14.0
+        + preview_box_height
+        + 22.0
+        + CONFIRM_BUTTON_HEIGHT)
+        .ceil();
+
+    let card = Rect::from_center_size(
+        Pos2::new(screen.center().x, screen.center().y - slide),
+        Vec2::new(width, height),
+    );
+
+    let mut confirm = false;
+    let mut cancel = false;
+    let mut backdrop_clicked = false;
+
+    Area::new(Id::unique("illness_confirm_paste_modal"))
+        .order(Order::Foreground)
+        .fixed_pos(Pos2::ZERO)
+        .interactable(true)
+        .fade_in(false)
+        .show(ctx, |ui| {
+            let (bg_rect, bg_response) = ui.allocate_exact_size(screen.size(), Sense::click());
+            let backdrop_alpha = (f32::from(BACKDROP_ALPHA) * entry).round() as u8;
+            ui.painter()
+                .rect_filled(bg_rect, 0.0, Color32::from_black_alpha(backdrop_alpha));
+            backdrop_clicked = bg_response.clicked();
+
+            ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                ui.set_width(width);
+                ui.set_opacity(entry);
+
+                ui.painter().add(egui::Shape::Rect(
+                    ui.style()
+                        .visuals
+                        .window_shadow
+                        .as_shape(card, tokens.radius_md),
+                ));
+                ui.painter()
+                    .rect_filled(card, tokens.radius_md, tokens.bg_elev);
+                ui.painter().rect_stroke(
+                    card,
+                    tokens.radius_md,
+                    Stroke::new(1.0, tokens.card_border),
+                    StrokeKind::Inside,
+                );
+                let dialog = ui.interact(
+                    card,
+                    Id::unique("illness_confirm_paste_accessibility"),
+                    Sense::hover(),
+                );
+                dialog.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Dialog, true, title));
+                ctx.accesskit_node_builder(dialog.id, |node| {
+                    node.set_description(message.clone());
+                });
+
+                let mut content = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(card.shrink(CONFIRM_MARGIN))
+                        .layout(Layout::top_down(Align::Min))
+                        .accessibility_parent(dialog.id),
+                );
+                {
+                    let ui = &mut content;
+                    ui.set_width(content_width);
+                    ui.spacing_mut().item_spacing.y = 0.0;
+
+                    ui.label(
+                        RichText::new(title)
+                            .font(semibold_font(ui, tokens.font_title + 2.0))
+                            .color(tokens.text),
+                    );
+
+                    ui.add_space(8.0);
+
+                    ui.label(
+                        RichText::new(message)
+                            .size(design::snap_ui_size(
+                                tokens.font_body,
+                                ui.ctx().pixels_per_point(),
+                            ))
+                            .color(tokens.text_dim),
+                    );
+
+                    ui.add_space(14.0);
+
+                    Frame::new()
+                        .fill(tokens.bg_sunken)
+                        .stroke(Stroke::new(1.0, tokens.border))
+                        .corner_radius(tokens.radius_sm)
+                        .inner_margin(Margin::same(preview_padding as i8))
+                        .show(ui, |ui| {
+                            ui.set_width(preview_inner_width);
+                            ui.label(
+                                RichText::new(&preview_text)
+                                    .font(design::snapped_mono_font(ui, 11.5))
+                                    .color(tokens.text),
+                            );
+                            if let Some(more) = &more_text {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(more)
+                                        .size(design::snap_ui_size(
+                                            11.5,
+                                            ui.ctx().pixels_per_point(),
+                                        ))
+                                        .color(tokens.text_dim),
+                                );
+                            }
+                        });
+
+                    ui.add_space(22.0);
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let primary = accent_button(
+                            ui,
+                            tokens,
+                            "Paste anyway",
+                            Vec2::new(CONFIRM_BUTTON_WIDTH, CONFIRM_BUTTON_HEIGHT),
+                            confirm_paste_primary_id(),
+                        );
+                        if just_opened {
+                            primary.request_focus();
+                        }
+                        if primary.clicked() {
+                            confirm = true;
+                        }
+
+                        ui.add_space(tokens.gap_sm);
+
+                        if text_button(
+                            ui,
+                            tokens,
+                            "Cancel",
+                            false,
+                            Vec2::new(CONFIRM_BUTTON_WIDTH, CONFIRM_BUTTON_HEIGHT),
+                        )
+                        .clicked()
+                        {
+                            cancel = true;
+                        }
+                    });
+                }
+            });
+        });
+
+    if confirm {
+        return vec![Action::ConfirmPaste];
+    }
+
+    let outside = ctx
+        .input(|input| input.pointer.interact_pos())
+        .is_none_or(|pos| !card.contains(pos));
+    if cancel || (backdrop_clicked && outside) {
+        state.close();
+    }
+
+    Vec::new()
 }
 
 /// Keyboard choice for the confirmation card.
@@ -3949,6 +4318,32 @@ fn text_button(ui: &mut Ui, tokens: &Tokens, label: &str, selected: bool, size: 
     );
     paint_focus_ring(ui, tokens, rect, tokens.radius_sm, &response);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response
+}
+
+fn accent_button(ui: &mut Ui, tokens: &Tokens, label: &str, size: Vec2, id: Id) -> Response {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let response = ui.interact(rect, id, Sense::click());
+    let hover = ui
+        .ctx()
+        .animate_bool_with_time(response.id, response.hovered(), HOVER_SECS);
+    let fill = design::fade(tokens.accent, 0.9 + 0.1 * hover);
+    ui.painter().rect_filled(rect, tokens.radius_sm, fill);
+    ui.painter().rect_stroke(
+        rect,
+        tokens.radius_sm,
+        Stroke::new(1.0, tokens.border),
+        StrokeKind::Inside,
+    );
+    paint_focus_ring_color(ui, tokens.text, rect, tokens.radius_sm, &response);
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        design::snapped_font(ui, 11.5),
+        tokens.bg,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     response
 }
 
@@ -5002,6 +5397,71 @@ mod tests {
 
         assert_eq!(actions, vec![Action::CancelCloseTab(41)]);
         assert_eq!(state.kind, OverlayKind::ConfirmCloseTab(41));
+    }
+
+    #[test]
+    fn paste_confirm_card_handles_enter_space_escape_and_unfocused_enter() {
+        let mut state = OverlayState::default();
+        state.open_paste_confirmation(7, "echo one\necho two\necho three\n".to_string());
+        assert_eq!(state.kind, OverlayKind::ConfirmPaste);
+        assert_eq!(state.pending_paste.as_ref().map(|p| p.line_count), Some(3));
+
+        let ctx = Context::default();
+        let mut actions = Vec::new();
+        ctx.run_ui(egui::RawInput::default(), |_| {
+            actions = show(
+                &ctx,
+                &mut state,
+                &Tokens::default(),
+                &mut Config::default(),
+                &[],
+                &[],
+                1,
+            );
+        })
+        .drop_without_applying_deltas();
+        assert!(actions.is_empty());
+
+        let space_actions =
+            run_confirm_card(&ctx, &mut state, key_frame(Key::Space, Modifiers::NONE));
+        assert!(space_actions.is_empty(), "Space must not confirm paste");
+        assert_eq!(state.kind, OverlayKind::ConfirmPaste);
+
+        let enter_actions =
+            run_confirm_card(&ctx, &mut state, key_frame(Key::Enter, Modifiers::NONE));
+        assert_eq!(enter_actions, vec![Action::ConfirmPaste]);
+        assert!(
+            state.pending_paste.is_some(),
+            "app consumes pending paste after validating active tab"
+        );
+
+        let escape_actions =
+            run_confirm_card(&ctx, &mut state, key_frame(Key::Escape, Modifiers::NONE));
+        assert!(escape_actions.is_empty());
+        assert_eq!(state.kind, OverlayKind::None);
+        assert!(state.pending_paste.is_none());
+
+        state.open_paste_confirmation(7, "echo a\necho b".to_string());
+        let unfocused_ctx = Context::default();
+        let unfocused_actions = run_confirm_card(
+            &unfocused_ctx,
+            &mut state,
+            key_frame(Key::Enter, Modifiers::NONE),
+        );
+        assert!(
+            unfocused_actions.is_empty(),
+            "unfocused Enter must not confirm paste"
+        );
+    }
+
+    #[test]
+    fn paste_preview_sanitizes_controls_and_limits_lines() {
+        let text = "line1\x1b[31m\nline2\x03\nline3\nline4\nline5\nline6\nline7";
+        let (lines, hidden) = paste_preview_lines(text);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(hidden, 2);
+        assert_eq!(lines[0], "line1^[[31m");
+        assert_eq!(lines[1], "line2^C");
     }
 
     #[test]

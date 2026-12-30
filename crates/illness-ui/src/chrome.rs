@@ -83,6 +83,8 @@ pub enum Action {
     ConfirmCloseTab(u64),
     /// The user cancelled closing the pending live tab with this stable id.
     CancelCloseTab(u64),
+    /// The user confirmed pasting pending multi-line/control text.
+    ConfirmPaste,
     ConfigChanged,
     ToggleMaterial,
     Copy,

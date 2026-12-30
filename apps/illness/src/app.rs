@@ -2966,16 +2966,23 @@ impl IllnessApp {
             self.overlays.set_toast(toast.to_owned());
             return false;
         }
-        let bracketed = self
-            .active_terminal()
-            .and_then(|tab| tab.session.as_ref())
-            .filter(|session| !session.is_exited())
-            .map(|session| session.term_modes().bracketed_paste);
-        let Some(bracketed) = bracketed else {
+        let target = self.active_terminal().and_then(|tab| {
+            tab.session
+                .as_ref()
+                .filter(|session| !session.is_exited())
+                .map(|session| (tab.id, session.term_modes().bracketed_paste))
+        });
+        let Some((tab_id, bracketed)) = target else {
             self.overlays
                 .set_toast("No running terminal to paste into".to_owned());
             return false;
         };
+        if needs_paste_confirmation(text, bracketed, self.config.warn_multiline_paste) {
+            self.overlays
+                .open_paste_confirmation(tab_id, text.to_owned());
+            self.ctx.request_repaint();
+            return false;
+        }
         if let Some(tab) = self.active_terminal_mut()
             && tab
                 .session
@@ -2985,6 +2992,43 @@ impl IllnessApp {
             write_formatted_paste(tab, text, bracketed);
         }
         true
+    }
+
+    fn confirm_pending_paste(&mut self) {
+        let outcome =
+            Self::confirm_pending_paste_state(&mut self.tabs, self.active, &mut self.overlays);
+        if !outcome {
+            self.overlays
+                .set_toast("Paste cancelled: active tab changed".to_owned());
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn confirm_pending_paste_state(
+        tabs: &mut [TabEntry],
+        active: usize,
+        overlays: &mut OverlayState,
+    ) -> bool {
+        let Some(pending) = overlays.pending_paste.take() else {
+            overlays.close();
+            return false;
+        };
+        overlays.close();
+        let Some(TabEntry::Terminal(tab)) = tabs.get_mut(active) else {
+            return false;
+        };
+        if tab.id != pending.tab_id {
+            return false;
+        }
+        let Some(bracketed) = tab
+            .session
+            .as_ref()
+            .filter(|session| !session.is_exited())
+            .map(|session| session.term_modes().bracketed_paste)
+        else {
+            return false;
+        };
+        write_formatted_paste(tab, &pending.text, bracketed)
     }
 
     /// Give the terminal the keyboard without a widget round trip.
@@ -3313,6 +3357,10 @@ impl IllnessApp {
             Action::CancelCloseTab(tab_id) => {
                 log::debug!("close-tab cancellation id={tab_id}");
                 Self::cancel_close_tab(&mut self.overlays, tab_id);
+            }
+            Action::ConfirmPaste => {
+                log::debug!("paste confirmation accepted");
+                self.confirm_pending_paste();
             }
             Action::ConfigChanged => self.reapply_config(),
             Action::ToggleMaterial => {
@@ -4898,6 +4946,14 @@ fn write_terminal_bytes(tab: &mut Tab, bytes: &[u8]) -> bool {
     tab.last_input_at = Some(Instant::now());
     tab.line_submitted = completes_line(bytes);
     true
+}
+
+fn needs_paste_confirmation(text: &str, bracketed: bool, warn_enabled: bool) -> bool {
+    warn_enabled
+        && !bracketed
+        && text
+            .chars()
+            .any(|ch| matches!(ch, '\n' | '\r' | '\x1b' | '\x03' | '\x04' | '\u{009b}'))
 }
 
 fn write_formatted_paste(tab: &mut Tab, text: &str, bracketed: bool) -> bool {
@@ -10494,6 +10550,50 @@ mod tests {
             shortcut.view.scroll_target, 8,
             "empty writes do not snap the viewport"
         );
+    }
+
+    #[test]
+    fn needs_paste_confirmation_checks_warning_mode_and_control_chars() {
+        assert!(!needs_paste_confirmation("hello", false, true));
+        assert!(needs_paste_confirmation("a\nb", false, true));
+        assert!(needs_paste_confirmation("a\rb", false, true));
+        assert!(needs_paste_confirmation("\x1b[31mhi", false, true));
+        assert!(needs_paste_confirmation("stop\x03", false, true));
+        assert!(needs_paste_confirmation("eof\x04", false, true));
+        assert!(needs_paste_confirmation("csi\u{009b}A", false, true));
+        assert!(!needs_paste_confirmation("a\nb", true, true));
+        assert!(!needs_paste_confirmation("a\nb", false, false));
+    }
+
+    #[test]
+    fn confirm_pending_paste_guards_active_tab_identity() {
+        let mut first = Tab::pending(10, &Profile::default(), None);
+        first.session = Some(Session::without_pty(20, 5, None));
+        let mut second = Tab::pending(20, &Profile::default(), None);
+        second.session = Some(Session::without_pty(20, 5, None));
+        let mut tabs = vec![
+            TabEntry::Terminal(Box::new(first)),
+            TabEntry::Terminal(Box::new(second)),
+        ];
+
+        let mut overlays = OverlayState::default();
+        overlays.open_paste_confirmation(10, "echo hi\n".to_string());
+        assert!(!IllnessApp::confirm_pending_paste_state(
+            &mut tabs,
+            1,
+            &mut overlays
+        ));
+        assert_eq!(overlays.kind, OverlayKind::None);
+        assert!(overlays.pending_paste.is_none());
+
+        overlays.open_paste_confirmation(20, "echo ok\n".to_string());
+        assert!(IllnessApp::confirm_pending_paste_state(
+            &mut tabs,
+            1,
+            &mut overlays
+        ));
+        assert_eq!(overlays.kind, OverlayKind::None);
+        assert!(overlays.pending_paste.is_none());
     }
 
     #[test]
