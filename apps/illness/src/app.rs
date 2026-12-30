@@ -648,6 +648,9 @@ pub struct IllnessApp {
     /// not run on the UI thread.
     spawn_tx: Sender<SpawnResult>,
     spawn_rx: Receiver<SpawnResult>,
+    /// Detached clipboard PNG encoding results `(tab_id, result)`.
+    paste_encode_tx: Sender<PasteEncodeResult>,
+    paste_encode_rx: Receiver<PasteEncodeResult>,
     /// Consecutive backdrop warm failures and the next automatic retry. The
     /// retry stops after [`WARM_RETRY_CAP`] so a deleted/dead source cannot
     /// loop forever.
@@ -822,6 +825,7 @@ impl IllnessApp {
 
         let (backdrop_warm_tx, backdrop_warm_rx) = mpsc::channel();
         let (spawn_tx, spawn_rx) = mpsc::channel();
+        let (paste_encode_tx, paste_encode_rx) = mpsc::channel();
         // Image pastes stage unique files per window and clean up crashed owners
         // only after proving their OS lock has been released.
         let mut app = Self {
@@ -860,6 +864,8 @@ impl IllnessApp {
             backdrop_warm_token: backdrop::WarmToken::new(),
             spawn_tx,
             spawn_rx,
+            paste_encode_tx,
+            paste_encode_rx,
             backdrop_warm_failures: 0,
             backdrop_warm_retry_at: None,
             backdrop_revalidate_at: None,
@@ -2859,20 +2865,33 @@ impl IllnessApp {
                 self.paste_text(&text);
             }
             Ok(Some(PastePayload::Image(image))) => {
-                if !self.has_live_session() {
+                let target_tab_id = self.active_terminal().and_then(|tab| {
+                    tab.session
+                        .as_ref()
+                        .filter(|session| !session.is_exited())
+                        .map(|_| tab.id)
+                });
+                let Some(tab_id) = target_tab_id else {
                     self.overlays
                         .set_toast("No running terminal to paste into".to_owned());
                     return;
-                }
-                match write_image_png(&mut self.paste_staging, &image) {
-                    Ok(path) => {
-                        // Generated names skip the drop filter: `%TEMP%` may
-                        // contain a shell-hostile character.
-                        self.paste_generated_paths(&[path]);
-                    }
-                    Err(error) => self
-                        .overlays
-                        .set_toast(format!("Could not paste image: {error}")),
+                };
+                let tx = self.paste_encode_tx.clone();
+                let waker = self.pty_waker.clone();
+                let ctx = self.ctx.clone();
+                if let Err(error) = std::thread::Builder::new()
+                    .name("illness-paste-encode".to_owned())
+                    .spawn(move || {
+                        let result = encode_rgba_png(image.width, image.height, &image.rgba);
+                        let _ = tx.send((tab_id, result));
+                        if let Some(waker) = waker {
+                            waker();
+                        }
+                        ctx.request_repaint();
+                    })
+                {
+                    self.overlays
+                        .set_toast(format!("Could not paste image: {error}"));
                 }
             }
             Ok(Some(PastePayload::TooLarge { width, height })) => self
@@ -2882,6 +2901,30 @@ impl IllnessApp {
             Err(error) => self
                 .overlays
                 .set_toast(format!("Clipboard unavailable: {error}")),
+        }
+    }
+
+    /// Drain completed detached paste-image encodes and stage/paste them
+    /// only if the original target tab is still active and live.
+    fn apply_paste_encode_results(&mut self) {
+        while let Ok(encoded) = self.paste_encode_rx.try_recv() {
+            let paste_allowed = self.paste_refusal().is_none();
+            let outcome = if paste_allowed {
+                resolve_encoded_paste(&self.tabs, self.active, &mut self.paste_staging, encoded)
+            } else {
+                match encoded.1 {
+                    Err(error) => Err(format!("Could not paste image: {error}")),
+                    Ok(_) => Err("Image paste cancelled: active tab changed".to_owned()),
+                }
+            };
+            match outcome {
+                Ok(path) => {
+                    // Generated names skip the drop filter: `%TEMP%` may
+                    // contain a shell-hostile character.
+                    self.paste_generated_paths(&[path]);
+                }
+                Err(toast) => self.overlays.set_toast(toast),
+            }
         }
     }
 
@@ -3742,11 +3785,17 @@ impl IllnessApp {
         if self.paste_prune_frames > 0 {
             self.paste_prune_frames -= 1;
             if self.paste_prune_frames == 0 {
-                let pruned =
-                    prune_stale_paste_images(&std::env::temp_dir(), PASTE_PRUNE_SCAN_LIMIT);
-                if pruned > 0 {
-                    log::info!("pruned {pruned} stale paste image(s)");
-                }
+                let _ = std::thread::Builder::new()
+                    .name("illness-paste-prune".to_owned())
+                    .spawn(|| {
+                        let pruned = prune_stale_paste_images(
+                            &std::env::temp_dir(),
+                            PASTE_PRUNE_SCAN_LIMIT,
+                        );
+                        if pruned > 0 {
+                            log::info!("pruned {pruned} stale paste image(s)");
+                        }
+                    });
             }
         }
         if let Some(toast) = hover_toast(&mut self.hovered_files_seen, hovered_files) {
@@ -3756,6 +3805,7 @@ impl IllnessApp {
         // pre-attach keys are written first, and chrome/overlay activity is
         // never counted as shell use.
         self.apply_spawn_results();
+        self.apply_paste_encode_results();
         self.expire_stalled_spawns();
         // Apply a requested material change before building any shape. The
         // platform call, design tokens, backdrop drop/upload and clear colour
@@ -6102,10 +6152,30 @@ fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Stri
     Ok(png_bytes)
 }
 
-/// Encode the clipboard image into a fresh staging file and return its path.
-fn write_image_png(staging: &mut PasteStaging, image: &ImagePixels) -> Result<PathBuf, String> {
-    let bytes = encode_rgba_png(image.width, image.height, &image.rgba)?;
-    staging.write_png(&bytes)
+type PasteEncodeResult = (u64, Result<Vec<u8>, String>);
+
+fn resolve_encoded_paste(
+    tabs: &[TabEntry],
+    active: usize,
+    staging: &mut PasteStaging,
+    (tab_id, result): PasteEncodeResult,
+) -> Result<PathBuf, String> {
+    let png_bytes = result.map_err(|error| format!("Could not paste image: {error}"))?;
+    let active_matches = matches!(
+        tabs.get(active),
+        Some(TabEntry::Terminal(tab))
+            if tab.id == tab_id
+                && tab
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| !session.is_exited())
+    );
+    if !active_matches {
+        return Err("Image paste cancelled: active tab changed".to_owned());
+    }
+    staging
+        .write_png(&png_bytes)
+        .map_err(|error| format!("Could not paste image: {error}"))
 }
 
 /// Pick what a paste should carry. An empty or missing text selection yields to
@@ -10636,6 +10706,52 @@ mod tests {
         ));
         assert_eq!(overlays.kind, OverlayKind::None);
         assert!(overlays.pending_paste.is_none());
+    }
+
+    #[test]
+    fn encoded_paste_result_rejects_switched_tab_and_surfaces_errors() {
+        let mut first = Tab::pending(1, &Profile::default(), None);
+        first.session = Some(Session::without_pty(20, 5, None));
+        let mut second = Tab::pending(2, &Profile::default(), None);
+        second.session = Some(Session::without_pty(20, 5, None));
+        let tabs = vec![
+            TabEntry::Terminal(Box::new(first)),
+            TabEntry::Terminal(Box::new(second)),
+        ];
+
+        let dir = std::env::temp_dir().join(format!(
+            "illness-paste-async-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let mut staging = PasteStaging::new();
+        staging.dir = dir.clone();
+
+        let err = resolve_encoded_paste(&tabs, 1, &mut staging, (2, Err("boom".to_owned())));
+        assert_eq!(err, Err("Could not paste image: boom".to_owned()));
+        assert!(staging.files.is_empty());
+
+        let switched = resolve_encoded_paste(&tabs, 1, &mut staging, (1, Ok(vec![1, 2, 3, 4])));
+        assert_eq!(
+            switched,
+            Err("Image paste cancelled: active tab changed".to_owned())
+        );
+        assert!(
+            staging.files.is_empty(),
+            "switched-tab paste must not stage a file"
+        );
+
+        let staged = resolve_encoded_paste(&tabs, 1, &mut staging, (2, Ok(vec![137, 80, 78, 71])))
+            .expect("matching active tab should stage PNG");
+        assert!(staged.is_file());
+        assert_eq!(staging.files.len(), 1);
+        drop(staging);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
